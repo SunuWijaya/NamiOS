@@ -6,8 +6,8 @@ boot or driver claim.
 
 Facts below are redacted from the live `/sys/firmware/fdt` and `/proc`/`/dev/block` inspection of the
 connected munch. The raw FDT, full cmdline, generated TOML and logs were kept outside git; the raw FDT and
-full cmdline were deleted after extraction. No serials, MACs, IMEIs, software-version identifiers or raw DTS
-are recorded here.
+full cmdline were deleted after extraction and no temporary FDT directories remain. No serials, MACs, IMEIs,
+software-version identifiers or raw DTS are recorded here.
 
 ## Identity and SoC
 
@@ -95,8 +95,8 @@ Not found by the current lito/redfin finders in the live munch DT: `mpss_mem`/`m
 `wlan_msa`/`wlan_wcss`, WLAN CE IRQs (no `qcom,icnss` node), `touch_se`/`haptics_se` (munch uses FocalTech and
 AW86927 instead), and the `cpufreq_*` / `lmh_*` nodes. `qup0_wrapper` currently finds
 `/soc/qcom,qupv3_2_geni_se@8c0000`; the three wrappers are `qupv3_0@9c0000`, `qupv3_1@ac0000`,
-`qupv3_2@8c0000`. `tools/soc-args.py --check` against today's lito code constants reports 56 of 122 agreeing
-(34 DIFF, 32 MISSING), as expected before Task 2 adds the munch pack values.
+`qupv3_2@8c0000`. `tools/soc-args.py --check` against today's lito code constants reports 56 of 124 agreeing
+(34 DIFF, 34 MISSING), as expected before Task 2 adds the munch pack values.
 
 ## Storage, `/data` and Android DSU availability
 
@@ -121,11 +121,14 @@ Current DSU metadata (read-only inspection, nothing modified):
 
 ## Script and verification
 
-- `devices/munch/pull-soc.sh` supports `--emit-toml` and `--check`; it writes `soc.args` only on the local host
-  (default mode), never in the phone. `/sys/firmware/fdt` is `0400 root:root`, so a direct `adb pull` fails;
-  the root fallback streams it with `adb exec-out "su -c 'cat /sys/firmware/fdt'"` into a local temp dir
-  instead of staging a copy on the phone, verifies the FDT magic, and deletes the temp dir on exit. Unlike the
-  sunfish script it leaves no `/data/local/tmp` staging file behind.
+- `devices/munch/pull-soc.sh` supports `--emit-toml` and `--check` (and default local `soc.args` writing);
+  unknown or extra arguments are rejected with exit 2. It fails with a clear error if `adb get-state` fails.
+  `/sys/firmware/fdt` is `0400 root:root`, so a direct `adb pull` fails on munch; the root fallback streams it
+  with `adb exec-out "su -c 'cat /sys/firmware/fdt'"` into a local temp dir instead of staging a copy on the
+  phone. The FDT magic (`d00dfeed`) is checked for both direct and rooted pulls, and the local temp dir is
+  removed by an EXIT trap on every exit path, including `--emit-toml`, `--check` and errors. Unlike the sunfish
+  script it leaves no `/data/local/tmp` staging file behind.
 - Checks run (host-only): `bash -n devices/munch/pull-soc.sh`, `python3 tools/validate-repo.py`, and the live
   `./devices/munch/pull-soc.sh --emit-toml` / `--check` paths. `--emit-toml` was parsed from the live FDT and
-  matches the values above; raw capture files are not in the repository.
+  matches the values above; no temp FDT directory remains after either mode, and raw capture files are not in
+  the repository.
