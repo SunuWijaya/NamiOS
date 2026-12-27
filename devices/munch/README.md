@@ -1,0 +1,131 @@
+# munch (POCO F4 / Redmi K40S) — NamiOS device pack
+
+**Status:** MUNCH-00 live facts captured (read-only over rooted Android, 2026-12-28). The pack itself
+(`device.toml`, `kexts.toml`, ADT, boot image) is added by later tasks; this is **host-only** work with no
+boot or driver claim.
+
+Facts below are redacted from the live `/sys/firmware/fdt` and `/proc`/`/dev/block` inspection of the
+connected munch. The raw FDT, full cmdline, generated TOML and logs were kept outside git; the raw FDT and
+full cmdline were deleted after extraction. No serials, MACs, IMEIs, software-version identifiers or raw DTS
+are recorded here.
+
+## Identity and SoC
+
+- **Device:** munch (POCO F4 / Redmi K40S); live DT model `Qualcomm Technologies, Inc. xiaomi munch`,
+  compatible `qcom,kona-mtp`, `qcom,kona`, `qcom,mtp`.
+- **SoC / GPU / RAM:** SM8250 (`kona`), Adreno 650 (`qcom,chipid = 0x06050002`), 8 GB RAM (see
+  [`/memory`](#memory)).
+- **Boot plumbing from `/proc/cmdline` (redacted subset):** `androidboot.hardware=qcom`,
+  `console=ttyMSM0,115200n8`, `androidboot.console=ttyMSM0`,
+  `androidboot.usbcontroller=a600000.dwc3`, `androidboot.boot_devices=soc/1d84000.ufshc`,
+  `androidboot.baseband=mdm`, `androidboot.slot_suffix=_a`, `androidboot.dtbo_idx=0`,
+  `androidboot.force_normal_boot=1`, and
+  `msm_drm.dsi_display0=qcom,mdss_dsi_l11r_38_08_0a_dsc_cmd:`.
+
+## Memory
+
+Live `/memory` (`#address-cells = 2`, `#size-cells = 2`):
+
+| Bank | Base | Size |
+|---|---|---|
+| 0 | `0x80000000` | `0x3bb00000` |
+| 1 | `0xc0000000` | `0x1c0000000` |
+
+Total `0x1fbb00000` = 8,517,582,848 bytes (~7.93 GiB). These are the live bank split; do not copy another
+8 GB device's `[memory]` layout — Task 2 pins `high_phys_base` / `high_mem_size` / `panic_log_pa` from these.
+
+## Reserved memory
+
+Live `/reserved-memory` regions (name, CPU base, size):
+
+| Region | Base | Size |
+|---|---|---|
+| `smem_region` | `0x80900000` | `0x200000` |
+| `pil_camera_region` | `0x86200000` | `0x500000` |
+| `pil_wlan_fw_region` | `0x86700000` | `0x100000` |
+| `pil_ipa_fw_region` | `0x86800000` | `0x10000` |
+| `pil_ipa_gsi_region` | `0x86810000` | `0xa000` |
+| `pil_gpu_region` | `0x8681a000` | `0x2000` |
+| `pil_npu_region` | `0x86900000` | `0x500000` |
+| `pil_video_region` | `0x86e00000` | `0x500000` |
+| `pil_cvp_region` | `0x87300000` | `0x500000` |
+| `pil_cdsp_region` | `0x87800000` | `0x1400000` |
+| `pil_slpi_region` | `0x88c00000` | `0x2f00000` |
+| `pil_adsp_region` | `0x8bb00000` | `0x2500000` |
+| `pil_spss_region` | `0x8e000000` | `0x100000` |
+| `cdsp_secure_heap` | `0x8e100000` | `0x4600000` |
+| `cont_splash_region` | `0x9c000000` | `0x2300000` |
+| `dfps_data_region` | `0x9e300000` | `0x100000` |
+
+`pil_adsp_region` (`0x8bb00000` size `0x2500000`) matches the HakiOS reference. `mpss_mem` is not present in
+the live DT: the modem is an external `qcom,ext-sdx55m` (`/soc/qcom,mdm0`, baseband `mdm`), so the lito/redfin
+`qcom,mss` finder returns nothing.
+
+## Display / framebuffer
+
+- **Active panel:** selected by the bootloader cmdline as `qcom,mdss_dsi_l11r_38_08_0a_dsc_cmd`
+  (`/soc/qcom,mdss_mdp@ae00000/qcom,mdss_dsi_l11r_38_08_0a_dsc_cmd`), DT panel name
+  `xiaomi 38 08 0a cmd mode dsc dsi panel`.
+- **Panel properties:** DSI command mode, OLED, `1080x2400`, 70 x 155 mm, two timings (60 Hz and 120 Hz), panel
+  clock rate `0x4190ab00`. Stride is **4320** bytes (`1080 * 4`); use 120 Hz as the panel refresh.
+- **Splash / early framebuffer:** `cont_splash_region` base **`0x9c000000`**, size `0x2300000`
+  (base matches the HakiOS reference).
+- **Capture caveat:** `tools/soc-args.py --emit-toml` prints `panel = "Simulator"`, `640x480`, `stride = 2560`,
+  `60 Hz`, `sRGB` because the DT's `qcom,dsi-display-primary` default phandle points at
+  `qcom,mdss_dsi_sim_video`; the bootloader cmdline overrides that with L11R. Do not copy the generated
+  `[display]` / `[features]` block blindly (it also marks `touchid = true` from the Goodix fingerprint node).
+  Task 2 pins the live L11R values above.
+
+## Touch, Bluetooth UART, GPU and key SoC facts
+
+| Fact | Live munch value | Reference / notes |
+|---|---|---|
+| Touch controller | `/soc/spi@990000/focaltech@0` (`focaltech,fts`), SPI bus reg `0x990000` size `0x4000`, `spi-max-frequency = 6000000`, IRQ GPIO 39 (`0x2008`), reset GPIO 33, max 10 touches | Matches FT3658U at `0x00990000`; the DT uses compatible `focaltech,fts` (no model string) |
+| BT UART | `/soc/qcom,qup_uart@998000` (`qcom,msm-geni-serial-hs`), reg `0x998000` size `0x4000`, GIC IRQ 639 | Matches SE6 at `0x00998000` |
+| GPU | `/soc/qcom,kgsl-3d0@3d00000`, `qcom,chipid = 0x06050002`, base `0x3d00000`; `gpu_zap` region `0x8681a000` size `0x2000` | Matches Adreno 650 chip id `0x06050002` |
+| ADSP | `pil_adsp_region` `0x8bb00000` size `0x2500000` | Matches reference |
+| IPA | reg `0x1e40000`, GSI `0x1e04000`, stream IDs `ipa_ap = 0x5c0`, `ipa_uc = 0x5c2` | Matches reference (IPA v4.5 offsets) |
+| Apps SMMU | `0x15000000` | Common SM8250 value |
+| SMEM | `0x80900000` size `0x200000`; TCSR mutex `0x1f40000` | |
+| UFS | `ufsphy_mem@1d87000`, UFS IRQ 297 | |
+| SPMI | `core 0xc440000`, `chnls 0xc600000`, `obsrvr 0xe600000`, `intr 0xe700000`, `cnfg 0xc40a000` | |
+| GCC / TLMM | `gcc 0x100000`, `tlmm 0xf000000` | |
+
+Not found by the current lito/redfin finders in the live munch DT: `mpss_mem`/`mpss_mem_size`,
+`wlan_msa`/`wlan_wcss`, WLAN CE IRQs (no `qcom,icnss` node), `touch_se`/`haptics_se` (munch uses FocalTech and
+AW86927 instead), and the `cpufreq_*` / `lmh_*` nodes. `qup0_wrapper` currently finds
+`/soc/qcom,qupv3_2_geni_se@8c0000`; the three wrappers are `qupv3_0@9c0000`, `qupv3_1@ac0000`,
+`qupv3_2@8c0000`. `tools/soc-args.py --check` against today's lito code constants reports 56 of 122 agreeing
+(34 DIFF, 32 MISSING), as expected before Task 2 adds the munch pack values.
+
+## Storage, `/data` and Android DSU availability
+
+| Item | Live value |
+|---|---|
+| `boot_a` / `boot_b` | **201,326,592 bytes (192 MiB, `0x0c000000`)** each (`by-name/boot_a -> sde12`, `boot_b -> sde37`) |
+| `/data` | f2fs on `/dev/block/dm-40`; 225 GiB total, 179 GiB used, **46 GiB available** (80% used) |
+| `/metadata` | ext4 on `/dev/block/sda18`; 10 MiB total, 264 KiB used, 10 MiB available |
+| `gsi_tool` | **`/system/bin/gsi_tool`** present (51,008 bytes, executable); `/system/bin/gsid` also present; no `/vendor/bin/gsi_tool` |
+| `/metadata/gsi/dsu` | **Exists** (`0771 root:system`) |
+| `/data/gsi/dsu` | Exists |
+
+Current DSU metadata (read-only inspection, nothing modified):
+
+- `/metadata/gsi/dsu/active` = `dsu`; `install_status` = `disabled`; `one_shot_boot` = `1`.
+- `/metadata/gsi/dsu/avb/` contains the three GSI AVB public keys (`q-gsi`, `r-gsi`, `s-gsi`).
+- `/metadata/gsi/dsu/dsu/` contains `complete`, `install_dir`, `lp_metadata` (**65,328 bytes**),
+  `metadata_encryption_dir` — an existing DSU slot metadata set is present.
+- `/data` has 46 GiB free, satisfying the >= 10 GiB free prerequisite; a nominal 4 GiB `system_gsi` + 32 GiB
+  `userdata_gsi` allocation is 36 GiB (~10 GiB nominal headroom). Task MUNCH-15 should account for overhead
+  and preserve the existing DSU metadata unless the owner approves replacing it.
+
+## Script and verification
+
+- `devices/munch/pull-soc.sh` supports `--emit-toml` and `--check`; it writes `soc.args` only on the local host
+  (default mode), never in the phone. `/sys/firmware/fdt` is `0400 root:root`, so a direct `adb pull` fails;
+  the root fallback streams it with `adb exec-out "su -c 'cat /sys/firmware/fdt'"` into a local temp dir
+  instead of staging a copy on the phone, verifies the FDT magic, and deletes the temp dir on exit. Unlike the
+  sunfish script it leaves no `/data/local/tmp` staging file behind.
+- Checks run (host-only): `bash -n devices/munch/pull-soc.sh`, `python3 tools/validate-repo.py`, and the live
+  `./devices/munch/pull-soc.sh --emit-toml` / `--check` paths. `--emit-toml` was parsed from the live FDT and
+  matches the values above; raw capture files are not in the repository.
