@@ -1,8 +1,12 @@
 # munch (POCO F4 / Redmi K40S) — NamiOS device pack
 
-**Status:** MUNCH-00 live facts captured (read-only over rooted Android, 2026-12-28). The pack itself
-(`device.toml`, `kexts.toml`, ADT, boot image) is added by later tasks; this is **host-only** work with no
-boot or driver claim.
+**Status:** experimental, **not verified at driver level** (2026-12-28). MUNCH-00 live facts were captured
+read-only over rooted Android; MUNCH-01/02 added the device pack (`device.toml`, `kexts.toml`) and boot
+header v1 / gzip / appended-FDT packaging; MUNCH-03 RAM-booted a probe-only image (no XNU payload) with the
+live FDT: `fastboot boot` was accepted and the phone returned to fastboot after ~83 s, consistent with the
+shim's first-probe path, but the on-screen shim/FDT log was **not** captured (see
+["First RAM-only boot probe"](#first-ram-only-boot-probe-munch-03-2026-12-28)). QEMU smoke remains blocked on
+this host (no `qemu-system-aarch64`, no generic kernel build).
 
 Facts below are redacted from the live `/sys/firmware/fdt` and `/proc`/`/dev/block` inspection of the
 connected munch. The raw FDT, full cmdline, generated TOML and logs were kept outside git; the raw FDT and
@@ -132,3 +136,32 @@ Current DSU metadata (read-only inspection, nothing modified):
   `./devices/munch/pull-soc.sh --emit-toml` / `--check` paths. `--emit-toml` was parsed from the live FDT and
   matches the values above; no temp FDT directory remains after either mode, and raw capture files are not in
   the repository.
+
+## First RAM-only boot probe (MUNCH-03, 2026-12-28)
+
+**Verification level:** host-only build plus indirect on-device RAM-boot evidence; not yet `verified (driver)`
+(no kernel/driver probe log was read from the phone).
+
+- **Probe image:** built outside the repo from the live rooted-Android FDT (`adb exec-out`, 897,623 bytes,
+  magic `d00dfeed`) with
+  `NAMI_DEVICE=munch SHIM_DTB=<live-munch.dtb> SHIM_CFLAGS="-DSHIM_NO_UFS_WRITE -DSHIM_HOLDLOG" shim/build.sh "" <probe.img>`
+  (probe-only, empty ramdisk, no XNU payload). Header v1, 2048-byte pages, base `0x10000000`, gzip-compressed
+  shim, raw FDT appended to the kernel stream, no AVB footer; image size 935,936 bytes,
+  **SHA-256 `ce1de1891aa30a902d2e67c1496b637992cb4344f7c994b172e4d15a6a617938`**. The raw FDT, probe
+  image and `.dtb-meta` sidecar stayed in a temp dir outside git and were deleted after the run.
+- **Command (RAM only, no flash/erase/write):** `fastboot boot <probe.img>`
+- **Device gate:** `adb shell getprop ro.product.device` = `munch`; `fastboot getvar product` = `munch`,
+  `current-slot: a`.
+- **Observed:** `fastboot boot` reported `Sending 'boot.img' (914 KB) OKAY` and `Booting OKAY` (0.254 s).
+  The phone left fastboot/USB and came back to fastboot ~83 s after the command (~76 s after disappearing from
+  fastboot), consistent with the shim's first-probe path (`SHIM_NO_UFS_WRITE -DSHIM_HOLDLOG`: settle delay,
+  paged 20 s/page on-screen log, PSCI reset, reboot reason left as bootloader). Two RAM boots were run; both
+  returned to fastboot with `product: munch`, slot `a`.
+- **Not verified:** the on-screen shim log text itself was not captured (no camera/photo, no UART serial log,
+  and `SHIM_NO_UFS_WRITE` disables any UFS log write), so the shim's FDT source (`x0` vs appended DTB), memory
+  map, display/splash lines and exact stage are inferred from runtime/timing rather than read; no XNU payload
+  was booted. Host QEMU smoke (`tools/qemu-smoke.py`) is blocked on this host: `qemu-system-aarch64` is absent
+  in Windows and WSL, and no `NAMI_NO_DRIVERS=1` kernel build exists (`--help` works; the smoke run exits 2
+  with `ERROR: qemu-system-aarch64 not found`).
+- **Next:** MUNCH-04 debug console/payload transport (or hands-free log capture) to read the shim FDT log on
+  hardware.
