@@ -19,6 +19,7 @@ from typing import Any
 
 from . import REPO_ROOT, default_pf27_dir
 from .catalog import (
+    ACTIVE_DEVICE,
     INPUT_SLOTS,
     IOS_BUILD,
     IOS_PRODUCT_MAIN,
@@ -280,7 +281,12 @@ def inspect_tar_file(path: Path) -> DetectedArtifact | None:
             details={"has_rmtfs": has_rmtfs, "has_persist": has_persist, "entries": len(members)},
         )
 
-    has_fw = any("a650_gmu.bin" in m or "adsp.mdt" in m or "modem.mdt" in m for m in lower_members)
+    fw_markers = {name for name in ACTIVE_DEVICE.gpu_boot_fw_files if name}
+    fw_markers.update(("a650_gmu.bin", "adsp.mdt", "modem.mdt"))
+    if ACTIVE_DEVICE.wlan_board_data.strip():
+        fw_markers.add(ACTIVE_DEVICE.wlan_board_data.strip())
+    fw_markers = {name.lower() for name in fw_markers}
+    has_fw = any(any(marker in m for marker in fw_markers) for m in lower_members)
     if has_fw:
         return DetectedArtifact(
             slot="pixel_factory",
@@ -463,6 +469,7 @@ def inspect_directory(dir_path: Path) -> list[DetectedArtifact]:
     found: list[DetectedArtifact] = []
     if not dir_path.is_dir():
         return found
+    dev = ACTIVE_DEVICE
 
     # Check if this directory itself is an OSS bundle directory
     oss_mf = dir_path / "ios27-oss-manifest.json"
@@ -512,26 +519,38 @@ def inspect_directory(dir_path: Path) -> list[DetectedArtifact]:
             )
         )
 
-    # Check if directory is a pre-extracted Pixel 5 firmware folder
+    # Check if directory is a pre-extracted device firmware folder
+    gpu_names = tuple(dev.gpu_boot_fw_files)
+    wlan_board_data = dev.wlan_board_data.strip()
     fw_markers = [
         dir_path / "a650_gmu.bin",
         dir_path / "fw" / "adsp.mdt",
         dir_path / "adsp.mdt",
-        dir_path / "gpufw" / "a650_gmu.bin",
         dir_path / "modem" / "modem.mdt",
     ]
+    for name in gpu_names:
+        fw_markers.extend((dir_path / "gpufw" / name, dir_path / name))
+    if wlan_board_data:
+        fw_markers.append(dir_path / "fw" / "modem" / wlan_board_data)
     if any(m.is_file() for m in fw_markers):
+        has_gpu = any(
+            (dir_path / "gpufw" / name).is_file() or (dir_path / name).is_file()
+            for name in (gpu_names or ("a650_gmu.bin",))
+        )
         found.append(
             DetectedArtifact(
                 slot="pixel_factory",
                 kind="fw_dir",
                 path=str(dir_path),
                 details={
-                    "has_gpu": (dir_path / "a650_gmu.bin").is_file() or (dir_path / "gpufw" / "a650_gmu.bin").is_file(),
+                    "has_gpu": has_gpu,
                     "has_adsp": (dir_path / "adsp.mdt").is_file() or (dir_path / "fw" / "adsp.mdt").is_file(),
                     "has_modem": (dir_path / "modem" / "modem.mdt").is_file()
                     or (dir_path / "fw" / "modem" / "modem.mdt").is_file(),
                     "has_hexagon": (dir_path / "hexagon").is_dir() or (dir_path / "vendor" / "etc" / "sensors").is_dir(),
+                    "has_wlan_board_data": bool(wlan_board_data)
+                    and ((dir_path / "fw" / "modem" / wlan_board_data).is_file()
+                         or (dir_path / "modem" / wlan_board_data).is_file()),
                 },
             )
         )
@@ -637,6 +656,21 @@ def scan_inputs(
             if depth >= 3:
                 dns[:] = []
 
+    # Drop fw_dir artifacts nested inside another detected firmware root
+    # (e.g. structured fw-munch/gpufw/ also matches the flat GPU markers).
+    fw_dirs = [a for a in artifacts if a.kind == "fw_dir"]
+    nested_fw: set[int] = set()
+    for child in fw_dirs:
+        child_path = Path(child.path).resolve()
+        if any(
+            other is not child
+            and Path(other.path).resolve() in child_path.parents
+            for other in fw_dirs
+        ):
+            nested_fw.add(id(child))
+    if nested_fw:
+        artifacts = [a for a in artifacts if id(a) not in nested_fw]
+
     # Auto-detect local open-source build if user didn't drop an OSS bundle
     if not any(a.slot == "oss_bundle" for a in artifacts):
         _add(detect_local_oss_checkout(repo_root=repo_root, pf27_dir=pf27_dir))
@@ -676,6 +710,8 @@ def scan_inputs(
     slots_out: list[dict[str, Any]] = []
     required_missing: list[str] = []
     warnings: list[str] = []
+    dev = ACTIVE_DEVICE
+    dev_label = dev.model.replace("Google ", "") if dev.vendor == "Google" else dev.model
 
     for spec in INPUT_SLOTS:
         items = by_slot[spec.id]
@@ -707,17 +743,25 @@ def scan_inputs(
                 kinds = {x.kind for x in items}
                 if "factory_zip" in kinds or "fw_dir" in kinds or "fw_tar" in kinds:
                     status = "ready"
-                    note = "Complete Pixel 5 vendor + modem firmware source ready"
+                    note = f"Complete {dev_label} vendor + modem firmware source ready"
                 elif ("vendor_img" in kinds or "image_zip" in kinds) and "radio_img" in kinds:
                     status = "ready"
-                    note = "Pixel 5 vendor.img + radio.img ready"
+                    note = f"{dev_label} vendor.img + radio.img ready"
                 elif "vendor_img" in kinds or "image_zip" in kinds:
                     status = "partial"
-                    note = "Found vendor.img (GPU/ADSP/Wi-Fi/BT/IPA/Venus); add radio-redfin-*.img for Cellular modem"
-                    warnings.append("Pixel 5 radio-redfin-*.img missing: cellular modem firmware will be skipped.")
+                    note = (
+                        "Found vendor.img (GPU/ADSP/Wi-Fi/BT/IPA/Venus); add "
+                        f"radio-{dev.codename}-*.img for Cellular modem"
+                    )
+                    warnings.append(
+                        f"{dev_label} radio-{dev.codename}-*.img missing: cellular modem firmware will be skipped."
+                    )
                 elif "radio_img" in kinds:
                     status = "partial"
-                    note = "Found radio.img only; still need Pixel 5 factory zip or vendor.img for GPU/ADSP/Wi-Fi"
+                    note = (
+                        f"Found radio.img only; still need {dev_label} factory zip or "
+                        "vendor.img for GPU/ADSP/Wi-Fi"
+                    )
             elif spec.id == "ipsw_touchid":
                 kinds = {x.kind for x in items}
                 if "ipsw" in kinds or ("relinked_bkdm1" in kinds and "mesa_plist" in kinds):

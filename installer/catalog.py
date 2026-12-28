@@ -391,101 +391,116 @@ class FirmwareGroupSpec:
     expected_files: tuple[str, ...]  # relative to staged fw root or hexagon/fpc root
 
 
-FIRMWARE_GROUPS: tuple[FirmwareGroupSpec, ...] = (
-    FirmwareGroupSpec(
-        id="gpu",
-        label="Adreno 620 GPU",
-        required_for_boot=True,
-        source="vendor",
-        description="GMU, SQE microcode, and ZAP shader embedded in boot ADT",
-        expected_files=("gpufw/a650_gmu.bin", "gpufw/a650_sqe.fw", "gpufw/a620_zap.mdt", "gpufw/a620_zap.b02"),
-    ),
-    FirmwareGroupSpec(
-        id="adsp",
-        label="Hexagon ADSP & Speakers",
-        required_for_boot=False,
-        source="vendor",
-        description="Audio DSP, PD JSON tables, and CS35L41 stereo speaker firmware",
-        expected_files=("fw/adsp.mdt", "fw/adspr.jsn", "fw/adsps.jsn", "fw/adspua.jsn"),
-    ),
-    FirmwareGroupSpec(
-        id="wifi",
-        label="Wi-Fi (WCN3990)",
-        required_for_boot=False,
-        source="vendor",
-        description="WLAN user PD and Pixel 5 board data (bdwlan-redfin.bin)",
-        expected_files=("fw/modem/wlanmdsp.mbn", "fw/modem/modemuw.jsn", "fw/modem/bdwlan-redfin.bin"),
-    ),
-    FirmwareGroupSpec(
-        id="bluetooth",
-        label="Bluetooth (WCN3998)",
-        required_for_boot=False,
-        source="vendor",
-        description="Rampatch TLV and NVM calibration binaries",
-        expected_files=("fw/crbtfw32.tlv", "fw/crnv32.bin"),
-    ),
-    FirmwareGroupSpec(
-        id="modem",
-        label="Cellular Modem & RF Cards",
-        required_for_boot=False,
-        source="radio",
-        description="MPSS modem firmware and per-board RFC modules (549_38_0.mbn)",
-        expected_files=("fw/modem/modem.mdt", "fw/modem/modemr.jsn", "fw/modem/549_38_0.mbn"),
-    ),
-    FirmwareGroupSpec(
-        id="ipa_volte",
-        label="IPA Cellular Data & VoLTE MCFG",
-        required_for_boot=False,
-        source="vendor",
-        description="IPA offload firmware and carrier VoLTE MCFG profiles",
-        expected_files=("fw/ipa/ipa_fws.mdt", "fw/mbn/mcfg_sw/mbn_sw.dig"),
-    ),
-    FirmwareGroupSpec(
-        id="venus_cam",
-        label="Venus Video & Camera ICP",
-        required_for_boot=False,
-        source="vendor",
-        description="Hardware H.264/HEVC video decoder (Venus) and Titan 175 ICP",
-        expected_files=("fw/venus/venus.mdt", "fw/CAMERA_ICP.elf"),
-    ),
-    FirmwareGroupSpec(
-        id="fpc_ta",
-        label="Touch ID TrustZone TA",
-        required_for_boot=False,
-        source="vendor",
-        description="FPC fingerprint Trusted Application (fpctzappfingerprint)",
-        expected_files=("fpc/ta/fpctzappfingerprint.mdt",),
-    ),
-    FirmwareGroupSpec(
-        id="hexagon_vendor",
-        label="Sensors Registry & ACDB",
-        required_for_boot=False,
-        source="vendor",
-        description="ADSP sensor configs, ACDB audio calibration, and DSP shared libs",
-        expected_files=("hexagon/vendor/etc/sensors/sns_reg_config", "hexagon/vendor/etc/acdbdata/General_cal.acdb"),
-    ),
-    FirmwareGroupSpec(
-        id="rmtfs_efs",
-        label="Per-Device Modem EFS (IMEI)",
-        required_for_boot=False,
-        source="device_unique",
-        description="Your phone's modemst1/modemst2/fsg/fsc images for SIM & cellular",
-        expected_files=(
-            "fw/rmtfs/modemst1.img",
-            "fw/rmtfs/modemst2.img",
-            "fw/rmtfs/fsg.img",
-            "fw/rmtfs/fsc.img",
+def firmware_groups_for(device: DeviceProfile | None = None) -> tuple[FirmwareGroupSpec, ...]:
+    """Build firmware group expectations from a device pack (defaults to ACTIVE_DEVICE)."""
+    dev = device or ACTIVE_DEVICE
+    gpu_files = tuple(dev.gpu_boot_fw_files)
+    wlan_board_data = dev.wlan_board_data.strip()
+    wifi_expected = ["fw/modem/wlanmdsp.mbn", "fw/modem/modemuw.jsn"]
+    if wlan_board_data:
+        wifi_expected.append(f"fw/modem/{wlan_board_data}")
+    dev_label = dev.model.replace("Google ", "") if dev.vendor == "Google" else dev.model
+    wifi_description = f"WLAN user PD and {dev_label} board data"
+    if wlan_board_data:
+        wifi_description += f" ({wlan_board_data})"
+    return (
+        FirmwareGroupSpec(
+            id="gpu",
+            label=f"{dev.gpu} GPU",
+            required_for_boot=True,
+            source="vendor",
+            description="GMU, SQE microcode, and ZAP shader embedded in boot ADT",
+            expected_files=tuple(f"gpufw/{name}" for name in gpu_files),
         ),
-    ),
-    FirmwareGroupSpec(
-        id="persist_cal",
-        label="Per-Device /persist Calibration",
-        required_for_boot=False,
-        source="device_unique",
-        description="Your phone's factory sensor calibration and TrustZone persist data",
-        expected_files=("hexagon/persist/sensors/als.csv",),
-    ),
-)
+        FirmwareGroupSpec(
+            id="adsp",
+            label="Hexagon ADSP & Speakers",
+            required_for_boot=False,
+            source="vendor",
+            description="Audio DSP, PD JSON tables, and CS35L41 stereo speaker firmware",
+            expected_files=("fw/adsp.mdt", "fw/adspr.jsn", "fw/adsps.jsn", "fw/adspua.jsn"),
+        ),
+        FirmwareGroupSpec(
+            id="wifi",
+            label="Wi-Fi",
+            required_for_boot=False,
+            source="vendor",
+            description=wifi_description,
+            expected_files=tuple(wifi_expected),
+        ),
+        FirmwareGroupSpec(
+            id="bluetooth",
+            label="Bluetooth (WCN3998)",
+            required_for_boot=False,
+            source="vendor",
+            description="Rampatch TLV and NVM calibration binaries",
+            expected_files=("fw/crbtfw32.tlv", "fw/crnv32.bin"),
+        ),
+        FirmwareGroupSpec(
+            id="modem",
+            label="Cellular Modem & RF Cards",
+            required_for_boot=False,
+            source="radio",
+            description="MPSS modem firmware and per-board RFC modules (549_38_0.mbn)",
+            expected_files=("fw/modem/modem.mdt", "fw/modem/modemr.jsn", "fw/modem/549_38_0.mbn"),
+        ),
+        FirmwareGroupSpec(
+            id="ipa_volte",
+            label="IPA Cellular Data & VoLTE MCFG",
+            required_for_boot=False,
+            source="vendor",
+            description="IPA offload firmware and carrier VoLTE MCFG profiles",
+            expected_files=("fw/ipa/ipa_fws.mdt", "fw/mbn/mcfg_sw/mbn_sw.dig"),
+        ),
+        FirmwareGroupSpec(
+            id="venus_cam",
+            label="Venus Video & Camera ICP",
+            required_for_boot=False,
+            source="vendor",
+            description="Hardware H.264/HEVC video decoder (Venus) and Titan 175 ICP",
+            expected_files=("fw/venus/venus.mdt", "fw/CAMERA_ICP.elf"),
+        ),
+        FirmwareGroupSpec(
+            id="fpc_ta",
+            label="Touch ID TrustZone TA",
+            required_for_boot=False,
+            source="vendor",
+            description="FPC fingerprint Trusted Application (fpctzappfingerprint)",
+            expected_files=("fpc/ta/fpctzappfingerprint.mdt",),
+        ),
+        FirmwareGroupSpec(
+            id="hexagon_vendor",
+            label="Sensors Registry & ACDB",
+            required_for_boot=False,
+            source="vendor",
+            description="ADSP sensor configs, ACDB audio calibration, and DSP shared libs",
+            expected_files=("hexagon/vendor/etc/sensors/sns_reg_config", "hexagon/vendor/etc/acdbdata/General_cal.acdb"),
+        ),
+        FirmwareGroupSpec(
+            id="rmtfs_efs",
+            label="Per-Device Modem EFS (IMEI)",
+            required_for_boot=False,
+            source="device_unique",
+            description="Your phone's modemst1/modemst2/fsg/fsc images for SIM & cellular",
+            expected_files=(
+                "fw/rmtfs/modemst1.img",
+                "fw/rmtfs/modemst2.img",
+                "fw/rmtfs/fsg.img",
+                "fw/rmtfs/fsc.img",
+            ),
+        ),
+        FirmwareGroupSpec(
+            id="persist_cal",
+            label="Per-Device /persist Calibration",
+            required_for_boot=False,
+            source="device_unique",
+            description="Your phone's factory sensor calibration and TrustZone persist data",
+            expected_files=("hexagon/persist/sensors/als.csv",),
+        ),
+    )
+
+
+FIRMWARE_GROUPS: tuple[FirmwareGroupSpec, ...] = firmware_groups_for(ACTIVE_DEVICE)
 
 
 @dataclass

@@ -1,10 +1,10 @@
-"""Rootless extractors for user-supplied Apple IPSWs and Google Pixel 5 firmware.
+"""Rootless extractors for user-supplied Apple IPSWs and Qualcomm device firmware.
 
 Every extracted proprietary file lives strictly inside the user's build work directory
 (never inside git). All extraction runs completely rootless on Linux/WSL using:
   - Python zipfile + BuildManifest.plist + blacktop/ipsw (AEA decrypt, IM4P->ADT)
-  - Pure-Python FBPK + mtools mcopy (Pixel 5 radio.img FAT modem partition)
-  - Pure-Python Android sparse decoder + e2fsprogs debugfs (Pixel 5 vendor.img ext4)
+  - Pure-Python FBPK + mtools mcopy (FAT modem partition)
+  - Pure-Python Android sparse decoder + e2fsprogs debugfs (vendor.img ext4)
 """
 
 from __future__ import annotations
@@ -22,10 +22,11 @@ from typing import Callable
 
 from . import InstallerError
 from .catalog import (
-    GPU_BOOT_FW_FILES,
+    ACTIVE_DEVICE,
     IOS_DEVICE_CLASS_MAIN,
     MAIN_IPSW_DEFAULTS,
     TOUCHID_IPSW_DEFAULTS,
+    DeviceProfile,
     find_executable,
 )
 from .sparse import extract_fbpk_entry, is_sparse, sparse_to_raw
@@ -249,7 +250,25 @@ def extract_ipsw_touchid_sources(
     return {"os_dmg": os_dmg, "sysos_dmg": sys_dmg}
 
 
-# ---- Pixel 5 firmware extraction (factory zip / vendor.img / radio.img / fw dirs) ----
+# ---- Device firmware extraction (factory zip / vendor.img / radio.img / fw dirs) ----
+
+def _gpu_fw_patterns(device: DeviceProfile | None = None) -> tuple[str, ...]:
+    """Profile GPU boot-firmware filenames plus wildcard siblings (e.g. extra zap segments)."""
+    dev = device or ACTIVE_DEVICE
+    patterns: list[str] = []
+    for name in dev.gpu_boot_fw_files:
+        if name not in patterns:
+            patterns.append(name)
+        if name.endswith(".mdt"):
+            wildcard = f"{name[:-4]}.*"
+            if wildcard not in patterns:
+                patterns.append(wildcard)
+    return tuple(patterns)
+
+
+def _wlan_board_data(device: DeviceProfile | None = None) -> str:
+    return (device or ACTIVE_DEVICE).wlan_board_data.strip()
+
 
 def _debugfs_rdump(vendor_raw: Path, remote_dir: str, local_dst: Path, log: LogFn) -> bool:
     """Use debugfs rdump to recursively extract a directory from an ext4 image rootlessly."""
@@ -276,7 +295,8 @@ def _copy_matching(src_dir: Path, dst_dir: Path, patterns: tuple[str, ...]) -> i
 
 
 def _extract_vendor_img(vendor_img: Path, stage_root: Path, work_dir: Path, log: LogFn) -> None:
-    """Extract all Pixel 5 hardware firmware, VoLTE MCFG, Hexagon sensors/ACDB/ADSP from vendor.img."""
+    """Extract all device hardware firmware, VoLTE MCFG, Hexagon sensors/ACDB/ADSP from vendor.img."""
+    dev = ACTIVE_DEVICE
     raw_vendor = vendor_img
     if is_sparse(vendor_img):
         raw_vendor = work_dir / "pixel-extract" / "vendor.raw.img"
@@ -286,7 +306,8 @@ def _extract_vendor_img(vendor_img: Path, stage_root: Path, work_dir: Path, log:
 
     dump_root = work_dir / "pixel-extract" / "vendor-dump"
     fw_dump = dump_root / "firmware"
-    if not (fw_dump / "a650_gmu.bin").is_file():
+    gpu_marker = dev.gpu_boot_fw_files[0] if dev.gpu_boot_fw_files else "a650_gmu.bin"
+    if not (fw_dump / gpu_marker).is_file():
         log("  extracting /firmware, /etc/sensors, /etc/acdbdata, /dsp/adsp, /rfs/.../mbn from vendor.img...")
         _debugfs_rdump(raw_vendor, "/firmware", dump_root, log)
         _debugfs_rdump(raw_vendor, "/etc/sensors", dump_root / "etc", log)
@@ -295,8 +316,9 @@ def _extract_vendor_img(vendor_img: Path, stage_root: Path, work_dir: Path, log:
         _debugfs_rdump(raw_vendor, "/rfs/msm/mpss/readonly/vendor/mbn/mcfg_sw", dump_root / "mbn", log)
 
     # 1. Boot ADT GPU firmware (gpufw/) + rootfs fw/
-    n_gpu = _copy_matching(fw_dump, stage_root / "gpufw", ("a650_gmu.bin", "a650_sqe.fw", "a620_zap.*"))
-    _copy_matching(fw_dump, stage_root / "fw", ("a650_gmu.bin", "a650_sqe.fw", "a620_zap.*"))
+    gpu_patterns = _gpu_fw_patterns(dev)
+    n_gpu = _copy_matching(fw_dump, stage_root / "gpufw", gpu_patterns)
+    _copy_matching(fw_dump, stage_root / "fw", gpu_patterns)
 
     # 2. ADSP, Speaker Amps, Bluetooth, Camera ICP
     n_adsp = _copy_matching(
@@ -316,12 +338,12 @@ def _extract_vendor_img(vendor_img: Path, stage_root: Path, work_dir: Path, log:
         ),
     )
 
-    # 3. WLAN firmware (vendor copy of wlanmdsp.mbn, modemuw.jsn, bdwlan*redfin.bin -> fw/modem/)
-    n_wlan = _copy_matching(
-        fw_dump,
-        stage_root / "fw" / "modem",
-        ("wlanmdsp.mbn", "modemuw.jsn", "bdwlan*redfin.bin"),
-    )
+    # 3. WLAN firmware (vendor copy of wlanmdsp.mbn, modemuw.jsn, board data -> fw/modem/)
+    wlan_patterns = ("wlanmdsp.mbn", "modemuw.jsn", "bdwlan*redfin.bin")
+    wlan_board_data = _wlan_board_data(dev)
+    if wlan_board_data and wlan_board_data not in wlan_patterns:
+        wlan_patterns = (*wlan_patterns, wlan_board_data)
+    n_wlan = _copy_matching(fw_dump, stage_root / "fw" / "modem", wlan_patterns)
 
     # 4. IPA firmware -> fw/ipa/
     n_ipa = _copy_matching(fw_dump, stage_root / "fw" / "ipa", ("ipa_fws.*",))
@@ -353,11 +375,14 @@ def _extract_vendor_img(vendor_img: Path, stage_root: Path, work_dir: Path, log:
 
 
 def _extract_radio_img(radio_img: Path, stage_root: Path, work_dir: Path, log: LogFn) -> None:
-    """Extract Pixel 5 modem.mdt/.bNN, modemr.jsn, and 59 RFC modules from radio-redfin-*.img."""
+    """Extract modem.mdt/.bNN, modemr.jsn, and per-board RFC modules from radio.img."""
+    dev = ACTIVE_DEVICE
     mcopy = find_executable(("mcopy",))
     mdir = find_executable(("mdir",))
     if not mcopy or not mdir:
-        raise InstallerError("Missing 'mtools' (mcopy/mdir) required to read Pixel 5 radio.img rootlessly.")
+        raise InstallerError(
+            f"Missing 'mtools' (mcopy/mdir) required to read {dev.model} ({dev.codename}) radio.img rootlessly."
+        )
 
     modem_fat = work_dir / "pixel-extract" / "modem.fat"
     if not modem_fat.is_file():
@@ -373,7 +398,11 @@ def _extract_radio_img(radio_img: Path, stage_root: Path, work_dir: Path, log: L
         _run([mcopy, "-n", "-i", str(modem_fat), "::/image/*", str(tmp)], log, check=False)
         n_modem = _copy_matching(tmp, modem_dst, ("modem.mdt", "modem.b[0-9][0-9]", "modemr.jsn"))
         # Copy wlanmdsp/modemuw/bdwlan ONLY if vendor didn't already provide them
-        for fn in ("wlanmdsp.mbn", "modemuw.jsn", "bdwlan-redfin.bin", "bdwlan-u-redfin.bin"):
+        wlan_files = ["wlanmdsp.mbn", "modemuw.jsn", "bdwlan-redfin.bin", "bdwlan-u-redfin.bin"]
+        wlan_board_data = _wlan_board_data(dev)
+        if wlan_board_data and wlan_board_data not in wlan_files:
+            wlan_files.append(wlan_board_data)
+        for fn in wlan_files:
             if (tmp / fn).is_file() and not (modem_dst / fn).is_file():
                 shutil.copy2(tmp / fn, modem_dst / fn)
 
@@ -390,12 +419,13 @@ def _extract_radio_img(radio_img: Path, stage_root: Path, work_dir: Path, log: L
 
 
 def _merge_fw_directory(src: Path, stage_root: Path, log: LogFn) -> None:
-    """Merge a pre-extracted firmware directory (fw-redfin/ or structured bundle) into stage_root."""
+    """Merge a pre-extracted firmware directory (flat device dump or structured bundle) into stage_root."""
     log(f"  merging pre-extracted firmware folder: {src}")
+    dev = ACTIVE_DEVICE
     fw_dst = stage_root / "fw"
     fw_dst.mkdir(parents=True, exist_ok=True)
 
-    # Support both flat fw-redfin/ layout and structured {fw/, gpufw/, hexagon/, fpc/} layout
+    # Support both flat fw-<codename>/ layout and structured {fw/, gpufw/, hexagon/, fpc/} layout
     if (src / "fw").is_dir():
         shutil.copytree(src / "fw", fw_dst, dirs_exist_ok=True)
     if (src / "gpufw").is_dir():
@@ -405,12 +435,14 @@ def _merge_fw_directory(src: Path, stage_root: Path, log: LogFn) -> None:
     if (src / "fpc").is_dir():
         shutil.copytree(src / "fpc", stage_root / "fpc", dirs_exist_ok=True)
 
-    # Flat fw-redfin/ files at top level
-    _copy_matching(src, stage_root / "gpufw", ("a650_gmu.bin", "a650_sqe.fw", "a620_zap.*"))
+    # Flat fw-<codename>/ files at top level
+    gpu_patterns = _gpu_fw_patterns(dev)
+    _copy_matching(src, stage_root / "gpufw", gpu_patterns)
     _copy_matching(
         src,
         fw_dst,
         (
+            *gpu_patterns,
             "a650_*",
             "a620_*",
             "adsp.*",
@@ -421,6 +453,9 @@ def _merge_fw_directory(src: Path, stage_root: Path, log: LogFn) -> None:
             "*cs35l41*",
         ),
     )
+    wlan_board_data = _wlan_board_data(dev)
+    if wlan_board_data:
+        _copy_matching(src, fw_dst / "modem", (wlan_board_data,))
     for sub in ("modem", "ipa", "venus", "mbn", "rmtfs"):
         if (src / sub).is_dir():
             shutil.copytree(src / sub, fw_dst / sub, dirs_exist_ok=True)
@@ -434,7 +469,8 @@ def _merge_device_unique(artifacts: list[dict], stage_root: Path, work_dir: Path
     """Merge per-device unique files (rmtfs EFS, persist/sensors, persist/data, soc0, speaker cal)."""
     if not artifacts:
         return
-    log("Merging per-device Pixel 5 calibration & modem EFS files...")
+    dev = ACTIVE_DEVICE
+    log(f"Merging per-device {dev.model} ({dev.codename}) calibration & modem EFS files...")
     rmtfs_dst = stage_root / "fw" / "rmtfs"
     rmtfs_dst.mkdir(parents=True, exist_ok=True)
 
@@ -497,7 +533,7 @@ def extract_pixel_firmware(
     work_dir: Path,
     log: LogFn,
 ) -> Path:
-    """Extract and organize all Pixel 5 firmware & calibration into work_dir/firmware-stage/.
+    """Extract and organize all device firmware & calibration into work_dir/firmware-stage/.
 
     Stage layout:
       gpufw/        -> embedded into boot ADT (--gpufw)
@@ -506,6 +542,7 @@ def extract_pixel_firmware(
       fpc/ta/       -> installed at /private/var/local/fpc/ta/
       tz/persist/   -> installed at /private/var/local/tz/persist/
     """
+    dev = ACTIVE_DEVICE
     stage = work_dir / "firmware-stage"
     stage.mkdir(parents=True, exist_ok=True)
     px_work = work_dir / "pixel-extract"
@@ -515,7 +552,7 @@ def extract_pixel_firmware(
     fzip = next((a for a in factory_artifacts if a["kind"] == "factory_zip"), None)
     if fzip:
         zp = Path(fzip["path"])
-        log(f"Extracting Pixel 5 firmware from Google factory image: {zp.name}")
+        log(f"Extracting {dev.model} ({dev.codename}) firmware from factory image: {zp.name}")
         with zipfile.ZipFile(zp, "r") as zf:
             radio_member = fzip["details"]["radio_entry"]
             img_zip_member = fzip["details"]["image_zip_entry"]
@@ -556,11 +593,12 @@ def extract_pixel_firmware(
     _merge_device_unique(device_artifacts, stage, work_dir, log)
 
     # Verify minimum required GPU boot firmware is present
-    missing_gpu = [f for f in GPU_BOOT_FW_FILES if not (stage / "gpufw" / f).is_file()]
+    missing_gpu = [f for f in dev.gpu_boot_fw_files if not (stage / "gpufw" / f).is_file()]
     if missing_gpu:
         raise InstallerError(
-            f"Missing required Pixel 5 Adreno 620 boot firmware files: {', '.join(missing_gpu)}. "
-            "Supply a Google Pixel 5 factory image ZIP, vendor.img, or pull firmware from your Pixel 5."
+            f"Missing required {dev.model} ({dev.codename}) {dev.gpu} boot firmware files: "
+            f"{', '.join(missing_gpu)}. Supply a {dev.model} ({dev.codename}) firmware input "
+            f"(for example inputs/fw-{dev.codename}/ or a device firmware/vendor source)."
         )
 
     # Immediately remove ~3.5 GiB of temporary extracted factory archives/images once staged

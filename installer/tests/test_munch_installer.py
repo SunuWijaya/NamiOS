@@ -16,6 +16,9 @@ if str(REPO_ROOT) not in sys.path:
 
 from installer import InstallerError  # noqa: E402
 from installer import builder as builder_mod  # noqa: E402
+from installer import catalog as catalog_mod  # noqa: E402
+from installer import extract as extract_mod  # noqa: E402
+from installer import scanner as scanner_mod  # noqa: E402
 from installer.builder import (  # noqa: E402
     BuildConfig,
     _load_fdt_bytes,
@@ -475,3 +478,175 @@ def test_cli_build_dtb_option_and_config(tmp_path: Path, monkeypatch):
 
     build_parser().parse_args(["build"])
     assert BuildConfig(input_dir=tmp_path, output_dir=tmp_path, work_dir=tmp_path).dtb_path is None
+
+
+# ---- MUNCH-05 Task 3: structured firmware inputs and device-aware firmware messages ----
+
+
+def _make_munch_structured_fw(root: Path) -> Path:
+    gpufw = root / "gpufw"
+    gpufw.mkdir(parents=True, exist_ok=True)
+    for name in ("a650_gmu.bin", "a650_sqe.fw", "a650_zap.mdt", "a650_zap.b02"):
+        (gpufw / name).write_bytes(b"FW" + name.encode() + b"\x00" * 8)
+    modem = root / "fw" / "modem"
+    modem.mkdir(parents=True, exist_ok=True)
+    (modem / "bd_l11rgl.elf").write_bytes(b"WLAN" + b"\x00" * 8)
+    (root / "fw" / "adsp.mdt").write_bytes(b"ADSP" + b"\x00" * 8)
+    sensors = root / "hexagon" / "vendor" / "etc" / "sensors"
+    sensors.mkdir(parents=True, exist_ok=True)
+    (sensors / "sns_reg_config").write_bytes(b"sensor-cfg")
+    fpc_ta = root / "fpc" / "ta"
+    fpc_ta.mkdir(parents=True, exist_ok=True)
+    (fpc_ta / "fpctzappfingerprint.mdt").write_bytes(b"FPC-TA")
+    return root
+
+
+def test_munch_structured_inputs_scan_and_stage(tmp_path: Path, monkeypatch):
+    munch = load_device_profile("munch")
+    monkeypatch.setattr(extract_mod, "ACTIVE_DEVICE", munch)
+    monkeypatch.setattr(scanner_mod, "ACTIVE_DEVICE", munch)
+
+    inputs = tmp_path / "inputs"
+    fw_munch = _make_munch_structured_fw(inputs / "fw-munch")
+
+    report = scanner_mod.scan_inputs(
+        input_dir=inputs,
+        repo_root=tmp_path,
+        pf27_dir=tmp_path / "no-pf27",
+        work_dir=tmp_path,
+    )
+    slots = {s["id"]: s for s in report["slots"]}
+    assert slots["pixel_factory"]["status"] == "ready"
+    fw_arts = [a for a in slots["pixel_factory"]["artifacts"] if a["kind"] == "fw_dir"]
+    assert len(fw_arts) == 1
+    assert Path(fw_arts[0]["path"]).resolve() == fw_munch.resolve()
+
+    logs: list[str] = []
+    stage = extract_mod.extract_pixel_firmware(
+        factory_artifacts=[{"kind": "fw_dir", "path": str(fw_munch)}],
+        device_artifacts=[],
+        work_dir=tmp_path / "work",
+        log=logs.append,
+    )
+    assert sorted(p.name for p in (stage / "gpufw").iterdir()) == [
+        "a650_gmu.bin",
+        "a650_sqe.fw",
+        "a650_zap.b02",
+        "a650_zap.mdt",
+    ]
+    assert (stage / "fw" / "modem" / "bd_l11rgl.elf").is_file()
+    assert (stage / "fw" / "adsp.mdt").is_file()
+    assert (stage / "hexagon" / "vendor" / "etc" / "sensors" / "sns_reg_config").is_file()
+    assert (stage / "fpc" / "ta" / "fpctzappfingerprint.mdt").is_file()
+    assert not any("Pixel 5" in line for line in logs)
+    assert not any("A620" in line for line in logs)
+
+    # Removing one required GPU file must fail with the active device name and missing file.
+    (fw_munch / "gpufw" / "a650_zap.mdt").unlink()
+    with pytest.raises(InstallerError) as excinfo:
+        extract_mod.extract_pixel_firmware(
+            factory_artifacts=[{"kind": "fw_dir", "path": str(fw_munch)}],
+            device_artifacts=[],
+            work_dir=tmp_path / "work-missing",
+            log=lambda _line: None,
+        )
+    msg = str(excinfo.value)
+    assert "a650_zap.mdt" in msg
+    assert "munch" in msg
+    assert "POCO F4" in msg
+    assert "Pixel 5" not in msg
+    assert "A620" not in msg
+
+
+def test_munch_flat_firmware_dir_uses_profile_gpu_and_wlan(tmp_path: Path, monkeypatch):
+    munch = load_device_profile("munch")
+    monkeypatch.setattr(extract_mod, "ACTIVE_DEVICE", munch)
+    monkeypatch.setattr(scanner_mod, "ACTIVE_DEVICE", munch)
+
+    flat = tmp_path / "flat-munch"
+    flat.mkdir()
+    for name in ("a650_gmu.bin", "a650_sqe.fw", "a650_zap.mdt", "a650_zap.b02", "a650_zap.b03"):
+        (flat / name).write_bytes(b"FW" + name.encode() + b"\x00" * 8)
+    for name in ("a620_zap.mdt", "a620_zap.b02"):
+        (flat / name).write_bytes(b"STALE" + name.encode() + b"\x00" * 8)
+    (flat / "bd_l11rgl.elf").write_bytes(b"WLAN" + b"\x00" * 8)
+
+    stage = tmp_path / "stage"
+    extract_mod._merge_fw_directory(flat, stage, lambda _line: None)
+    assert sorted(p.name for p in (stage / "gpufw").iterdir()) == [
+        "a650_gmu.bin",
+        "a650_sqe.fw",
+        "a650_zap.b02",
+        "a650_zap.b03",
+        "a650_zap.mdt",
+    ]
+    assert (stage / "fw" / "modem" / "bd_l11rgl.elf").is_file()
+
+    # The structured wlan board-data marker alone identifies a munch fw dir.
+    wlan_only = tmp_path / "fw-munch-wlan"
+    (wlan_only / "fw" / "modem").mkdir(parents=True)
+    (wlan_only / "fw" / "modem" / "bd_l11rgl.elf").write_bytes(b"WLAN")
+    detected = scanner_mod.inspect_directory(wlan_only)
+    assert any(a.slot == "pixel_factory" and a.kind == "fw_dir" for a in detected)
+
+
+def test_redfin_firmware_staging_and_groups_unchanged(tmp_path: Path, monkeypatch):
+    redfin = load_device_profile("redfin")
+    monkeypatch.setattr(extract_mod, "ACTIVE_DEVICE", redfin)
+
+    flat = tmp_path / "fw-redfin"
+    flat.mkdir()
+    for name in ("a650_gmu.bin", "a650_sqe.fw", "a620_zap.mdt", "a620_zap.b02", "adsp.mdt"):
+        (flat / name).write_bytes(b"FW" + name.encode() + b"\x00" * 8)
+    (flat / "bdwlan-redfin.bin").write_bytes(b"WLAN" + b"\x00" * 8)
+
+    stage = tmp_path / "stage"
+    extract_mod._merge_fw_directory(flat, stage, lambda _line: None)
+    assert sorted(p.name for p in (stage / "gpufw").iterdir()) == [
+        "a620_zap.b02",
+        "a620_zap.mdt",
+        "a650_gmu.bin",
+        "a650_sqe.fw",
+    ]
+    assert (stage / "fw" / "modem" / "bdwlan-redfin.bin").is_file()
+    assert (stage / "fw" / "adsp.mdt").is_file()
+
+    red_groups = {g.id: g for g in catalog_mod.firmware_groups_for(redfin)}
+    assert red_groups["gpu"].expected_files == (
+        "gpufw/a650_gmu.bin",
+        "gpufw/a650_sqe.fw",
+        "gpufw/a620_zap.mdt",
+        "gpufw/a620_zap.b02",
+    )
+    assert red_groups["wifi"].expected_files == (
+        "fw/modem/wlanmdsp.mbn",
+        "fw/modem/modemuw.jsn",
+        "fw/modem/bdwlan-redfin.bin",
+    )
+
+
+def test_munch_firmware_groups_are_profile_driven():
+    munch = load_device_profile("munch")
+    groups = {g.id: g for g in catalog_mod.firmware_groups_for(munch)}
+    assert groups["gpu"].expected_files == tuple(f"gpufw/{n}" for n in munch.gpu_boot_fw_files)
+    assert "a650_zap.mdt" in " ".join(groups["gpu"].expected_files)
+    assert "a620" not in " ".join(groups["gpu"].expected_files).lower()
+    assert "Adreno 650" in groups["gpu"].label
+    assert "Adreno 620" not in groups["gpu"].label
+    assert "fw/modem/bd_l11rgl.elf" in groups["wifi"].expected_files
+    assert "bdwlan-redfin.bin" not in " ".join(groups["wifi"].expected_files)
+    assert "Pixel 5" not in groups["wifi"].description
+    assert "redfin" not in groups["wifi"].description
+
+
+def test_redfin_missing_gpu_error_names_profile(tmp_path: Path, monkeypatch):
+    redfin = load_device_profile("redfin")
+    monkeypatch.setattr(extract_mod, "ACTIVE_DEVICE", redfin)
+    with pytest.raises(InstallerError) as excinfo:
+        extract_mod.extract_pixel_firmware([], [], tmp_path / "work", lambda _line: None)
+    msg = str(excinfo.value)
+    assert "redfin" in msg
+    assert "Google Pixel 5" in msg
+    assert "A620" not in msg
+    for name in redfin.gpu_boot_fw_files:
+        assert name in msg

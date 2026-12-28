@@ -54,6 +54,23 @@ This starts a local server on `http://127.0.0.1:8766` and opens the installer in
 ./installer/ios27-installer clean
 ```
 
+### Munch (Xiaomi POCO F4 / Redmi K40S — experimental)
+
+```sh
+NAMI_DEVICE=munch ./installer/ios27-installer check --inputs ~/munch-inputs
+NAMI_DEVICE=munch ./installer/ios27-installer build --inputs ~/munch-inputs \
+  --output ~/munch-out --work ~/munch-work --size-gb 32 \
+  --no-touchid --no-twrp-zip --keep-apfs --dtb /path/to/live-munch.dtb
+```
+
+Supply your own inputs locally (never committed):
+- `inputs/fw-munch/gpufw/` — `a650_gmu.bin`, `a650_sqe.fw`, `a650_zap.mdt`, `a650_zap.b02`
+- `inputs/fw-munch/fw/modem/bd_l11rgl.elf` (optional `fw/adsp*`, `hexagon/`, `fpc/` trees)
+- the NamiOS OSS pack and the iOS 27.3 `iPhone12,3` (`24C69`) IPSW
+
+The live munch DTB (`--dtb`) lives outside this repository and is never committed. This path outputs the raw
+APFS rootfs and a header v1 (gzip + appended DTB, no AVB) boot image; there is no DSU writer yet.
+
 ---
 
 ## What Proprietary Files You Need to Bring
