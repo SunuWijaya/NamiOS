@@ -190,6 +190,7 @@ def cmd_build(args: argparse.Namespace) -> int:
     extra = [Path(p).expanduser().resolve() for p in (args.extra or [])]
     kexts_dir = Path(args.kexts).expanduser().resolve() if getattr(args, "kexts", None) else None
     kext_files = [Path(p).expanduser().resolve() for p in (getattr(args, "kext", None) or [])]
+    dtb_path = Path(args.dtb).expanduser().resolve() if args.dtb else None
 
     cfg = BuildConfig(
         input_dir=inputs_dir,
@@ -210,6 +211,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         repo_root=REPO_ROOT,
         pf27_dir=Path(args.pf27).expanduser() if args.pf27 else None,
         keep_stage=args.keep_stage,
+        dtb_path=dtb_path,
     )
     summary = run_build(cfg)
     if args.json:
@@ -426,6 +428,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--keep-work", action="store_true", help="Keep extracted work/ cache after build (faster rebuilds, more disk)")
     sp.add_argument("--gzip-level", type=int, default=1, choices=range(1, 10), help="Gzip level for TWRP chunks (default: 1)")
     sp.add_argument("--extra-bootarg", action="append", help="Append/override an XNU boot-arg (repeatable)")
+    sp.add_argument(
+        "--dtb",
+        metavar="PATH",
+        help="Live device FDT/DTB for header v1 devices; never committed",
+    )
     sp.add_argument("--pf27", help="Optional local PF27 builds directory")
     sp.add_argument("--keep-stage", action="store_true", help="Keep rootfs-stage directory after packing APFS")
     sp.add_argument("--json", action="store_true")
