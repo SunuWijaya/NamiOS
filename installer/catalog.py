@@ -51,6 +51,7 @@ class DeviceProfile:
     soc_addrs: dict[str, int]
     status: str = "reference"
     fdt_first: bool = False
+    supports_touchid: bool = True
 
     @property
     def base_bootargs(self) -> list[str]:
@@ -112,6 +113,7 @@ def load_device_profile(codename: str = "redfin", devices_dir: Path | None = Non
         soc_addrs=soc_addrs,
         status=str(dev.get("status", "reference")),
         fdt_first=bool(raw.get("soc", {}).get("fdt_first", False)),
+        supports_touchid=bool(raw.get("features", {}).get("touchid", False)),
     )
 
 
@@ -176,9 +178,11 @@ def build_cmdline(
     kernel's compiled-in [boot.defaults] from nami_board_gen.h).
     """
     prof = device or ACTIVE_DEVICE
-    args = list(prof.minimal_cmdline) if minimal else prof.base_bootargs
-    # Insert ufsroot immediately after rd=ufsroot0
-    rd_idx = args.index("rd=ufsroot0")
+    args = list(prof.minimal_cmdline) if minimal else list(prof.base_bootargs)
+    # Insert ufsroot immediately after the first rd=... root token (rd=ufsroot0 or rd=namiroot0)
+    rd_idx = next((i for i, a in enumerate(args) if a.startswith("rd=")), None)
+    if rd_idx is None:
+        raise ValueError("device profile minimal/base cmdline has no rd=... root token")
     args.insert(rd_idx + 1, f"ufsroot={partition_name}")
     if enable_touchid:
         args.extend(prof.touchid_cmdline)

@@ -44,6 +44,7 @@ from .catalog import (
     find_executable,
 )
 from .extract import extract_ipsw_main, extract_ipsw_touchid_sources, extract_pixel_firmware
+from .kext_select import select_device_kexts
 from .oss_pack import (
     TOYBOX_LINKS,
     ensure_pacstrip,
@@ -1002,8 +1003,14 @@ def run_build(
             "Missing required inputs: " + ", ".join(report["required_missing"]) + ". Run 'ios27-installer guide' for details."
         )
     slots = {s["id"]: s for s in report["slots"]}
-    use_touchid = cfg.enable_touchid and slots["ipsw_touchid"]["status"] == "ready"
-    if cfg.enable_touchid and not use_touchid:
+    use_touchid = (
+        cfg.enable_touchid
+        and ACTIVE_DEVICE.supports_touchid
+        and slots["ipsw_touchid"]["status"] == "ready"
+    )
+    if cfg.enable_touchid and not ACTIVE_DEVICE.supports_touchid:
+        log(f"  note: device pack '{ACTIVE_DEVICE.codename}' does not support Touch ID -> building without Touch ID.")
+    elif cfg.enable_touchid and not use_touchid:
         log("  note: Touch ID IPSW not provided -> building without Touch ID (passcode still works).")
 
     oss_root = resolve_oss_bundle(
@@ -1027,6 +1034,8 @@ def run_build(
         kext_paths=cfg.kext_paths,
         work_dir=cfg.work_dir,
     )
+    all_kexts = select_device_kexts(all_kexts, ACTIVE_DEVICE.codename, cfg.repo_root)
+    log(f"  selected {len(all_kexts)} drop-in kext(s) for device pack '{ACTIVE_DEVICE.codename}'")
     validated_kexts: list[dict[str, Any]] = []
     if all_kexts:
         log(f"  validating {len(all_kexts)} drop-in kext(s) against staged kernel KPI ABI...")

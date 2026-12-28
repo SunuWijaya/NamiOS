@@ -1406,3 +1406,79 @@ def test_kext_pack_archive_drag_and_drop_and_tamper_rejection(tmp_path: Path):
     with pytest.raises(InstallerError, match="SHA-256 mismatch"):
         collect_dropin_kexts(kexts_dir=bad_tar, work_dir=tmp_path / "work-bad")
 
+
+# ---- 11. MUNCH-05 Task 1 (profile-driven cmdline, Touch ID gate, kext selection) ----
+
+
+def test_build_cmdline_handles_namiroot0_and_keeps_redfin_shape():
+    from installer.catalog import build_cmdline, load_device_profile
+    munch = load_device_profile("munch")
+    got = build_cmdline("ios27", device=munch)
+    toks = got.split()
+    assert "rd=namiroot0" in toks and "rd=ufsroot0" not in toks
+    assert toks.index("ufsroot=ios27") == toks.index("rd=namiroot0") + 1
+    assert "rd=namiroot0" in munch.minimal_cmdline  # not mutated
+    red = build_cmdline("userdata", device=load_device_profile("redfin"))
+    rt = red.split()
+    assert rt.index("ufsroot=userdata") == rt.index("rd=ufsroot0") + 1
+
+
+def test_munch_touchid_flag_and_kext_selection(tmp_path):
+    from installer.catalog import load_device_profile
+    from installer.kext_select import load_device_kext_names, select_device_kexts
+    assert load_device_profile("munch").supports_touchid is False
+    assert load_device_profile("redfin").supports_touchid is True
+    names = load_device_kext_names("munch")
+    assert names == ["NamiCoreCrypto","NamiAMFI","QcomSoC","QcomAdrenoA6xx","QcomDisplayMDSS","QcomAudioADSP","QcomModemIPA","QcomCameraVenus","NamiPMICQcom"]
+    kdir = tmp_path / "kexts"; kdir.mkdir()
+    paths = []
+    for n in ["QcomWCN399x", *names]:
+        p = kdir / f"{n}.kext"; p.mkdir(); paths.append(p)
+    sel = select_device_kexts(paths, "munch", repo_root=REPO_ROOT)
+    assert [p.name for p in sel] == [f"{n}.kext" for n in names]
+    assert all("WCN399x" not in p.name for p in sel)
+    # missing manifest kext fails loudly
+    with pytest.raises(Exception, match="QcomDisplayMDSS"):
+        select_device_kexts([p for p in paths if p.name != "QcomDisplayMDSS.kext"], "munch", repo_root=REPO_ROOT)
+
+
+def test_kext_select_synthetic_manifest_order_and_legacy_none(tmp_path):
+    from installer.kext_select import load_device_kext_names, select_device_kexts
+
+    repo = tmp_path / "repo"
+    probe_dir = repo / "devices" / "probe"
+    probe_dir.mkdir(parents=True)
+    (probe_dir / "kexts.toml").write_text(
+        '[pack]\ndevice = "probe"\nkexts = ["B", "A"]\n',
+        encoding="utf-8",
+    )
+    assert load_device_kext_names("probe", repo_root=repo) == ["B", "A"]
+    assert load_device_kext_names("no-such-device", repo_root=repo) is None
+
+    kdir = tmp_path / "ks"
+    kdir.mkdir()
+    paths = []
+    for n in ("A", "B", "C"):
+        p = kdir / f"{n}.kext"
+        p.mkdir()
+        paths.append(p)
+    selected = select_device_kexts(paths, "probe", repo_root=repo)
+    assert [p.name for p in selected] == ["B.kext", "A.kext"]
+
+    # No manifest: legacy behaviour returns the input list unchanged.
+    legacy = select_device_kexts(paths, "no-such-device", repo_root=repo)
+    assert legacy == paths
+
+    # Missing kext named by the manifest fails loudly.
+    with pytest.raises(InstallerError, match="A"):
+        select_device_kexts([p for p in paths if p.name != "A.kext"], "probe", repo_root=repo)
+
+
+def test_build_cmdline_missing_rd_token_fails_clearly():
+    from dataclasses import replace
+    from installer.catalog import build_cmdline, load_device_profile
+
+    prof = replace(load_device_profile("redfin"), minimal_cmdline=("debug=12", "serial=1"))
+    with pytest.raises(ValueError, match=r"no rd=\.\.\."):
+        build_cmdline(device=prof, minimal=True)
+
