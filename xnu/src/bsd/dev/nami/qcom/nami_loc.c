@@ -575,7 +575,12 @@ loc_write_file(const char *path, const char *str, size_t len)
 	if (err) {
 		return err;
 	}
-	(void)nami_kpi_vnode_setsize(vp, 0, 0, ctx);
+	{
+		struct vnode_attr tva;
+		VATTR_INIT(&tva);
+		VATTR_SET(&tva, va_data_size, 0);
+		(void)vnode_setattr(vp, &tva, ctx);
+	}
 	int resid = 0;
 	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)__DECONST(char *, str), (int)len, 0, UIO_SYSSPACE, IO_UNIT,
 	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));

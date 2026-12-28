@@ -1,95 +1,73 @@
-# xnu/src: the NamiOS kernel source
+# The NamiOS kernel source
 
-`xnu/src/` is seeded directly from Apple's open-source **`xnu-12377.121.6`** (macOS 26 / Darwin 25–26,
-APSL-2.0), tagged at `xnu-12377.121.6-base`.
-
-All port changes live as regular git commits in `xnu/src/` (no `.patch` series checked into git).
-Keep the `xnu-12377.121.6-base` tag intact so the full kernel delta against stock Apple XNU can
-always be audited and exported cleanly:
+`xnu/src/` is Apple's open-source **`xnu-12377.121.6`** (APSL-2.0) with our changes as normal git commits. There are no patch files.
+The tag `xnu-12377.121.6-base` marks Apple's original. **Never move or delete it:** everything below compares against it.
 
 ```sh
 git diff --stat xnu-12377.121.6-base -- xnu/src/
-python3 tools/xnu-diff-audit.py --check
+python3 tools/xnu-diff-audit.py --summary
 ```
+
+How to build: [tools/agent/localbuild/README.md](../tools/agent/localbuild/README.md). How the parts fit together:
+[docs/namios-architecture.md](../docs/namios-architecture.md).
 
 ## Where our code lives
 
 | Folder in `xnu/src/` | What |
 |---|---|
-| `bsd/dev/nami/core/` | works on any phone: APFS and iOS 27 compatibility, file and exec hooks, telephony/audio/sensor bridges, `nami_sysctl.{c,h}` (the `nami.*` tree) |
-| `bsd/dev/nami/qcom/` | blocks of the Qualcomm chip: GPU, UFS, USB, Wi-Fi/Bluetooth/modem, camera, video, power |
-| `bsd/dev/nami/periph/` | separate chips on the board: charger, amplifiers, haptics, NFC, touch, torch |
-| `iokit/Kernel/arm/nami/` | IOKit classes (`Nami*`, and Apple's own names where iOS looks one up) |
-| `osfmk/platform/nami/` | early boot, scheduling, idle, stall and profiling code |
-| `pexpert/pexpert/arm64/NAMI.h`, `config/MASTER.arm64.nami.MacOSX` | the machine configuration (`MACHINE_CONFIG=NAMI`) |
-| `pexpert/pexpert/arm64/nami_board_gen.h` | generated from `devices/<codename>/device.toml` by `tools/gen-board.py`: do not edit it |
+| `bsd/dev/nami/core/` | Works on any phone: iOS 27 compatibility, APFS, the interfaces drivers plug into (`nami_*.h`), device-tree reader, kext loader, the `nami.*` switches |
+| `bsd/dev/nami/qcom/` | Blocks of a Qualcomm chip: power, pins, buses, UFS, USB, GPU, Wi-Fi, Bluetooth, modem, audio, camera, video |
+| `bsd/dev/nami/periph/` | Separate chips: panel, touch, amplifiers, haptics, NFC, fingerprint, charger, buttons, torch |
+| `iokit/Kernel/arm/nami/` | IOKit classes that iOS talks to (`Nami*`, or Apple's own names where iOS looks for one) |
+| `iokit/Kernel/arm/nami/qcom/` | IOKit classes that drive Qualcomm hardware: display, GPU, scaler, video |
+| `osfmk/platform/nami/` | Early boot, scheduling, idle, interrupts, profiling |
+| `config/MASTER.arm64.nami.MacOSX`, `pexpert/pexpert/arm64/NAMI.h` | The machine configuration, `MACHINE_CONFIG=NAMI` |
+| `pexpert/pexpert/arm64/nami_board_gen.h` | Names of the board properties, without any values. Made by `tools/gen-board.py`: do not edit it |
 
-Most files keep their older `sweet_*.c` / `Sweet*.cpp` names, and so do C symbols. New files are `nami_*.c` / `Nami*.cpp`
-(AGENTS.md "NamiOS names and architecture"; `pa27 names NAME` finds where an old path went).
+Files are called `nami_*.c` and `Nami*.cpp`. A few keep an older name (`qcom/flame_{wlan,sta}.c`, `core/redwood_*.c`), and many C symbols
+still start with `sweet_`. `python3 tools/agent/nami_names.py NAME` translates old names.
 
-## Size of the delta
+Driver files carry `optional config_nami_drivers` in `*/conf/files*` (cryptography and code signing have `config_nami_corecrypto` and
+`config_nami_amfi`). `NAMI_NO_DRIVERS=1` leaves all of them out, and they are then added as [kexts](../kexts/README.md).
 
-`python3 tools/xnu-diff-audit.py --summary` prints the current numbers. On `main`, 26 December 2026, against
-`xnu-12377.121.6-base`: 319 files added (+233,117 lines, BearSSL and external headers included), 108 of Apple's files modified
-(+3,353 / -129), none deleted.
+## How much we changed
 
-The tool puts every modified Apple file into one of 8 topics (0 files in `other`):
+On `main`, 28 December 2026: 406 files added (+268,221 lines, including third-party code), **107 of Apple's files changed (+2,432 / −115)**, none deleted.
 
-| Topic | Files | +Ins | -Del | Scope |
+| Topic | Files | + | − | What |
 |---|---:|---:|---:|---|
-| `build` | 20 | +269 | -28 | Makefiles, `makedefs/`, `config/MASTER`, `*/conf/files*`, host/toolchain portability |
-| `arm64-platform` | 25 | +949 | -26 | `pexpert/`, `osfmk/arm*`, `osfmk/console/`, `bsd/dev/arm/` (bring-up, GICv3, traps, pmap, serial) |
-| `iokit-hooks` | 10 | +515 | -8 | IOKit matching, init, platform driver hooks, libkern C++ runtime |
-| `crypto` | 6 | +439 | -9 | BearSSL/PRNG fallback hooks (`libkern/crypto/`, `osfmk/prng/`) |
-| `mach` | 16 | +393 | -10 | Mach IPC, scheduler, kernel debug, `printf` hooks |
-| `vm-shared-region` | 4 | +62 | -4 | Shared cache, dyld pager, non-PAC arm64e VM fixups |
-| `bsd-process` | 18 | +350 | -20 | BSD init/shutdown, iOS 27 syscalls, `posix_spawn`, `pthread`, sysctl |
-| `vfs-amfi-sandbox` | 9 | +376 | -24 | VFS, code signing, trustcache, lockdown mode, AMFI hooks |
+| `build` | 24 | 290 | 32 | Makefiles, configuration, file lists, building on Linux |
+| `arm64-platform` | 26 | 864 | 24 | Start-up, interrupts, traps, memory mapping, serial port |
+| `iokit-hooks` | 10 | 276 | 8 | IOKit matching and start-up, C++ runtime |
+| `crypto` | 0 | 0 | 0 | Nothing: `NamiCoreCrypto` registers through Apple's own interface |
+| `mach` | 16 | 393 | 10 | Mach messages, scheduler, debugging |
+| `vm-shared-region` | 4 | 62 | 4 | Shared cache and memory rules for iOS programs |
+| `bsd-process` | 18 | 355 | 20 | Start and stop, iOS 27 system calls, processes, threads |
+| `vfs-amfi-sandbox` | 9 | 192 | 17 | File system, code signing, sandbox hooks |
 
-It also reports how each edit is guarded: `sweet-guarded` (its label for our guards, `ARM64_BOARD_CONFIG_NAMI` and `CONFIG_NAMI`
-included), `arch-guarded`, `build/table`, or `unguarded` (mostly iOS 27 ABI edits).
+## Rules for Apple's files
 
-## Apple-File Hygiene Rules (for `FS-01`, `KRN-04`, `DSP-01`, `GPU-01`, `SYS-01`)
+They keep a move to Apple's next XNU release possible.
 
-To keep `xnu/src/` mechanically rebaseable onto future Apple XNU releases (iOS 27.x / iOS 28):
+1. **Put code in our own files.** In one of Apple's files, add only a short hook that calls it.
+2. **Aim for at most 100 changed lines per Apple file.** Four are above that today: `start.s`, `sched_clutch.c`, `bsd/conf/files` and
+   `machine_routines.c`.
+3. **Guard hooks** with `#if defined(ARM64_BOARD_CONFIG_NAMI)` or `CONFIG_NAMI`. Use `!defined(HAS_APPLE_PAC)` and similar for things true
+   of any non-Apple ARM chip. `CONFIG_NAMI_BRINGUP_DEBUG` is for debugging servers. Older code says `ARM64_BOARD_CONFIG_SWEET`, which the build
+   defines as well.
+4. **Never delete one of Apple's files.** Switch it off in `config/MASTER*` or `*/conf/files*`.
 
-1. **Isolate new code in files of our own** (`nami_*.c`, `Nami*.cpp`, in the folders above). Drivers, filesystem ports and
-   platform helpers MUST live in newly added (`A`) files registered via 1-line entries in `*/conf/files*`.
-2. **Keep stock Apple edits minimal.** Limit inline changes in existing Apple files (`M`) to thin
-   1–5 line call-out hooks into helpers in our files. Do not exceed **100 changed lines (`ins + del`)**
-   in any newly edited stock Apple file.
-3. **Guard platform-specific edits.** Wrap our hooks in
-   `#if defined(ARM64_BOARD_CONFIG_NAMI)` (or `CONFIG_NAMI`, `CONFIG_NAMI_BRINGUP_DEBUG` for bring-up servers). The build defines
-   `ARM64_BOARD_CONFIG_SWEET` along with it, so older guards still work. Use arch guards (`!defined(HAS_APPLE_PAC)`, `!defined(APPLE_ARM64_ARCH_FAMILY)`)
-   for generic non-Apple ARM64 behavior.
-4. **Never delete stock Apple files (`D`).** Disable unused Apple modules in `config/MASTER*` or
-   `*/conf/files*` instead.
-5. **Keep an eye on diff headroom (advisory metrics) & structural rebase checks.** `tools/xnu-diff-audit.py --check` enforces structural rebaseability:
-   - Zero deleted stock Apple files (`D`).
-   - Zero uncategorized (`other`) modified Apple files (add an explicit topic rule in
-     `tools/xnu-diff-audit.py` if a new subsystem is genuinely needed).
-   - Every topic patch applies cleanly in isolation and sequentially via `git apply --check`
-     against `xnu-12377.121.6-base`.
-   - File count (`85`), total churn (`3,000` lines), and per-file (`100` lines, plus the 6
-     KRN-01/KRN-02 grandfathered files `sleh.c`/`prng_random.c`/`pe_serial.c`/`pe_fiq.c`/`cpu.c`/`start.s`)
-     are reported as **advisory headroom metrics** so we notice drift without blocking real hardware bring-up
-     (pass `--strict-budgets` to enforce them as hard caps).
-
-## Pre-Merge Audit Commands
-
-Run before merging any kernel task branch into `main`:
+## Check before merging
 
 ```sh
-# Full per-topic and per-file audit + budget/rebaseability check (must exit 0)
-python3 tools/xnu-diff-audit.py --check
-
-# Compact summary check against HEAD (ignoring unstaged working-tree edits)
-python3 tools/xnu-diff-audit.py --target HEAD --summary --check
-
-# Export per-topic patch series and verify `git apply --check` against stock base
-python3 tools/xnu-diff-audit.py --export-patches /tmp/xnu-patches
-rm -rf /tmp/xnu-patches
-
-# Machine-readable JSON report
-python3 tools/xnu-diff-audit.py --check --json
+python3 tools/xnu-diff-audit.py --check                              # the tree as it is now
+python3 tools/xnu-diff-audit.py --target HEAD --summary --check      # the last commit, short
+python3 tools/xnu-diff-audit.py --export-patches /tmp/xnu-patches    # one patch per topic
+python3 tools/layer-audit.py --check                                 # after a full kernel build
+python3 tools/check-nami-abi.py --check
+python3 tools/build-device-kexts.py --all-devices --check-sync
 ```
+
+`xnu-diff-audit.py --check` **fails** if one of Apple's files was deleted, if a changed file belongs to no topic (add a rule to the script),
+or if a topic no longer applies to Apple's original. The numbers of files and lines are only reported, unless you add
+`--strict-budgets`.

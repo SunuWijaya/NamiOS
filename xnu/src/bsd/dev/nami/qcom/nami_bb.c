@@ -137,8 +137,7 @@ static uint32_t ipcc_intid;
 #define DB_MODEM_GLINK          ((2u << 16) | 0u)       /* client MPSS 2, signal GLINK_QMP 0 (wland ipcc.h) */
 #define DB_LPASS_GLINK          ((IPCC_CLIENT_LPASS << 16) | 0u)
 #define DB_LPASS_SMP2P          ((IPCC_CLIENT_LPASS << 16) | 2u)
-extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
-extern void sweet_spi_mask(uint32_t intid, bool masked);
+/* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
 extern volatile int sweet_display_off;
 extern uint32_t sweet_pm_idle_flags;
 void sbb_wake(void);
@@ -269,7 +268,7 @@ ring_modem(void)
 static void
 sweet_ipcc_irq(__unused void *arg)
 {
-	sweet_spi_mask(ipcc_intid, true);
+	nami_kpi_irq_set_mask(ipcc_intid, true);
 	ipcc_irq_armed = false;
 	os_atomic_inc(&ipcc_irqs, relaxed);
 	uint32_t who = ipcc_va ? ipcc_rd(IPCC_RECEIVED) : IPCC_NOBODY;
@@ -309,7 +308,8 @@ sweet_ipcc_init(void)
 		if (!nami_soc_irq(NAMI_IRQ_IPCC, &ipcc_intid)) {
 			SAY("missing ipcc board IRQ, polling only\n");
 		} else {
-			ipcc_irq_on = sweet_spi_attach(ipcc_intid, false, sweet_ipcc_irq, NULL);
+			ipcc_irq_on = (nami_kpi_irq_attach(ipcc_intid,
+			    NAMI_IRQ_LEVEL_HIGH | NAMI_IRQ_WAKE_SOURCE | NAMI_IRQ_WAKE_MODEM, sweet_ipcc_irq, NULL) == 0);
 			ipcc_irq_armed = ipcc_irq_on;
 			SAY("IPCC INTID %u %s\n", ipcc_intid, ipcc_irq_on ? "attached" : "unavailable (poll)");
 		}
@@ -362,7 +362,7 @@ sweet_ipcc_drain(void)
 	}
 	if (ipcc_irq_on && !unknown && (sweet_pm_idle_flags & 8)) {
 		ipcc_irq_armed = true;
-		sweet_spi_mask(ipcc_intid, false);
+		nami_kpi_irq_set_mask(ipcc_intid, false);
 	}
 	lck_spin_unlock(&ipcc_lock);
 	if (saw_mpss) {
@@ -431,7 +431,7 @@ sweet_ipcc_syssleep_enter(void)
 	__asm__ volatile ("dsb sy" ::: "memory");
 	if (ipcc_irq_on && !ipcc_irq_armed && !ipcc_mpss_pending && (sweet_pm_idle_flags & 8)) {
 		ipcc_irq_armed = true;
-		sweet_spi_mask(ipcc_intid, false);
+		nami_kpi_irq_set_mask(ipcc_intid, false);
 	}
 }
 

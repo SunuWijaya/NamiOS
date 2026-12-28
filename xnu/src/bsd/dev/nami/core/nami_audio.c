@@ -179,6 +179,13 @@ nami_amp_pmic_gpio(unsigned sid, unsigned peripheral, int high)
 	return (ops != NULL && ops->pmic_gpio != NULL) ? ops->pmic_gpio(sid, peripheral, high) : ENODEV;
 }
 
+int
+nami_amp_gpio_set(uint32_t gpio_id, int high)
+{
+	const struct nami_amp_ops *ops = os_atomic_load(&sa_amp_ops, acquire);
+	return (ops != NULL && ops->gpio_set != NULL) ? ops->gpio_set(gpio_id, high) : ENODEV;
+}
+
 const struct nami_mic_codec_ops *
 nami_audio_mic_codec(void)
 {

@@ -9,7 +9,7 @@ status = "verified"
 verified_on = ["redfin"]
 in_tree = true
 generic = false
-depends = ["QcomSoC"]
+depends = []
 description = "Cirrus Logic CS35L41 stereo speaker amplifiers & Halo DSP"
 sources = [
   "xnu/src/bsd/dev/nami/periph/nami_cs35l41.c",

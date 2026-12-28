@@ -57,9 +57,10 @@
 
 #define GIC_SPURIOUS_IRQ          1023    // IRQ no. for GIC spurious interrupt
 
-#define GICR_PE_SIZE              0x20000 // Size of each redistributor region
+#define GICR_PE_SIZE              0x20000 // GICv3 redistributor region stride (128 KiB)
+#define GICR_PE_SIZE_V4           0x40000 // GICv4/v4.1 redistributor region stride (256 KiB, VLPIS=1)
 
-/* GICv3 register definitions; see GICv3 spec (Arm IHI 0069G) */
+/* GICv3/GICv4 register definitions; see GICv3/v4 spec (Arm IHI 0069G) */
 #define GICD_CTLR                 0x0
 
 /* Non-secure view of GICD_CTLR (DS=0) */
@@ -75,6 +76,7 @@
 #define GICR_ISENABLER0                         0x10100
 #define GICR_IPRIORITYR0                        0x10400
 
+#define GICR_TYPER_VLPIS                        0x02ULL
 #define GICR_TYPER_AFFINITY_VALUE_SHIFT         32
 #define GICR_TYPER_LAST                         0x10
 

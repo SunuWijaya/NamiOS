@@ -9,6 +9,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+#endif
 
 namespace hakios::metal::prof {
 
@@ -71,7 +74,17 @@ inline unsigned every() {
 }
 inline bool on() { return every() != 0; }
 inline uint64_t now() {
+#if defined(__APPLE__)
+    static const mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t info{};
+        mach_timebase_info(&info);
+        if (info.denom == 0) info.numer = info.denom = 1;
+        return info;
+    }();
+    return uint64_t((__uint128_t(mach_absolute_time()) * tb.numer) / tb.denom);
+#else
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
 }
 inline void add(unsigned p, uint64_t ns) {
     state().ns[p].fetch_add(ns, std::memory_order_relaxed);

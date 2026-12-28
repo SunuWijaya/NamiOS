@@ -62,7 +62,7 @@ struct nami_blkdev_info {
 	uint32_t lun;              /* Informational LUN / unit index for log messages */
 };
 
-#define NAMI_BLKDEV_OPS_ABI_VERSION 1u
+#define NAMI_BLKDEV_OPS_ABI_VERSION 2u
 
 struct nami_blkdev_ops {
 	NAMI_ABI_HEADER;
@@ -103,6 +103,14 @@ struct nami_blkdev_ops {
 	 * so the backend can latch hardware-level write bounds, enable IRQs, etc.
 	 */
 	void (*on_ready)(void *ctx, uint64_t first_block, uint64_t nblocks, bool writable);
+
+	/*
+	 * Optional (KRN-22): narrow single-block write strictly for GPT header or
+	 * GPT entry-array blocks, used ONLY by nami_blkdev_mark_boot_slot_successful()
+	 * when explicitly enabled. Must never loosen write_blocks root-partition guards
+	 * and must independently refuse LBA 0 (MBR) and all usable partition blocks.
+	 */
+	int (*write_gpt_block)(void *ctx, uint64_t lba, const void *buf, uint32_t len);
 };
 
 /* Active root partition geometry and write-guard state. */
@@ -125,6 +133,56 @@ struct nami_gpt_header_info {
 	uint32_t esz;
 };
 
+/*
+ * Qualcomm / AOSP GPT A/B boot-slot attribute bits (bits 48..63 of 64-bit
+ * GPT partition entry attributes; verified on Pixel 5 / SM7250 LUN 0 GPT).
+ */
+#define NAMI_GPT_ATTR_PRIO_SHIFT      48u
+#define NAMI_GPT_ATTR_PRIO_MASK       (0x3ULL << NAMI_GPT_ATTR_PRIO_SHIFT)
+#define NAMI_GPT_ATTR_ACTIVE          (1ULL << 50)
+#define NAMI_GPT_ATTR_TRIES_SHIFT     51u
+#define NAMI_GPT_ATTR_TRIES_MASK      (0x7ULL << NAMI_GPT_ATTR_TRIES_SHIFT)
+#define NAMI_GPT_ATTR_SUCCESSFUL      (1ULL << 54)
+#define NAMI_GPT_ATTR_UNBOOTABLE      (1ULL << 55)
+#define NAMI_GPT_SLOT_MARK_MIN_TRIES  3u
+
+/* Read-only inspection and mark result for GPT A/B boot slots (KRN-22). */
+struct nami_gpt_slot_status {
+	uint32_t block_size;
+	uint32_t nent;
+	uint32_t esz;
+	uint32_t ent_blocks;
+	uint64_t pri_hdr_lba;
+	uint64_t pri_ent_lba;
+	uint64_t bak_hdr_lba;
+	uint64_t bak_ent_lba;          /* Physical backup entry array LBA (bak_hdr_lba - ent_blocks) */
+	uint64_t bak_hdr_ent_lba_raw;  /* Raw PartitionEntryLBA field stored in backup header */
+	uint32_t pri_hdr_crc;
+	uint32_t bak_hdr_crc;
+	uint32_t ent_crc;
+	bool     pri_valid;
+	bool     bak_valid;
+	bool     tables_match;
+	bool     has_boot_a;
+	bool     has_boot_b;
+	uint32_t boot_a_idx;
+	uint32_t boot_b_idx;
+	uint64_t boot_a_attrs;
+	uint64_t boot_b_attrs;
+	char     active_slot;          /* 'a', 'b', or '\0' if 0 or 2 active */
+	uint32_t active_count;
+	bool     already_marked;
+	bool     dry_run;
+	bool     wrote_backup;
+	bool     wrote_primary;
+	uint64_t old_attrs;
+	uint64_t new_attrs;
+	uint32_t new_ent_crc;
+	uint32_t new_pri_hdr_crc;
+	uint32_t new_bak_hdr_crc;
+	char     err_reason[96];
+};
+
 /* --- Registration --- */
 int      nami_blkdev_register(const struct nami_blkdev_ops *ops, void *ctx,
              const struct nami_blkdev_info *initial_info);
@@ -132,6 +190,7 @@ uint32_t nami_blkdev_registered_count(void);
 
 /* --- Pure helpers (compiled in both KERNEL and host unit tests) --- */
 bool     nami_blkdev_valid_block_size(uint32_t block_size);
+uint32_t nami_blkdev_crc32(uint32_t seed, const void *buf, size_t len);
 uint64_t nami_blkdev_tail_blocks(uint32_t block_size);
 uint64_t nami_blkdev_log_tail_blocks(uint32_t block_size);
 uint64_t nami_blkdev_crash_blocks(uint32_t block_size);
@@ -145,6 +204,56 @@ int      nami_blkdev_find_gpt_entry(const uint8_t *entries, uint32_t nent, uint3
 int      nami_blkdev_discover_partition(const struct nami_blkdev_ops *ops, void *ctx,
              const struct nami_blkdev_info *info, const char *want,
              struct nami_blkdev_part *part_out, void *scratch, size_t scratch_len);
+
+/*
+ * KRN-22: Strictly read-only inspection of primary + backup GPT headers, CRCs,
+ * entry-array equality, and boot_a/boot_b attribute bits.
+ * `scratch` must be at least 4 * info->block_size bytes.
+ */
+int      nami_blkdev_inspect_boot_slots(const struct nami_blkdev_ops *ops, void *ctx,
+             const struct nami_blkdev_info *info, struct nami_gpt_slot_status *out,
+             void *scratch, size_t scratch_len);
+
+/*
+ * KRN-22: Narrow single-purpose GPT slot-mark path.
+ * Validates both GPT copies completely, requires a unique active boot_a/boot_b
+ * entry (not unbootable), updates ONLY that entry's attribute bits + CRCs,
+ * writes Backup GPT first (flush + full read-back + verify), and touches
+ * Primary GPT ONLY after Backup GPT verified cleanly.
+ * When `dry_run` is true, performs zero writes and populates planned values in *out.
+ * `scratch` must be at least 4 * info->block_size bytes.
+ */
+int      nami_blkdev_mark_boot_slot_successful(const struct nami_blkdev_ops *ops, void *ctx,
+             const struct nami_blkdev_info *info, bool dry_run,
+             struct nami_gpt_slot_status *out, void *scratch, size_t scratch_len);
+
+/*
+ * KRN-22 (Step 5): Parse androidboot.bootreason=... from ABL's FDT /chosen/bootargs
+ * and return true if the boot came through the bootloader/fastboot interactive path
+ * (e.g. "reboot,bootloader", "bootloader", "fastboot") rather than a normal slot boot.
+ */
+bool     nami_blkdev_bootreason_is_bootloader(const char *fdt_bootargs,
+             char *reason_out, size_t reason_cap);
+
+/*
+ * KRN-22 (Step 5): Parse androidboot.slot_successful=yes|no|1|0 from ABL's FDT
+ * /chosen/bootargs. Sets *known_out = true when present; returns true iff yes/1.
+ */
+bool     nami_blkdev_bootargs_slot_successful(const char *fdt_bootargs, bool *known_out);
+
+/* KRN-22 (Step 5): Fail-closed auto-mark eligibility decision. */
+enum nami_slot_auto_decision {
+	NAMI_SLOT_AUTO_ARM                = 0, /* Real flashed slot boot, unmarked: wait for frame + delay */
+	NAMI_SLOT_AUTO_DISABLED           = 1, /* nami.storage.slot_mark == 0 */
+	NAMI_SLOT_AUTO_READONLY           = 2, /* Root read-only or backend has no write_gpt_block */
+	NAMI_SLOT_AUTO_NO_BOOTREASON      = 3, /* Missing FDT /chosen/bootargs or androidboot.bootreason */
+	NAMI_SLOT_AUTO_RAM_BOOT           = 4, /* Bootloader/fastboot RAM boot (bootreason has bootloader/fastboot) */
+	NAMI_SLOT_AUTO_ALREADY_SUCCESSFUL = 5, /* ABL already reported androidboot.slot_successful=yes */
+};
+
+enum nami_slot_auto_decision
+         nami_blkdev_eval_auto_mark(int slot_mark_enabled, bool writable, bool has_write_gpt,
+             const char *fdt_bootargs, char *reason_out, size_t reason_cap);
 
 /*
  * Check a device-absolute native-block write against:

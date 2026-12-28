@@ -81,17 +81,8 @@
 #include <sys/stat.h>
 #include <sys/vnode_internal.h>
 #include <sys/mount_internal.h>
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-extern int sweet_rename_swap(vfs_context_t, int, user_addr_t, int, user_addr_t, u_int);
-#if CONFIG_PROTECT
-extern uint32_t sweet_cp_emul_visflags(mount_t);
-#else
-#define sweet_cp_emul_visflags(mp) 0u
-#endif
-#else
-#define sweet_cp_emul_visflags(mp) 0u
-#endif
 #include <sys/proc_internal.h>
+#include "nami_vfs_compat.h"
 #include <sys/kauth.h>
 #include <sys/uio_internal.h>
 #include <kern/kalloc.h>
@@ -237,7 +228,7 @@ struct fd_vn_data * fg_vn_data_alloc(void);
 /* Max retries for concurrent mounts on the same covered vnode. */
 #define MAX_MOUNT_RETRIES       10
 
-static int rmdirat_internal(vfs_context_t, int, user_addr_t, enum uio_seg,
+NAMI_VFS_LINKAGE int rmdirat_internal(vfs_context_t, int, user_addr_t, enum uio_seg,
     int unlink_flags);
 
 #ifdef CONFIG_IMGSRC_ACCESS
@@ -5224,7 +5215,7 @@ bad:
  * gets called in vn_open_auth for open1. So we'll just do here what
  * nameiat() does.
  */
-static int
+NAMI_VFS_LINKAGE int
 open1at(vfs_context_t ctx, struct nameidata *ndp, int uflags,
     struct vnode_attr *vap, fp_initfn_t fp_init, void *initarg, int32_t *retval,
     int dirfd, int authfd)
@@ -5395,14 +5386,6 @@ open_dprotected_np(__unused proc_t p, struct open_dprotected_np_args *uap, int32
 	           uap->class, uap->dpflags, AT_FDCWD, AUTH_OPEN_NOAUTHFD, UIO_USERSPACE, retval);
 }
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-/* SYS-05: boot-arg sweetdsc (bsd/dev/sweet_dsc.c) */
-extern bool sweet_dsc_redirect(user_addr_t path, int flags, char *out, size_t outlen);
-extern bool sweet_dsc_redirect_stat(user_addr_t path, char *out, size_t outlen);
-extern void sweet_dsc_result(const char *path, int error);
-extern bool sweet_mg_stale(user_addr_t path, int flags);
-#endif
-
 static int
 openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
     int fd, enum uio_seg segflg, int *retval, uint64_t *objidp, fsid_t *fsidp)
@@ -5437,22 +5420,13 @@ openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
 		VATTR_SET(vap, va_fsid64, *fsidp);
 	}
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-	char alt[160];
-	if (segflg == UIO_USERSPACE && !objidp && sweet_mg_stale(path, flags)) {
-		error = ENOENT;
-		goto out;
-	}
-	if (segflg == UIO_USERSPACE && !objidp && sweet_dsc_redirect(path, flags, alt, sizeof(alt))) {
-		NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1,
-		    UIO_SYSSPACE, CAST_USER_ADDR_T(alt), ctx);
-		error = open1at(ctx, ndp, flags, vap, NULL, NULL, retval, AT_FDCWD, AUTH_OPEN_NOAUTHFD);
-		sweet_dsc_result(alt, error);
-		if (error == 0) {
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	if (segflg == UIO_USERSPACE && !objidp) {
+		int nami_rc = nami_vfs_openat_compat(ctx, ndp, path, flags, cmode, vap, retval);
+		if (nami_rc >= 0) {
+			error = nami_rc;
 			goto out;
 		}
-		VATTR_INIT(vap);
-		VATTR_SET(vap, va_mode, cmode & ACCESSPERMS);
 	}
 #endif
 	NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1,
@@ -6257,7 +6231,7 @@ linkat(__unused proc_t p, struct linkat_args *uap, __unused int32_t *retval)
  * We could add support for ACLs here too...
  */
 /* ARGSUSED */
-static int
+NAMI_VFS_LINKAGE int
 symlinkat_internal(vfs_context_t ctx, user_addr_t path_data, int fd,
     user_addr_t link, enum uio_seg segflg)
 {
@@ -7431,8 +7405,8 @@ fstatat_internal(vfs_context_t ctx, user_addr_t path, user_addr_t ub,
 	struct fileproc *fp = NULL;
 	int needsrealdev = 0;
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-	char alt[64];   /* FS-07 */
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	char alt[64];
 	if (segflg == UIO_USERSPACE && !(flag & AT_FDONLY) && sweet_dsc_redirect_stat(path, alt, sizeof(alt))) {
 		path = CAST_USER_ADDR_T(alt);
 		segflg = UIO_SYSSPACE;
@@ -7958,7 +7932,7 @@ out:
  *
  * NOTE: this will vnode_put() `vp'
  */
-static int
+NAMI_VFS_LINKAGE int
 chflags1(vnode_t vp, int flags, vfs_context_t ctx)
 {
 	struct vnode_attr va;
@@ -8048,48 +8022,6 @@ fchflags(__unused proc_t p, struct fchflags_args *uap, __unused int32_t *retval)
 
 	file_drop(uap->fd);
 	return error;
-}
-
-int
-fchflagsat(__unused proc_t p, struct fchflagsat_args *uap, __unused int32_t *retval)
-{
-	vnode_t vp;
-	vfs_context_t ctx = vfs_context_current();
-	int error, follow;
-	struct nameidata nd;
-	uint32_t wantparent = 0;
-
-	if (uap->flag & ~(AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH | AT_UNIQUE)) {
-		return EINVAL;
-	}
-#if CONFIG_FILE_LEASES
-	wantparent = WANTPARENT;
-#endif
-	AUDIT_ARG(fd, uap->fd);
-	AUDIT_ARG(fflags, uap->flags);
-	follow = (uap->flag & (AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY)) ? NOFOLLOW : FOLLOW;
-	NDINIT(&nd, LOOKUP, OP_SETATTR, follow | AUDITVNPATH1 | wantparent,
-	    UIO_USERSPACE, uap->path, ctx);
-	if (uap->flag & AT_SYMLINK_NOFOLLOW_ANY) {
-		nd.ni_flag |= NAMEI_NOFOLLOW_ANY;
-	}
-	if (uap->flag & AT_RESOLVE_BENEATH) {
-		nd.ni_flag |= NAMEI_RESOLVE_BENEATH;
-	}
-	if (uap->flag & AT_UNIQUE) {
-		nd.ni_flag |= NAMEI_UNIQUE;
-	}
-	error = nameiat(&nd, uap->fd);
-	if (error) {
-		return error;
-	}
-	vp = nd.ni_vp;
-#if CONFIG_FILE_LEASES
-	vnode_breakdirlease(nd.ni_dvp, false, O_WRONLY);
-	vnode_put(nd.ni_dvp);
-#endif
-	nameidone(&nd);
-	return chflags1(vp, uap->flags, ctx);
 }
 
 /*
@@ -8817,7 +8749,7 @@ futimes(__unused proc_t p, struct futimes_args *uap, __unused int32_t *retval)
 	return error;
 }
 
-static int
+NAMI_VFS_LINKAGE int
 truncate_validate_common(proc_t p, off_t length)
 {
 	rlim_t fsize_limit;
@@ -8835,7 +8767,7 @@ truncate_validate_common(proc_t p, off_t length)
 	return 0;
 }
 
-static int
+NAMI_VFS_LINKAGE int
 truncate_internal(vnode_t vp, off_t length, kauth_cred_t cred,
     vfs_context_t ctx, boolean_t need_auth)
 {
@@ -8922,54 +8854,27 @@ truncate(proc_t p, struct truncate_args *uap, __unused int32_t *retval)
  * Truncate a file given a file descriptor.
  */
 /* ARGSUSED */
-static int ftruncate_internal(proc_t p, int fd, off_t length, guardid_t *puguard,
-    int32_t *retval);
-
 int
 ftruncate(proc_t p, struct ftruncate_args *uap, int32_t *retval)
-{
-	return ftruncate_internal(p, uap->fd, uap->length, NULL, retval);
-}
-
-int
-guarded_ftruncate_np(proc_t p, struct guarded_ftruncate_np_args *uap, int32_t *retval)
-{
-	guardid_t uguard;
-	int error;
-
-	AUDIT_ARG(fd, uap->fd);
-	if ((error = copyin(uap->guard, &uguard, sizeof(uguard))) != 0) {
-		return error;
-	}
-	return ftruncate_internal(p, uap->fd, uap->length, &uguard, retval);
-}
-
-static int
-ftruncate_internal(proc_t p, int fd, off_t length, guardid_t *puguard, int32_t *retval)
 {
 	vnode_t vp = NULLVP;
 	struct fileproc *fp;
 	bool need_vnode_put = false;
 	int error;
 
-	AUDIT_ARG(fd, fd);
+	AUDIT_ARG(fd, uap->fd);
 
-	if ((error = truncate_validate_common(p, length))) {
+	if ((error = truncate_validate_common(p, uap->length))) {
 		return error;
 	}
 
-	if (puguard) {
-		error = fp_lookup_guarded(p, fd, *puguard, &fp, 0);
-	} else {
-		error = fp_lookup(p, fd, &fp, 0);
-	}
-	if (error) {
+	if ((error = fp_lookup(p, uap->fd, &fp, 0))) {
 		return error;
 	}
 
 	switch (FILEGLOB_DTYPE(fp->fp_glob)) {
 	case DTYPE_PSXSHM:
-		error = pshm_truncate(p, fp, fd, length, retval);
+		error = pshm_truncate(p, fp, uap->fd, uap->length, retval);
 		goto out;
 	case DTYPE_VNODE:
 		break;
@@ -9005,7 +8910,7 @@ ftruncate_internal(proc_t p, int fd, off_t length, guardid_t *puguard, int32_t *
 
 	AUDIT_ARG(vnpath, vp, ARG_VNODE1);
 
-	error = truncate_internal(vp, length, fp->fp_glob->fg_cred,
+	error = truncate_internal(vp, uap->length, fp->fp_glob->fg_cred,
 	    vfs_context_current(), false);
 	if (!error) {
 		fp->fp_glob->fg_flag |= FWASWRITTEN;
@@ -9016,7 +8921,7 @@ out:
 		vnode_put(vp);
 	}
 
-	file_drop(fd);
+	file_drop(uap->fd);
 	return error;
 }
 
@@ -9630,7 +9535,7 @@ rename_submounts_callback(mount_t mp, void *arg)
  * or both not be directories.  If target is a directory, it must be empty.
  */
 /* ARGSUSED */
-static int
+NAMI_VFS_LINKAGE int
 renameat_internal(vfs_context_t ctx, int fromfd, user_addr_t from,
     int tofd, user_addr_t to, int segflg, u_int uflags)
 {
@@ -10462,18 +10367,6 @@ rename(__unused proc_t p, struct rename_args *uap, __unused int32_t *retval)
 	           AT_FDCWD, uap->to, UIO_USERSPACE, 0);
 }
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-int sweet_renameat_internal(vfs_context_t ctx, int fromfd, user_addr_t from,
-    int tofd, user_addr_t to, enum uio_seg segflg, u_int flags);
-
-int
-sweet_renameat_internal(vfs_context_t ctx, int fromfd, user_addr_t from,
-    int tofd, user_addr_t to, enum uio_seg segflg, u_int flags)
-{
-	return renameat_internal(ctx, fromfd, from, tofd, to, segflg, flags);
-}
-#endif
-
 int
 renameatx_np(__unused proc_t p, struct renameatx_np_args *uap, __unused int32_t *retval)
 {
@@ -10487,7 +10380,7 @@ renameatx_np(__unused proc_t p, struct renameatx_np_args *uap, __unused int32_t 
 
 	int error = renameat_internal(vfs_context_current(), uap->fromfd, uap->from,
 	    uap->tofd, uap->to, UIO_USERSPACE, uap->flags);
-#if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 	if (error == ENOTSUP && (uap->flags & RENAME_SWAP)) {
 		error = sweet_rename_swap(vfs_context_current(), uap->fromfd, uap->from,
 		    uap->tofd, uap->to, uap->flags & ~RENAME_SWAP);
@@ -10513,7 +10406,7 @@ renameat(__unused proc_t p, struct renameat_args *uap, __unused int32_t *retval)
  *	vn_create:???
  */
 /* ARGSUSED */
-static int
+NAMI_VFS_LINKAGE int
 mkdir1at(vfs_context_t ctx, user_addr_t path, struct vnode_attr *vap, int fd,
     enum uio_seg segflg)
 {
@@ -10698,7 +10591,7 @@ mkdirat(proc_t p, struct mkdirat_args *uap, __unused int32_t *retval)
 	           UIO_USERSPACE);
 }
 
-static int
+NAMI_VFS_LINKAGE int
 rmdirat_internal(vfs_context_t ctx, int fd, user_addr_t dirpath,
     enum uio_seg segflg, int unlink_flags)
 {
@@ -11377,15 +11270,6 @@ int
 umask(proc_t p, struct umask_args *uap, int32_t *retval)
 {
 	return umask1(p, uap->newmask, UMASK_NOXSECURITY, retval);
-}
-
-int
-getumask(proc_t p, __unused struct getumask_args *uap, int32_t *retval)
-{
-	proc_fdlock(p);
-	*retval = p->p_fd.fd_cmask;
-	proc_fdunlock(p);
-	return 0;
 }
 
 #define REVOKE_MOUNTED_DEVICE_ENTITLEMENT                               \
@@ -13524,7 +13408,7 @@ handle_auth(vnode_t vp, u_long cmd, caddr_t data, u_long options, vfs_context_t 
  * Make a filesystem-specific control call:
  */
 /* ARGSUSED */
-static int
+NAMI_VFS_LINKAGE int
 fsctl_internal(proc_t p, vnode_t *arg_vp, u_long cmd, user_addr_t udata, u_long options, vfs_context_t ctx)
 {
 	int error = 0;
@@ -13836,28 +13720,9 @@ outdrop:
 	return error;
 }
 
-static int fsctlat_internal(proc_t p, int fd, user_addr_t path, u_long cmd,
-    user_addr_t data, u_int options);
-
 /* ARGSUSED */
 int
 fsctl(proc_t p, struct fsctl_args *uap, __unused int32_t *retval)
-{
-	return fsctlat_internal(p, AT_FDCWD, uap->path, uap->cmd,
-	    (user_addr_t)uap->data, uap->options);
-}
-
-/* ARGSUSED */
-int
-fsctlat(proc_t p, struct fsctlat_args *uap, __unused int32_t *retval)
-{
-	return fsctlat_internal(p, uap->fd, uap->path, uap->cmd,
-	    (user_addr_t)uap->data, uap->options);
-}
-
-static int
-fsctlat_internal(proc_t p, int fd, user_addr_t path, u_long cmd,
-    user_addr_t data, u_int options)
 {
 	int error;
 	struct nameidata nd;
@@ -13865,8 +13730,8 @@ fsctlat_internal(proc_t p, int fd, user_addr_t path, u_long cmd,
 	vnode_t vp = NULL;
 	vfs_context_t ctx = vfs_context_current();
 
-	AUDIT_ARG(cmd, (int)cmd);
-	AUDIT_ARG(value32, options);
+	AUDIT_ARG(cmd, (int)uap->cmd);
+	AUDIT_ARG(value32, uap->options);
 	/* Get the vnode for the file we are getting info on:  */
 	nameiflags = 0;
 	//
@@ -13875,38 +13740,38 @@ fsctlat_internal(proc_t p, int fd, user_addr_t path, u_long cmd,
 	// lest the caller mistakenly thinks the only open is their own (but in
 	// reality it's someone elses).
 	//
-	if (cmd == FSIOC_FD_ONLY_OPEN_ONCE) {
+	if (uap->cmd == FSIOC_FD_ONLY_OPEN_ONCE) {
 		return EINVAL;
 	}
-	if ((options & (FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY)) == 0) {
+	if ((uap->options & (FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY)) == 0) {
 		nameiflags |= FOLLOW;
 	}
-	if (cmd == FSIOC_FIRMLINK_CTL) {
+	if (uap->cmd == FSIOC_FIRMLINK_CTL) {
 		nameiflags |= (CN_FIRMLINK_NOFOLLOW | NOCACHE);
 	}
 	NDINIT(&nd, LOOKUP, OP_FSCTL, nameiflags | AUDITVNPATH1,
-	    UIO_USERSPACE, path, ctx);
-	if (options & FSOPT_NOFOLLOW_ANY) {
+	    UIO_USERSPACE, uap->path, ctx);
+	if (uap->options & FSOPT_NOFOLLOW_ANY) {
 		nd.ni_flag |= NAMEI_NOFOLLOW_ANY;
 	}
-	if (options & FSOPT_UNIQUE) {
+	if (uap->options & FSOPT_UNIQUE) {
 		nd.ni_flag |= NAMEI_UNIQUE;
 	}
 
-	if ((error = nameiat(&nd, fd))) {
+	if ((error = namei(&nd))) {
 		goto done;
 	}
 	vp = nd.ni_vp;
 	nameidone(&nd);
 
 #if CONFIG_MACF
-	error = mac_mount_check_fsctl(ctx, vnode_mount(vp), cmd);
+	error = mac_mount_check_fsctl(ctx, vnode_mount(vp), uap->cmd);
 	if (error) {
 		goto done;
 	}
 #endif
 
-	error = fsctl_internal(p, &vp, cmd, data, options, ctx);
+	error = fsctl_internal(p, &vp, uap->cmd, (user_addr_t)uap->data, uap->options, ctx);
 
 done:
 	if (vp) {
@@ -15684,47 +15549,3 @@ fs_snapshot(__unused proc_t p, struct fs_snapshot_args *uap,
 
 	return error;
 }
-
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-int sweet_vfs_mkdir(const char *path, int mode);
-int sweet_vfs_symlink(const char *target, const char *link);
-int sweet_vfs_unlink(const char *path);
-int sweet_vfs_rename(const char *from, const char *to);
-int sweet_vfs_rmdir(const char *path);
-
-int
-sweet_vfs_mkdir(const char *path, int mode)
-{
-	struct vnode_attr va;
-	VATTR_INIT(&va);
-	VATTR_SET(&va, va_mode, (mode & ACCESSPERMS) & ~0);
-	return mkdir1at(vfs_context_kernel(), CAST_USER_ADDR_T(path), &va, AT_FDCWD, UIO_SYSSPACE);
-}
-
-int
-sweet_vfs_symlink(const char *target, const char *link)
-{
-	return symlinkat_internal(vfs_context_kernel(), CAST_USER_ADDR_T(target), AT_FDCWD,
-	           CAST_USER_ADDR_T(link), UIO_SYSSPACE);
-}
-
-int
-sweet_vfs_unlink(const char *path)
-{
-	return unlink1(vfs_context_kernel(), NULLVP, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
-}
-
-int
-sweet_vfs_rename(const char *from, const char *to)
-{
-	return renameat_internal(vfs_context_kernel(), AT_FDCWD, CAST_USER_ADDR_T(from),
-	           AT_FDCWD, CAST_USER_ADDR_T(to), UIO_SYSSPACE, RENAME_NOFOLLOW_ANY);
-}
-
-int
-sweet_vfs_rmdir(const char *path)
-{
-	return rmdirat_internal(vfs_context_kernel(), AT_FDCWD, CAST_USER_ADDR_T(path),
-	           UIO_SYSSPACE, 0);
-}
-#endif /* ARM64_BOARD_CONFIG_SWEET */

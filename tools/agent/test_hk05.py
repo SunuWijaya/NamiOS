@@ -666,6 +666,61 @@ class Phase3TrainAndTestRunnerTests(unittest.TestCase, SandboxMixin):
         self.assertEqual(e10.get('PA_ACTOR'), 'DSP-15/mcp')
         shutil.rmtree(ns['config'].PF_ROOT, ignore_errors=True)
 
+    def test_krn22_slot_check_preserves_successful_and_resets_on_flash(self):
+        """KRN-22 Option A: slot-check skips --set-active when slot-successful==yes, but resets with --reset."""
+        def run_case(vars_map, extra_args=()):
+            fake_fb = Path(self.pf) / 'fake-fastboot'
+            log_file = Path(self.pf) / 'fb-calls.txt'
+            log_file.write_text('')
+            fake_fb.write_text(
+                '#!/usr/bin/env python3\n'
+                'import json, sys\n'
+                f'vars_map = {json.dumps(vars_map)}\n'
+                f'open({str(log_file)!r}, "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
+                'if len(sys.argv) >= 3 and sys.argv[1] == "getvar":\n'
+                '    k = sys.argv[2]\n'
+                '    if k in vars_map:\n'
+                '        sys.stderr.write(f"{k}: {vars_map[k]}\\nFinished.\\n")\n'
+                '        sys.exit(0)\n'
+                'sys.exit(0)\n'
+            )
+            fake_fb.chmod(0o755)
+            env = dict(os.environ, PF=str(self.pf), P=str(self.pf), FB=str(fake_fb), PA_ACTOR='KRN-22/test')
+            r = subprocess.run(
+                ['python3', '-I', str(Path(__file__).resolve().parent / 'phonelog.py'), 'slot-check', '--when', 'test', '--verbose', *extra_args],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return log_file.read_text().splitlines(), r.stdout
+
+        # 1. Marked successful + low retry (e.g. 1): MUST NOT run --set-active
+        lines, out = run_case({
+            'current-slot': 'a',
+            'slot-unbootable:a': 'no',
+            'slot-successful:a': 'yes',
+            'slot-retry-count:a': '1',
+        })
+        self.assertFalse(any('--set-active' in ln for ln in lines), f'unexpected reset: {lines}')
+        self.assertIn('successful=yes', out)
+
+        # 2. Unmarked + retry <= 2: MUST run --set-active=a (HK-05 safety preserved)
+        lines, _ = run_case({
+            'current-slot': 'a',
+            'slot-unbootable:a': 'no',
+            'slot-successful:a': 'no',
+            'slot-retry-count:a': '2',
+        })
+        self.assertTrue(any(ln == '--set-active=a' for ln in lines), f'missing reset: {lines}')
+
+        # 3. Marked successful + --reset (after flash-boot, Option A): MUST run --set-active=a
+        lines, _ = run_case({
+            'current-slot': 'a',
+            'slot-unbootable:a': 'no',
+            'slot-successful:a': 'yes',
+            'slot-retry-count:a': '3',
+        }, extra_args=('--reset',))
+        self.assertTrue(any(ln == '--set-active=a' for ln in lines), f'missing flash reset: {lines}')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

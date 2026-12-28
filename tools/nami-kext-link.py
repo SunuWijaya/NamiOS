@@ -29,6 +29,8 @@ from typing import Callable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_EXPORTS_DIR = REPO_ROOT / "xnu" / "src" / "config"
+if not DEFAULT_EXPORTS_DIR.is_dir() and (REPO_ROOT / "kpi-exports.txt").is_file():
+    DEFAULT_EXPORTS_DIR = REPO_ROOT / "kpi-exports.txt"  # running from an unpacked nami-kext-sdk
 DEFAULT_CORE_EXPORTS = REPO_ROOT / "tools" / "nami-core.exports"
 
 PAGE_SIZE = 0x4000  # 16 KiB ARM64 granule
@@ -430,8 +432,12 @@ def extract_kernel_symbols(kernel_path: str | os.PathLike[str]) -> tuple[dict[st
 
 
 def read_header_kpi_abi_version(repo_root: Path = REPO_ROOT) -> int:
-    kpi_h = repo_root / "xnu" / "src" / "bsd" / "dev" / "nami" / "core" / "nami_kpi.h"
-    if kpi_h.is_file():
+    for kpi_h in (
+        repo_root / "xnu" / "src" / "bsd" / "dev" / "nami" / "core" / "nami_kpi.h",
+        repo_root / "include" / "nami" / "core" / "nami_kpi.h",  # nami-kext-sdk
+    ):
+        if not kpi_h.is_file():
+            continue
         m = re.search(r"#\s*define\s+NAMI_KPI_ABI_VERSION\s+(\d+)u?\b", kpi_h.read_text(encoding="utf-8"))
         if m:
             return int(m.group(1))

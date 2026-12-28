@@ -72,6 +72,12 @@ bool nami_cpu_topo_parse_fdt(struct nami_cpu_topo *out);
 int nami_cpu_topo_lookup_xnu_type(const struct nami_cpu_topo *topo, uint64_t mpidr, uint32_t cpu_id);
 
 /*
+ * Look up 0-based performance tier index (0 .. num_tiers-1) for a CPU by MPIDR (with cpu_id fallback).
+ * Returns -1 when topo is NULL or invalid.
+ */
+int nami_cpu_topo_lookup_tier_index(const struct nami_cpu_topo *topo, uint64_t mpidr, uint32_t cpu_id);
+
+/*
  * Format a concise human- and machine-readable summary for nami.sched.cpu_topology.
  * Returns number of bytes written (excluding NUL).
  */
@@ -80,15 +86,29 @@ size_t nami_cpu_topo_format(const struct nami_cpu_topo *fdt_topo,
     uint32_t rt_num_clusters, const char *src_tag, char *buf, size_t cap);
 
 /*
- * Runtime ARMv8.3+ Pointer Authentication (PAC) capability decode from ID_AA64ISAR1_EL1.
- * Checks APA[7:4], API[11:8], GPA[27:24], and GPI[31:28].
+ * Runtime ARMv8.3+ / ARMv8.6+ / ARMv9 Pointer Authentication (PAC) capability decode.
+ *   ID_AA64ISAR1_EL1: APA[7:4], API[11:8], GPA[27:24], GPI[31:28] (QARMA5 / impl-def)
+ *   ID_AA64ISAR2_EL1: GPA3[11:8], APA3[15:12] (ARMv8.6/v9 QARMA3: Cortex-X3/X4/A715/A720/A520)
  */
 #define NAMI_ISAR1_PAC_MASK (((0xfULL << 4) | (0xfULL << 8) | (0xfULL << 24) | (0xfULL << 28)))
+#define NAMI_ISAR2_PAC_MASK (((0xfULL << 8) | (0xfULL << 12)))
 
 static inline bool
 nami_pac_isar1_has_pac(uint64_t isar1)
 {
 	return (isar1 & NAMI_ISAR1_PAC_MASK) != 0;
+}
+
+static inline bool
+nami_pac_isar2_has_pac(uint64_t isar2)
+{
+	return (isar2 & NAMI_ISAR2_PAC_MASK) != 0;
+}
+
+static inline bool
+nami_pac_has_pac(uint64_t isar1, uint64_t isar2)
+{
+	return nami_pac_isar1_has_pac(isar1) || nami_pac_isar2_has_pac(isar2);
 }
 
 static inline bool

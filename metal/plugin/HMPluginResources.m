@@ -944,6 +944,9 @@ HM_REFUSES_OUT_LOUD
 	if (_buffer != NULL) {
 		hakios_metal_buffer_free(_buffer);   /* a command buffer still using it keeps its own reference */
 	}
+	if (_iosurface != NULL) {
+		CFRelease(_iosurface);
+	}
 	if (_heap != nil) {
 		[_heap hakiosReleaseCounted:_heapBytes];
 		[_heap release];
@@ -969,6 +972,22 @@ HM_REFUSES_OUT_LOUD
 	_zeroCopy = YES;
 	return self;
 }
+
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device iosurface:(IOSurfaceRef)surface buffer:(hakios_metal_buffer *)buf
+{
+	self = [super init];
+	if (self == nil) return nil;
+	_buffer = buf;
+	_device = [device retain];
+	if (surface != NULL) {
+		CFRetain(surface);
+		_iosurface = surface;
+	}
+	_zeroCopy = YES;
+	return self;
+}
+
+- (IOSurfaceRef)iosurface { return _iosurface; }
 
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length
 {
@@ -1077,7 +1096,13 @@ HM_REFUSES_OUT_LOUD
 
 - (hakios_metal_buffer *)hakiosBuffer { return _buffer; }
 
-- (void *)contents          { return (_callerBytes != NULL && _callerWritable) ? _callerBytes : hakios_metal_buffer_contents(_buffer); }
+- (void *)contents
+{
+	if (_callerBytes != NULL && _callerWritable) return _callerBytes;
+	void *p = hakios_metal_buffer_contents(_buffer);
+	if (p == NULL && _iosurface != NULL) p = IOSurfaceGetBaseAddress(_iosurface);
+	return p;
+}
 - (NSUInteger)length        { return (NSUInteger)hakios_metal_buffer_length(_buffer); }
 - (uint64_t)gpuAddress      { return hakios_metal_buffer_gpu_address(_buffer); }
 - (NSUInteger)allocatedSize { return [self length]; }
@@ -1125,13 +1150,16 @@ HM_REFUSES_OUT_LOUD
 		[self hakiosTakeCallerBytes];
 		os_unfair_lock_unlock(&_syncLock);
 	}
-	usage = [descriptor usage] == MTLTextureUsageUnknown ? (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)
-							      : [descriptor usage];
+	usage = [descriptor usage] == MTLTextureUsageUnknown
+		    ? ([descriptor textureType] == MTLTextureTypeTextureBuffer
+			   ? (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite)
+			   : (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))
+		    : [descriptor usage];
 	usage &= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
 	texture = hakios_metal_texture_new_buffer(_buffer, (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat],
 						  (unsigned)[descriptor width], (unsigned)[descriptor height], (unsigned)usage, (uint64_t)offset,
 						  (uint64_t)bytesPerRow);
-	if (texture == NULL && (bytesPerRow % 64 != 0 || offset % 64 != 0)) {
+	if (texture == NULL && [descriptor textureType] != MTLTextureTypeTextureBuffer && (bytesPerRow % 64 != 0 || offset % 64 != 0)) {
 		const uint8_t *base = [self hakiosHasCallerBytes] ? (const uint8_t *)_callerBytes : (const uint8_t *)hakios_metal_buffer_contents(_buffer);
 		const uint8_t *from = base != NULL ? base + offset : NULL;
 
@@ -1387,7 +1415,8 @@ HM_REFUSES_OUT_LOUD
 {
 	const unsigned type = hakios_metal_texture_type(_texture);
 
-	return type == MTLTextureType2DArray || type == MTLTextureType1DArray ? hakios_metal_texture_depth(_texture) :
+	return type == MTLTextureType2DArray || type == MTLTextureType1DArray || type == MTLTextureType2DMultisampleArray
+		   ? hakios_metal_texture_depth(_texture) :
 	       type == MTLTextureTypeCubeArray ? hakios_metal_texture_depth(_texture) / 6 : 1;
 }
 - (NSUInteger)sampleCount           { return _hmMsWanted > 1 ? _hmMsWanted : hakios_metal_texture_samples(_texture); }
@@ -2024,7 +2053,7 @@ hm_ycbcr_kind(IOSurfaceRef surface, int *matrix, int *full)
 {
 	const MTLTextureType t = [self textureType];
 
-	return t == MTLTextureType2DArray || t == MTLTextureType1DArray ? [self arrayLength] :
+	return t == MTLTextureType2DArray || t == MTLTextureType1DArray || t == MTLTextureType2DMultisampleArray ? [self arrayLength] :
 	       t == MTLTextureTypeCubeArray ? 6 * [self arrayLength] :
 	       t == MTLTextureTypeCube ? 6 : 1;
 }
@@ -2155,7 +2184,8 @@ hm_ycbcr_kind(IOSurfaceRef surface, int *matrix, int *full)
 		([descriptor respondsToSelector:sLvlsOld] ?
 			((NSRange (*)(id, SEL))objc_msgSend)(descriptor, sLvlsOld) :
 			NSMakeRange(0, [self mipmapLevelCount]));
-	const NSUInteger allSlices = [self textureType] == MTLTextureType2DArray || [self textureType] == MTLTextureType1DArray ? [self arrayLength] :
+	const NSUInteger allSlices = [self textureType] == MTLTextureType2DArray || [self textureType] == MTLTextureType1DArray ||
+				     [self textureType] == MTLTextureType2DMultisampleArray ? [self arrayLength] :
 				     [self textureType] == MTLTextureTypeCubeArray ? 6 * [self arrayLength] :
 				     [self textureType] == MTLTextureTypeCube ? 6 : 1;
 	NSRange slices = [descriptor respondsToSelector:sSlcs] ?

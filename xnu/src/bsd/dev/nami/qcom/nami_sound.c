@@ -82,6 +82,7 @@ extern kern_return_t thread_terminate(thread_t thread);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
 #include "nami_audio.h"
+#include "nami_qcom_audio.h"
 #include "nami_gpu.h"
 int sweet_sound_cmd(const char *s, const char *end);
 
@@ -714,7 +715,7 @@ space_get(unsigned user)
 			SAY("no GPU-pool memory below 4 GB for the DSP's buffers\n");
 			ok = false;
 		} else {
-			buffer = nami_kpi_io_map_unmappable(buffer_pa, SHARED_BYTES, VM_WIMG_WCOMB);
+			buffer = nami_kpi_io_map(buffer_pa, SHARED_BYTES, NAMI_IO_MAP_WCOMB);
 			ok = buffer != 0;
 			if (ok) {
 				bzero((void *)buffer, SHARED_BYTES);

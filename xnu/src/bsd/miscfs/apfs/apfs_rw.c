@@ -641,6 +641,9 @@ rw_push_cb(vnode_t vp, __unused void *arg)
 	if (!vnode_isreg(vp) || ubc_getsize(vp) == 0 || (node = NODE(vp)) == NULL) {
 		return VNODE_RETURNED;
 	}
+	if (node->n_mount->rm_stopping || vfs_isforce(node->n_mount->rm_mp) || vfs_shutdown_in_progress()) {
+		return VNODE_RETURNED_DONE;
+	}
 	clean = node_is_clean(node);
 	if (clean) {
 		rw_push_clean++;
@@ -674,6 +677,13 @@ rw_push_listed(struct apfs_rwmount *rm)
 	lck_spin_lock(&rm->rm_dirty_spin);
 	LIST_SWAP(&rm->rm_dirty_nodes, &rm->rm_dirty_work, apfs_rwnode, n_dirty_link);
 	while ((node = LIST_FIRST(&rm->rm_dirty_work)) != NULL) {
+		if (rm->rm_stopping || vfs_isforce(rm->rm_mp) || vfs_shutdown_in_progress()) {
+			while ((node = LIST_FIRST(&rm->rm_dirty_work)) != NULL) {
+				LIST_REMOVE(node, n_dirty_link);
+				LIST_INSERT_HEAD(&rm->rm_dirty_nodes, node, n_dirty_link);
+			}
+			break;
+		}
 		vnode_t vp = node->n_vp;
 		int vid = (int)node->n_vid;
 
@@ -724,6 +734,9 @@ rw_push_check_cb(vnode_t vp, __unused void *arg)
 		return VNODE_RETURNED;
 	}
 	rm = node->n_mount;
+	if (rm->rm_stopping || vfs_isforce(rm->rm_mp) || vfs_shutdown_in_progress()) {
+		return VNODE_RETURNED_DONE;
+	}
 	lck_spin_lock(&rm->rm_dirty_spin);
 	missed = node->n_vp != NULLVP && !node->n_listed && !node_is_clean(node);
 	if (missed) {
@@ -2324,12 +2337,24 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
 /* ---- ioctls ---- */
 
 /*
- * APFS's "mark purgeable" (PosterBoard asks it of its whole store and fails without it): taken, nothing done.
+ * APFS purgeable & directory-stats fsctls (PosterBoard, nsurlsessiond CacheDelete, SpotlightDaemon searchd):
+ *   RW_APFSIOC_MARK_PURGEABLE     (0xc0084a44): legacy 8-byte purgeable flags.
+ *   RW_APFSIOC_MARK_PURGEABLE_EXT (0xc0304a6f): iOS 27.3 48-byte purgeable-with-expiration (nsurlsessiond
+ *       CacheDelete + PosterFoundation pf_setPurgable:afterDate:error:); ENOTTY triggered 23,544 error logs/boot.
+ *   RW_APFSIOC_DIR_STATS_OP       (0xc1104a71): iOS 27.3 272-byte dir-stats get/set (SpotlightDaemon searchd).
  * SPOTLIGHT_IOC_GET_MOUNT_TIME / _GET_LAST_MTIME: fseventsd's. RAMFSIOC_GET/SET_DOCID and _GENCOUNT: a file's
  * document ID and write generation, read and put back by var_store (the memory filesystem's numbers, kept: what
  * moves the data volume from its archive into this volume uses them). F_FULLFSYNC and F_BARRIERFSYNC: a commit.
  */
+struct rw_apfs_purgeable_ext {
+	uint8_t raw[48];
+};
+struct rw_apfs_dir_stats_op {
+	uint8_t raw[0x110];
+};
 #define RW_APFSIOC_MARK_PURGEABLE       _IOWR('J', 68, uint64_t)
+#define RW_APFSIOC_MARK_PURGEABLE_EXT   _IOWR('J', 111, struct rw_apfs_purgeable_ext)
+#define RW_APFSIOC_DIR_STATS_OP         _IOWR('J', 113, struct rw_apfs_dir_stats_op)
 #define RAMFSIOC_GET_DOCID              _IOR('r', 1, uint32_t)
 #define RAMFSIOC_SET_DOCID              _IOW('r', 2, uint32_t)
 #define RAMFSIOC_GET_GENCOUNT           _IOR('r', 3, uint32_t)
@@ -2347,6 +2372,8 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 
 	switch (ap->a_command) {
 	case RW_APFSIOC_MARK_PURGEABLE:
+	case RW_APFSIOC_MARK_PURGEABLE_EXT:
+	case RW_APFSIOC_DIR_STATS_OP:
 		return 0;
 	case SPOTLIGHT_IOC_GET_MOUNT_TIME:
 		*value = rm->rm_mount_time;

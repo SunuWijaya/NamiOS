@@ -45,8 +45,9 @@ using namespace a6xx;
 
 
 // what the RB, SP_FS_MRT and the 2D engine's destination are given: the colour column of fd6_format_table.c, which
-// differs from the TP's FMT for RGB10A2 (10_10_10_2_UNORM_DEST)
+// differs from the TP's FMT for RGB10A2 (10_10_10_2_UNORM_DEST) and A1BGR5Unorm (5_5_5_1_UNORM / XYZW)
 a6xx_format colorFmt(const FormatInfo& f) { return f.rbFmt != FMT6_NONE ? f.rbFmt : f.fmt6; }
+a3xx_color_swap colorSwap(const FormatInfo& f) { return f.hasRbSwap ? f.rbSwap : f.swap; }
 
 
 const char* stageName(const Stage& s) { return s.k.name != nullptr ? s.k.name : s.kind == kStageVertex ? "the vertex stage" : "the fragment stage"; }
@@ -147,7 +148,7 @@ MrtWords mrtWords(const Texture& t, uint32_t level, uint32_t slice = 0, bool lay
     // (redfin ws-hm-ubwc) a compressed target's swap is WZYX, as fd6_color_swap gives it for every tiled layout ("CCU
     // ignores swap and always uses WZYX when tiled", fd6_format_table.c): the order the TP's WZYX descriptor
     // (ubwcDescriptor), the 2D engine's UBWC source and destination, and the fill all take the layout in
-    m.bufInfo = rbMrtBufInfo(colorFmt(f), t.compressed() ? TILE6_3 : TILE6_LINEAR, t.compressed() ? WZYX : f.swap);
+    m.bufInfo = rbMrtBufInfo(colorFmt(f), t.compressed() ? TILE6_3 : TILE6_LINEAR, t.compressed() ? WZYX : colorSwap(f));
     if (t.compressed()) {
         // its flag buffer, as tu6_emit_mrt / fd6 emit_mrt write it (fd6_view.c's FLAG_BUFFER_PITCH: the pitch, the layer
         // size over 4); RB_RENDER_CNTL.FLAG_MRTS turns its use on
@@ -677,6 +678,7 @@ bool clearWords(const FormatInfo& f, const double colour[4], ClearWords* out, st
     // (5- and 6-bit channels go through the 2D engine's 8-bit unorm too: turnip's format_to_ifmt picks by the red
     // channel's size, 4, 5 and 8 alike, tu_clear_blit.cc:55-59)
     case FMT6_8_UNORM: case FMT6_8_8_UNORM: case FMT6_8_8_8_8_UNORM: case FMT6_5_6_5_UNORM: case FMT6_5_5_5_1_UNORM:
+    case FMT6_4_4_4_4_UNORM: case FMT6_1_5_5_5_UNORM:
         out->ifmt = f.srgb ? R2D_UNORM8_SRGB : R2D_UNORM8;
         for (uint32_t i = 0; i < channels; i++) {
             const float linear = float(colour[i]);
@@ -699,6 +701,7 @@ bool clearWords(const FormatInfo& f, const double colour[4], ClearWords* out, st
         }
         return true;
     case FMT6_16_16_UINT: case FMT6_16_16_SINT: case FMT6_16_16_16_16_UINT: case FMT6_16_16_16_16_SINT:
+    case FMT6_10_10_10_2_UINT:
         out->ifmt = R2D_INT16;
         for (uint32_t i = 0; i < channels; i++) {
             if (!intClearChannel(f, i, colour[i], &out->value[i], why)) return false;
@@ -891,7 +894,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
         }
         if (!tex->isShaped(kt)) {
             return refuse(why, name() + " samples texture " + n(t) + " as " +
-                                   (kt.dim == kTexDim1D ? "1D" : kt.dim == kTexDim2D ? "2D" : kt.dim == kTexDim3D ? "3D" : kt.dim == kTexDimCube ? "a cube" : kt.dim == kTexDimMS ? "2D multisample" : "another kind") +
+                                   (kt.dim == kTexDim1D ? "1D" : kt.dim == kTexDim2D ? "2D" : kt.dim == kTexDim3D ? "3D" : kt.dim == kTexDimCube ? "a cube" : kt.dim == kTexDimMS ? "2D multisample" : kt.dim == kTexDimBuf ? "a texture buffer" : "another kind") +
                                    (kt.isArray ? " array" : "") + " and texture " + n(t) + " is of type " + n(uint32_t(tex->type())) +
                                    ": 1D, 2D, 2D array, 2D multisample, cube and 3D, each as itself, are served in a draw");
         }
@@ -1040,7 +1043,8 @@ bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindin
                 }
                 const Texture* tex = b->textures[i];
                 const bool storable = tex->type() == TextureType::k2D || tex->type() == TextureType::k2DArray ||
-                                      tex->type() == TextureType::k3D || tex->type() == TextureType::k1DArray;
+                                      tex->type() == TextureType::k3D || tex->type() == TextureType::k1DArray ||
+                                      tex->type() == TextureType::kTextureBuffer;
                 if (!tex->isShaped(kt) || !storable) {
                     return refuse(why, std::string(stageName(*s)) + " addresses texture " + n(i) + " as an image of type " + n(uint32_t(tex->type())) +
                                            ": 2D, 2D-array, 3D and 1D-array images are served in a draw");
@@ -1313,7 +1317,7 @@ void fillStream(pm4::Stream& stream, const Texture& target, const ClearWords& c,
                                                 A6XX_RB_2D_DST_PITCH(uint32_t(L.pitch))});
         regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {uint32_t(target.flagAddress()), uint32_t(target.flagAddress() >> 32), A6XX_RB_2D_DST_FLAGS_PITCH(target.flagPitch())});
     } else {
-        regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(colorFmt(f), tile, f.swap, f.srgb), uint32_t(at), uint32_t(at >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(L.pitch))});
+        regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(colorFmt(f), tile, colorSwap(f), f.srgb), uint32_t(at), uint32_t(at >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(L.pitch))});
         regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
     }
     command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
@@ -1406,21 +1410,21 @@ bool checkTarget(const RenderPass& pass, std::string* why) {
         const FormatInfo& f = t.info();
         // (attachment 0's sentences are the ones a single target always had; a later one's name its index)
         const std::string which = "colour attachment " + n(i), of = i == 0 ? std::string() : " of " + which, at = i == 0 ? std::string() : which + ": ";
-        if (f.xr != 0) {
-            return refuse(why, at + "a " + f.name + " texture as a colour attachment: the extended-range formats are sampled alone (no A6xx format writes them)");
+        if (f.xr != 0 || f.sampledOnly) {
+            return refuse(why, at + "a " + f.name + " texture as a colour attachment: this format is sampled alone (no A6xx format writes it)");
         }
         if ((t.usage() & kTextureUsageRenderTarget) == 0) {
             return refuse(why, "the " + n(t.width()) + " x " + n(t.height()) + " " + f.name + " texture" + of +
                                    " was made without render-target usage (MTLTextureUsageRenderTarget, 4); a draw needs it");
         }
         if (t.type() != TextureType::k2D && t.type() != TextureType::k2DMultisample && t.type() != TextureType::k2DArray && t.type() != TextureType::kCube &&
-            t.type() != TextureType::k3D && t.type() != TextureType::kCubeArray) {
+            t.type() != TextureType::k3D && t.type() != TextureType::kCubeArray && t.type() != TextureType::k2DMultisampleArray) {
             return refuse(why, at + "a colour attachment of texture type " + n(uint32_t(t.type())) +
-                                   ": 2D (2), 2D multisample (4), a 2D array's layer (3), a cube's or cube array's face (5, 6) and a 3D texture's plane (7) are served");
+                                   ": 2D (2), 2D multisample (4, 8), a 2D array's layer (3), a cube's or cube array's face (5, 6) and a 3D texture's plane (7) are served");
         }
-        // a slice of a 2D array, a cube (array) or a 3D texture (Texture::depth() counts them all: layers, faces, planes)
+        // a slice of a 2D array, a 2D multisample array, a cube (array) or a 3D texture (Texture::depth() counts them all: layers, faces, planes)
         const uint32_t slices = (t.type() == TextureType::k2DArray || t.type() == TextureType::kCube || t.type() == TextureType::kCubeArray ||
-                                 t.type() == TextureType::k3D) ? t.depth() : 1;
+                                 t.type() == TextureType::k3D || t.type() == TextureType::k2DMultisampleArray) ? t.depth() : 1;
         if (a.slice >= slices) {
             return refuse(why, at + "slice " + n(a.slice) + " of a texture of " + n(slices));
         }
@@ -1482,7 +1486,8 @@ bool checkTarget(const RenderPass& pass, std::string* why) {
                                    " bytes do not fit RB_DEPTH_BUFFER_PITCH / ARRAY_PITCH");
         }
         // (a depth array's layer, one of its own; anything else has the one)
-        const uint32_t depthLayers = d.type() == TextureType::k2DArray || d.type() == TextureType::kCube || d.type() == TextureType::kCubeArray ? d.depth() : 1;
+        const uint32_t depthLayers = d.type() == TextureType::k2DArray || d.type() == TextureType::kCube || d.type() == TextureType::kCubeArray ||
+                                     d.type() == TextureType::k2DMultisampleArray ? d.depth() : 1;
         if (pass.depthSlice >= depthLayers) {
             return refuse(why, "depth slice " + n(pass.depthSlice) + " of a depth texture of " + n(depthLayers) + " layer(s)");
         }
@@ -1870,31 +1875,12 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (fs.numColorOutputs > kMaxColorOutputs) {
         return refuse(why, std::string(stageName(fs)) + " writes " + n(fs.numColorOutputs) + " colour output(s): 8 at most are served");
     }
-    // (a stage that writes depth, [[depth(any)]]: its register is the depth the test and the attachment take -- LATE_Z,
-    // as the depth is known only after the stage has run -- and with no depth attachment it is written nowhere, as
-    // Metal drops it; Resident Evil 4's CopyDepthPS and its shadow passes write it)
-    if (fs.stencilRefRegid != kRegidNone || fs.writesStencilref) {
-        return refuse(why, std::string(stageName(fs)) + " writes a stencil reference: no stencil attachment is served");
-    }
-    if (fs.sampleMaskRegid != kRegidNone || fs.writesSmask) {
-        return refuse(why, std::string(stageName(fs)) + " writes a sample mask: no multisampling is served");
-    }
-    if (fs.sampleIdRegid != kRegidNone || fs.sampleMaskInRegid != kRegidNone) {
-        return refuse(why, std::string(stageName(fs)) + " reads the sample id or the sample mask: no multisampling is served");
-    }
-    if (validReg(fs.ijRegid[IJ_PERSP_SAMPLE]) || validReg(fs.ijRegid[IJ_PERSP_CENTROID]) || validReg(fs.ijRegid[IJ_LINEAR_SAMPLE]) ||
-        validReg(fs.ijRegid[IJ_LINEAR_CENTROID])) {
-        return refuse(why, std::string(stageName(fs)) + " reads centroid or per-sample barycentrics: no multisampling is served");
-    }
-    if (fs.perSamp) {
-        return refuse(why, std::string(stageName(fs)) + " runs per sample: no multisampling is served");
-    }
+    // (a stage that writes depth [[depth(any)]], stencil reference [[stencil]], sample mask [[sample_mask]],
+    // runs per sample, reads sample_id/sample_mask_in/centroid/per-sample barycentrics, or reads [[primitive_id]]:
+    // all wired in hardware registers below per Turnip tu6_emit_fs_inputs / tu6_emit_fs_outputs / tu6_emit_vpc, GPU-53)
     // (a dual-source stage, [[color(0), index(1)]]: ir3 gives its second colour FRAG_RESULT_DATA1, which is not an
     // attachment but the blend's second source -- one target, two output registers, DUAL_COLOR_IN_ENABLE in the four
     // places tu6_emit_fs_outputs and tu6_emit_blend set it)
-    if (fs.readsPrimid) {
-        return refuse(why, std::string(stageName(fs)) + " reads the primitive id: not served");
-    }
     // private memory: a stage that wants it gets the queue's, laid out at least as large and in the same layout
     for (const auto& [s, b] : {std::pair<const Stage*, const Bindings*>{&vs, &vsBindings}, {&fs, &fsBindings}}) {
         if (s->k.pvtmemSize == 0) continue;
@@ -2220,6 +2206,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             table = gpu - lo;
             tableCpu = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(cpu) - lo);
             if (fs.fbRead) memset(tableCpu + kTableFbReadFlushAt, 0, 4);
+            if (draw.visibilityMode != 0) memset(tableCpu + kTableVisibilityAt, 0, 32);
             if (ibos.holeMask != 0) memset(tableCpu + kTableHoleAt, 0, 64);
             memcpy(tableCpu + kGfxIboAt, ibos.words, size_t(ibos.count) * 64);
             for (uint32_t slot = 0; slot < ibos.count; slot++) {
@@ -2235,6 +2222,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         }
     } else {
         memset(tableCpu + kTableFbReadFlushAt, 0, 4);   // (the draw's own table: zero before the flush below writes it)
+        if (draw.visibilityMode != 0) memset(tableCpu + kTableVisibilityAt, 0, 32);
         if (ibos.holeMask != 0) memset(tableCpu + kTableHoleAt, 0, 64);
         memcpy(tableCpu + kGfxIboAt, ibos.words, size_t(ibos.count) * 64);
         for (uint32_t slot = 0; slot < ibos.count; slot++) {
@@ -2463,7 +2451,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // leaves an attachment or a component of one alone (a depth-only draw in a pass with colour). The tiles test every
         // draw against the whole pass's LRZ, so its depth there would drop what it does not cover. A fragment that is
         // discarded after an early depth write is the same; one discarded before it (late Z) leaves depth alone too.
-        bool readsDest = blendMask != 0 || fs.fbRead != 0 || (fs.hasKill && fs.pad2[0] == Stage::kZEarly);
+        bool readsDest = blendMask != 0 || fs.fbRead != 0 || ((fs.hasKill || fs.writesSmask) && fs.pad2[0] == Stage::kZEarly);
         for (uint32_t i = 0; i < kMaxColorOutputs && !readsDest; i++) {
             const Texture* const t = attachmentOf(pass, i).texture;
             if (t == nullptr) continue;
@@ -2497,7 +2485,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             if (readsDest && draw.depth.write) lrz->valid = false;
         }
         if (lrz->valid && !tempDisable && drawDir != 0) {
-            const bool lrzWrite = draw.depth.write && !fs.hasKill && !readsDest && !stencilOn && !(program.alphaToCoverage && samples > 1);
+            const bool lrzWrite = draw.depth.write && !fs.hasKill && !fs.writesSmask && !fs.writesStencilref && !readsDest && !stencilOn && !(program.alphaToCoverage && samples > 1);
             // (GPU-50 B29) Turnip tu_lrz.cc:750: Z_TEST_ENABLE tracks z_write_enable (draw.depth.write), not unconditional
             const uint32_t cntl = A6XX_GRAS_LRZ_CNTL_ENABLE |
                                   (draw.depth.write ? A6XX_GRAS_LRZ_CNTL_Z_TEST_ENABLE : 0u) |
@@ -2701,10 +2689,11 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // decode and destination registers); the fetches' bases and the offsets, the draw's own, are written every draw
         const uint32_t nf = std::min<uint32_t>(fetch.count, kMaxVertexAttributes);
         const uint32_t ctrl1 = vfdControl1(vs.vertexIdRegid, vs.instanceIdRegid, kRegidNone, kRegidNone);
+        const uint32_t ctrl6 = fs.readsPrimid ? A6XX_VFD_CONTROL_6_PRIMID4PSEN : 0u;
         bool vfdSame = false;
         if (groups != nullptr) {
             uint32_t k[2 + 3 * kMaxVertexAttributes];
-            k[0] = fetch.count, k[1] = ctrl1;
+            k[0] = fetch.count | (ctrl6 << 16), k[1] = ctrl1;
             for (uint32_t loc = 0; loc < nf; loc++) k[2 + 3 * loc] = fetch.decode[loc], k[3 + 3 * loc] = fetch.stepRate[loc], k[4 + 3 * loc] = fetch.dest[loc];
             const uint32_t n = 2 + 3 * nf;
             vfdSame = (groups->known & GroupKeys::kVfd) && groups->vfdN == n && std::memcmp(groups->vfd, k, 4ull * n) == 0;
@@ -2717,7 +2706,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         regs(stream, REG_A6XX_VFD_CONTROL_0,
              {A6XX_VFD_CONTROL_0_FETCH_CNT(fetch.count) | A6XX_VFD_CONTROL_0_DECODE_CNT(fetch.count),
               ctrl1, vfdControl2None(), vfdControl3None(), vfdControl4None(),
-              vfdControl5None(), 0});
+              vfdControl5None(), ctrl6});
         }
         if (fetch.count != 0) {
             if (!vfdSame) {
@@ -2752,14 +2741,19 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // varyings and a stale PS_REPL from the window server's RECTLIST blit would corrupt the first varying draw),
     // PC_PS_CNTL 0, and stream-out off as tu6_setup_streamout writes it (tu_pipeline.cc:496-512; type-4 here, not
     // CP_CONTEXT_REG_BUNCH)
+    const bool sampleShading = fs.perSamp != 0;
+    const bool fragDepthSb = fs.depthRegid != kRegidNone && pass.depth != nullptr;
+    const bool fragSmaskSb = fs.sampleMaskRegid != kRegidNone;
+    const bool fragStencilRefSb = fs.stencilRefRegid != kRegidNone && pass.stencil != nullptr;
     const bool useSb = memo != nullptr && stateBlockOn() && (o.vpc || o.fsInputs || o.fsOutputs);
     if (useSb) {
-        const bool fragDepthSb = fs.depthRegid != kRegidNone && pass.depth != nullptr;
         const uint64_t sbKey = uint64_t(dropMask) | (uint64_t(numRt) << 8) | (uint64_t(numOut) << 12) |
                                (uint64_t(fsThreads) << 16) | (uint64_t(fragDepthSb ? 1 : 0) << 24) |
                                (uint64_t(dual ? 1 : 0) << 25) | (uint64_t(o.vpc ? 1 : 0) << 26) |
                                (uint64_t(o.fsInputs ? 1 : 0) << 27) | (uint64_t(o.fsOutputs ? 1 : 0) << 28) |
-                               (uint64_t(layerLoc != kLocNone ? 1 : 0) << 29) | (uint64_t(viewLoc != kLocNone ? 1 : 0) << 30);
+                               (uint64_t(layerLoc != kLocNone ? 1 : 0) << 29) | (uint64_t(viewLoc != kLocNone ? 1 : 0) << 30) |
+                               (uint64_t(fragStencilRefSb ? 1 : 0) << 31) | (uint64_t(fragSmaskSb ? 1 : 0) << 32) |
+                               (uint64_t(sampleShading ? 1 : 0) << 33);
         const bool useDrawState = sbUp != nullptr && drawStateOn();
         ProgramMemo::StateBlock* cachedSb = nullptr;
         {
@@ -2796,13 +2790,15 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(vpcStream, REG_A6XX_GRAS_VS_LAYER_CNTL, grasVsLayerCntl(layerLoc != kLocNone, viewLoc != kLocNone));
         vpcStream.registers(regVpcVaryingInterpMode(0), link.interpMode, kVpcVaryingRegs);
         vpcStream.registers(regVpcVaryingPsReplMode(0), link.psReplMode, kVpcVaryingRegs);
-        reg(vpcStream, REG_A6XX_PC_PS_CNTL, 0);
+        reg(vpcStream, REG_A6XX_PC_PS_CNTL, fs.readsPrimid ? A6XX_PC_PS_CNTL_PRIMITIVEIDEN : 0u);
         reg(vpcStream, REG_A6XX_VPC_SO_CNTL, 0);
         reg(vpcStream, REG_A6XX_VPC_SO_STREAM_CNTL, 0);
         reg(vpcStream, REG_A6XX_PC_SO_STREAM_CNTL, 0);
     }
-    const bool needSize = validReg(fs.faceRegid) || fs.fragcoordCompmask != 0;
-    const uint32_t ijbits = ijBits(ij, needSize, false);
+    const bool needSize = validReg(fs.faceRegid) || fs.fragcoordCompmask != 0 || (validReg(ij[IJ_PERSP_CENTER_RHW]) && !sampleShading);
+    const bool needSizePerSamp = validReg(ij[IJ_PERSP_CENTER_RHW]) && sampleShading;
+    const uint32_t ijbits = ijBits(ij, needSize, needSizePerSamp);
+    const a6xx_fragcoord_sample_mode fragSampleMode = sampleShading ? FRAGCOORD_SAMPLE : FRAGCOORD_CENTER;
     if (o.fsInputs) {
         {
             uint32_t w[1 + kMaxSamplerPrefetch];
@@ -2822,27 +2818,37 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(fsStream, REG_A6XX_GRAS_CNTL, grasCntl(ijbits, fs.fragcoordCompmask));
         regs(fsStream, REG_A6XX_RB_RENDER_CONTROL0,
              {rbRenderControl0(ijbits, fs.fragcoordCompmask, fs.totalIn != 0),
-              rbRenderControl1(validReg(fs.faceRegid), validReg(fs.sampleIdRegid), validReg(fs.sampleMaskInRegid), validReg(ij[IJ_PERSP_CENTER_RHW]))});
-        reg(fsStream, REG_A6XX_RB_SAMPLE_CNTL, 0);
-        reg(fsStream, REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL, 0);
-        reg(fsStream, REG_A6XX_GRAS_SAMPLE_CNTL, 0);
+              rbRenderControl1(validReg(fs.faceRegid), validReg(fs.sampleIdRegid), validReg(fs.sampleMaskInRegid), validReg(ij[IJ_PERSP_CENTER_RHW]), fragSampleMode)});
+        reg(fsStream, REG_A6XX_RB_SAMPLE_CNTL, sampleShading ? A6XX_RB_SAMPLE_CNTL_PER_SAMP_MODE : 0u);
+        reg(fsStream, REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL,
+            (validReg(fs.sampleIdRegid) ? A6XX_GRAS_LRZ_PS_INPUT_CNTL_SAMPLEID : 0u) |
+            A6XX_GRAS_LRZ_PS_INPUT_CNTL_FRAGCOORDSAMPLEMODE(fragSampleMode));
+        reg(fsStream, REG_A6XX_GRAS_SAMPLE_CNTL, sampleShading ? A6XX_GRAS_SAMPLE_CNTL_PER_SAMP_MODE : 0u);
         uint32_t disable[kVpcVarDisableRegs];
         for (uint32_t i = 0; i < kVpcVarDisableRegs; i++) disable[i] = vpcVarDisable(link.varmask[i]);
         fsStream.registers(regVpcVarDisable(0), disable, kVpcVarDisableRegs);
-        reg(fsStream, REG_A6XX_VPC_CNTL_0, vpcCntl0(fs.totalIn, kLocNone, fs.totalIn != 0, kLocNone));
+        reg(fsStream, REG_A6XX_VPC_CNTL_0, vpcCntl0(fs.totalIn, link.primidLoc, fs.totalIn != 0, kLocNone));
     }
     if (o.fsOutputs) {
         uint32_t components = link.mrtComponents;
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             if (fs.colorRegid[i] == kRegidNone) components &= ~(0xfu << (4 * i));
         }
-        const bool fragDepth = fs.depthRegid != kRegidNone && pass.depth != nullptr;
-        uint32_t out[3 + kMaxColorOutputs] = {components, spFsOutputCntl0(fragDepth ? fs.depthRegid : kRegidNone, kRegidNone, kRegidNone, dual),
+        const bool fragDepth = fragDepthSb;
+        const bool fragSmask = fragSmaskSb;
+        const bool fragStencilRef = fragStencilRefSb;
+        uint32_t out[3 + kMaxColorOutputs] = {components,
+                                              spFsOutputCntl0(fragDepth ? fs.depthRegid : kRegidNone,
+                                                              fragSmask ? fs.sampleMaskRegid : kRegidNone,
+                                                              fragStencilRef ? fs.stencilRefRegid : kRegidNone, dual),
                                               A6XX_SP_FS_OUTPUT_CNTL1_MRT(numRt)};
         uint32_t nOut = 3;
         for (uint32_t i = 0; i < numOut && i < kMaxColorOutputs; i++) out[nOut++] = spFsOutputReg(fs.colorRegid[i], fs.colorHalf[i] != 0);
         fsStream.registers(REG_A6XX_SP_FS_RENDER_COMPONENTS, out, nOut);
-        regs(fsStream, REG_A6XX_RB_FS_OUTPUT_CNTL0, {(fragDepth ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_Z : 0u) | (dual ? A6XX_RB_FS_OUTPUT_CNTL0_DUAL_COLOR_IN_ENABLE : 0u),
+        regs(fsStream, REG_A6XX_RB_FS_OUTPUT_CNTL0, {(fragDepth ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_Z : 0u) |
+                                                   (fragSmask ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_SAMPMASK : 0u) |
+                                                   (fragStencilRef ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_STENCILREF : 0u) |
+                                                   (dual ? A6XX_RB_FS_OUTPUT_CNTL0_DUAL_COLOR_IN_ENABLE : 0u),
                                                    A6XX_RB_FS_OUTPUT_CNTL1_MRT(numRt), components});
     }
             std::vector<uint32_t> combined;
@@ -2915,7 +2921,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(stream, REG_A6XX_GRAS_VS_LAYER_CNTL, grasVsLayerCntl(layerLoc != kLocNone, viewLoc != kLocNone));
         stream.registers(regVpcVaryingInterpMode(0), link.interpMode, kVpcVaryingRegs);
         stream.registers(regVpcVaryingPsReplMode(0), link.psReplMode, kVpcVaryingRegs);
-        reg(stream, REG_A6XX_PC_PS_CNTL, 0);
+        reg(stream, REG_A6XX_PC_PS_CNTL, fs.readsPrimid ? A6XX_PC_PS_CNTL_PRIMITIVEIDEN : 0u);
         reg(stream, REG_A6XX_VPC_SO_CNTL, 0);
         reg(stream, REG_A6XX_VPC_SO_STREAM_CNTL, 0);
         reg(stream, REG_A6XX_PC_SO_STREAM_CNTL, 0);
@@ -2926,9 +2932,11 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // registers in ir3_bary order into the register fields' order); HLSQ_FS_CNTL_0; GRAS_CNTL and RB_RENDER_CONTROL0
     // with the same IJ bits and COORD_MASK (IJ_LINEAR_PIXEL also when the FS reads its face or its coordinate: need_size,
     // :1747-1756), RB_RENDER_CONTROL0's UNK10 with varyings, RB_RENDER_CONTROL1 from the face/sample regids; the
-    // sample registers 0; VPC_VAR_DISABLE[0..3] = ~varmask; VPC_CNTL_0 with NUMNONPOSVAR = total_in
-    const bool needSize = validReg(fs.faceRegid) || fs.fragcoordCompmask != 0;
-    const uint32_t ijbits = ijBits(ij, needSize, false);
+    // sample registers (PER_SAMP_MODE when fs.perSamp); VPC_VAR_DISABLE[0..3] = ~varmask; VPC_CNTL_0 with NUMNONPOSVAR = total_in and PRIMIDLOC
+    const bool needSize = validReg(fs.faceRegid) || fs.fragcoordCompmask != 0 || (validReg(ij[IJ_PERSP_CENTER_RHW]) && !sampleShading);
+    const bool needSizePerSamp = validReg(ij[IJ_PERSP_CENTER_RHW]) && sampleShading;
+    const uint32_t ijbits = ijBits(ij, needSize, needSizePerSamp);
+    const a6xx_fragcoord_sample_mode fragSampleMode = sampleShading ? FRAGCOORD_SAMPLE : FRAGCOORD_CENTER;
     if (o.fsInputs) {
         {
             // with the prefetch commands after it in the same pkt4 (fd6 emit_fs_inputs, fd6_program.cc:947-971; A6XX keeps the
@@ -2950,35 +2958,41 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(stream, REG_A6XX_GRAS_CNTL, grasCntl(ijbits, fs.fragcoordCompmask));
         regs(stream, REG_A6XX_RB_RENDER_CONTROL0,
              {rbRenderControl0(ijbits, fs.fragcoordCompmask, fs.totalIn != 0),
-              rbRenderControl1(validReg(fs.faceRegid), validReg(fs.sampleIdRegid), validReg(fs.sampleMaskInRegid), validReg(ij[IJ_PERSP_CENTER_RHW]))});
-        reg(stream, REG_A6XX_RB_SAMPLE_CNTL, 0);
-        reg(stream, REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL, 0);
-        reg(stream, REG_A6XX_GRAS_SAMPLE_CNTL, 0);
+              rbRenderControl1(validReg(fs.faceRegid), validReg(fs.sampleIdRegid), validReg(fs.sampleMaskInRegid), validReg(ij[IJ_PERSP_CENTER_RHW]), fragSampleMode)});
+        reg(stream, REG_A6XX_RB_SAMPLE_CNTL, sampleShading ? A6XX_RB_SAMPLE_CNTL_PER_SAMP_MODE : 0u);
+        reg(stream, REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL,
+            (validReg(fs.sampleIdRegid) ? A6XX_GRAS_LRZ_PS_INPUT_CNTL_SAMPLEID : 0u) |
+            A6XX_GRAS_LRZ_PS_INPUT_CNTL_FRAGCOORDSAMPLEMODE(fragSampleMode));
+        reg(stream, REG_A6XX_GRAS_SAMPLE_CNTL, sampleShading ? A6XX_GRAS_SAMPLE_CNTL_PER_SAMP_MODE : 0u);
         uint32_t disable[kVpcVarDisableRegs];
         for (uint32_t i = 0; i < kVpcVarDisableRegs; i++) disable[i] = vpcVarDisable(link.varmask[i]);
         stream.registers(regVpcVarDisable(0), disable, kVpcVarDisableRegs);
-        reg(stream, REG_A6XX_VPC_CNTL_0, vpcCntl0(fs.totalIn, kLocNone, fs.totalIn != 0, kLocNone));
+        reg(stream, REG_A6XX_VPC_CNTL_0, vpcCntl0(fs.totalIn, link.primidLoc, fs.totalIn != 0, kLocNone));
     }
     // 14. the FS's outputs (tu6_emit_fs_outputs, tu_shader.cc:1816-1898; fd6 emit_fs_outputs :1114-1184 and
-    // build_prog_fb_rast, fd6_emit.cc:302-350): SP_FS_OUTPUT_CNTL0 with no depth/sample-mask/stencil register, MRT 1 in
-    // both CNTL1 copies, SP_FS_OUTPUT_REG[0] the colour register, RENDER_COMPONENTS 0xf for the one target in both
-    // copies, RB_FS_OUTPUT_CNTL0 0 (nothing but colour is written)
-    // (with MRT n and SP_FS_OUTPUT_REG[0 .. n-1] for an FS that writes n targets: the registers run on from CNTL1)
+    // build_prog_fb_rast, fd6_emit.cc:302-350): SP_FS_OUTPUT_CNTL0 with depth/sample-mask/stencil-ref regids, MRT in
+    // both CNTL1 copies, SP_FS_OUTPUT_REG[0..numOut-1], RENDER_COMPONENTS, RB_FS_OUTPUT_CNTL0
     if (o.fsOutputs) {
         // (the components of a slot drawn as unwritten -- no attachment for it in this pass -- taken out of the link's)
         uint32_t components = link.mrtComponents;
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             if (fs.colorRegid[i] == kRegidNone) components &= ~(0xfu << (4 * i));
         }
-        // (a depth written by the stage, into a pass with a depth attachment: its register, and FRAG_WRITES_Z, as
-        // tu6_emit_fs_outputs sets them for a stage writing FRAG_RESULT_DEPTH)
-        const bool fragDepth = fs.depthRegid != kRegidNone && pass.depth != nullptr;
-        uint32_t out[3 + kMaxColorOutputs] = {components, spFsOutputCntl0(fragDepth ? fs.depthRegid : kRegidNone, kRegidNone, kRegidNone, dual),
+        const bool fragDepth = fragDepthSb;
+        const bool fragSmask = fragSmaskSb;
+        const bool fragStencilRef = fragStencilRefSb;
+        uint32_t out[3 + kMaxColorOutputs] = {components,
+                                              spFsOutputCntl0(fragDepth ? fs.depthRegid : kRegidNone,
+                                                              fragSmask ? fs.sampleMaskRegid : kRegidNone,
+                                                              fragStencilRef ? fs.stencilRefRegid : kRegidNone, dual),
                                               A6XX_SP_FS_OUTPUT_CNTL1_MRT(numRt)};   // (ws-hm-int13: was a vector)
         uint32_t nOut = 3;
         for (uint32_t i = 0; i < numOut && i < kMaxColorOutputs; i++) out[nOut++] = spFsOutputReg(fs.colorRegid[i], fs.colorHalf[i] != 0);
         stream.registers(REG_A6XX_SP_FS_RENDER_COMPONENTS, out, nOut);
-        regs(stream, REG_A6XX_RB_FS_OUTPUT_CNTL0, {(fragDepth ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_Z : 0u) | (dual ? A6XX_RB_FS_OUTPUT_CNTL0_DUAL_COLOR_IN_ENABLE : 0u),
+        regs(stream, REG_A6XX_RB_FS_OUTPUT_CNTL0, {(fragDepth ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_Z : 0u) |
+                                                   (fragSmask ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_SAMPMASK : 0u) |
+                                                   (fragStencilRef ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_STENCILREF : 0u) |
+                                                   (dual ? A6XX_RB_FS_OUTPUT_CNTL0_DUAL_COLOR_IN_ENABLE : 0u),
                                                    A6XX_RB_FS_OUTPUT_CNTL1_MRT(numRt), components});
     }
     }
@@ -3098,7 +3112,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // (GPU-44 / GPU-50 B34: alpha to coverage/one depend on actual pass sample count, not program.samples under HM_MSAA_FALLBACK)
         const bool a2c = program.alphaToCoverage && samples > 1;
         const a6xx_ztest_mode zmode = (pass.depth == nullptr && pass.stencil == nullptr) || (fs.pad2[0] == Stage::kZEarly && (depthOn || stencilOn)) ? A6XX_EARLY_Z
-                                      : (!depthOn && !stencilOn) || ((fs.hasKill || a2c) && (draw.depth.write || stencilWrites)) || fs.depthRegid != kRegidNone ||
+                                      : (!depthOn && !stencilOn) || ((fs.hasKill || a2c || fs.writesSmask || fs.sampleMaskRegid != kRegidNone) && (draw.depth.write || stencilWrites)) || fs.depthRegid != kRegidNone || fs.writesStencilref || fs.stencilRefRegid != kRegidNone ||
                                               fs.pad2[0] == Stage::kZLate
                                           ? A6XX_LATE_Z
                                           : A6XX_EARLY_Z;
@@ -3656,6 +3670,9 @@ bool gmemClearWords(const FormatInfo& f, const double rgba[4], uint32_t out[4]) 
         case FMT6_8_8_8_8_UINT: case FMT6_8_8_8_8_SINT:
             out[0] = (u[0] & 0xffu) | ((u[1] & 0xffu) << 8) | ((u[2] & 0xffu) << 16) | ((u[3] & 0xffu) << 24);
             return true;
+        case FMT6_10_10_10_2_UINT:
+            out[0] = (u[0] & 0x3ffu) | ((u[1] & 0x3ffu) << 10) | ((u[2] & 0x3ffu) << 20) | ((u[3] & 0x3u) << 30);
+            return true;
         default:
             return false;
         }
@@ -4198,15 +4215,17 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     // RGBA16Unorm, which Resident Evil 4 uploads, go that way; nothing about them is converted, so nothing can be wrong.
     a6xx_format srcFmt = sf.fmt6, dstFmt = colorFmt(df);
     // (a compressed source is in WZYX order whatever its format's swap: the CCU ignores the swap of a tiled layout)
-    a3xx_color_swap srcSwap = src.compressed() ? WZYX : sf.swap, dstSwap = df.swap;
+    a3xx_color_swap srcSwap = src.compressed() ? WZYX : sf.swap, dstSwap = colorSwap(df);
     bool dstInt = df.element == kElemInt, dstUint = df.element == kElemUint;
     uint32_t ifmt;
     switch (df.fmt6) {
     case FMT6_A8_UNORM: case FMT6_8_UNORM: case FMT6_8_8_UNORM: case FMT6_8_8_8_8_UNORM: case FMT6_5_6_5_UNORM: case FMT6_5_5_5_1_UNORM:
+    case FMT6_4_4_4_4_UNORM: case FMT6_1_5_5_5_UNORM:
         ifmt = R2D_UNORM8;
         break;
     case FMT6_16_FLOAT: case FMT6_16_16_FLOAT: case FMT6_16_16_16_16_FLOAT: case FMT6_11_11_10_FLOAT: case FMT6_10_10_10_2_UNORM: ifmt = R2D_FLOAT16; break;
     case FMT6_32_FLOAT: case FMT6_32_32_FLOAT: case FMT6_32_32_32_32_FLOAT: ifmt = R2D_FLOAT32; break;
+    case FMT6_10_10_10_2_UINT: ifmt = R2D_INT16; break;
     case FMT6_32_UINT: case FMT6_32_32_32_32_UINT: ifmt = R2D_INT32; break;
     case FMT6_8_UINT:
         if (tiledDepth) {   // (GPU-44) a stencil plane, sample 0 of a multisample one

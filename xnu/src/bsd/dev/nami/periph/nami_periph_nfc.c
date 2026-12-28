@@ -74,15 +74,14 @@ static void nfc_p1_boot_thread(void *arg, wait_result_t wr);
 #define SAY(...)                printf("SWEET NFC: " __VA_ARGS__)
 
 #include <pexpert/arm64/nami_board.h>
+#include "nami_bus.h"
 #include "nami_fdt.h"
-#include "nami_tlmm.h"
-#include "nami_geni.h"
 #include "nami_kpi.h"
 #define NFC_CHUNK               64u
 #define NFC_WAIT_MS             100u
 #define NFC_PIN_NONE            0xffffffffu
 
-static struct nami_geni_bus *nfc_se7;
+static nami_i2c_bus_t *nfc_se7;
 static bool     nfc_fdt_probed;
 static bool     nfc_hw_ok;
 static uint64_t nfc_se_pa;
@@ -97,12 +96,12 @@ nfc_bus_init(void)
 		return false;
 	}
 	if (!nfc_se7) {
-		nfc_se7 = nami_geni_i2c_open_pa(nfc_se_pa, 100u, false);
+		nfc_se7 = nami_i2c_open_by_fdt_pa(nfc_se_pa, 100u, 0u);
 		if (nfc_se7) {
-			(void)nami_geni_i2c_set_filter(nfc_se7, nfc_addr, nfc_tx_allowed);
+			(void)nami_i2c_set_tx_filter(nfc_se7, nfc_addr, nfc_tx_allowed);
 		}
 	}
-	return nami_geni_bus_ready(nfc_se7);
+	return nami_i2c_ready(nfc_se7);
 }
 
 /* ---- the only bytes the chip may ever receive ---------------------------------------------------------------- */
@@ -247,8 +246,8 @@ pins_map(void)
 		if (pins[i].gpio == NFC_PIN_NONE) {
 			continue;
 		}
-		if (!nami_tlmm_pin_ready(pins[i].gpio)) {
-			SAY("TLMM pin gpio%u unavailable, skipping\n", pins[i].gpio);
+		if (!nami_gpio_pin_ready(pins[i].gpio)) {
+			SAY("GPIO pin gpio%u unavailable, skipping\n", pins[i].gpio);
 			return false;
 		}
 	}
@@ -263,11 +262,13 @@ pins_log(const char *when)
 		if (g == NFC_PIN_NONE) {
 			continue;
 		}
-		uint32_t cfg = nami_gpio_cfg_raw_read(g), io = nami_gpio_io_raw_read(g);
+		struct nami_gpio_info gi;
+		(void)nami_gpio_get_info(g, &gi);
+		uint32_t cfg = gi.raw_cfg, io = gi.raw_io;
 
 		SAY("%s: gpio%u %s @%#llx cfg %#x (func %u pull %u drive %umA %s) io %#x (in %u out %u)\n", when,
-		    g, pins[i].what, (unsigned long long)nami_tlmm_pin_pa(g), cfg, (cfg >> 2) & 0xfu,
-		    cfg & 3u, 2u * (((cfg >> 6) & 7u) + 1u), (cfg & (1u << 9)) ? "OUT" : "in", io, io & 1u, (io >> 1) & 1u);
+		    g, pins[i].what, (unsigned long long)gi.reg_pa, cfg, (cfg >> 2) & 0xfu,
+		    cfg & 3u, 2u * (((cfg >> 6) & 7u) + 1u), gi.is_output ? "OUT" : "in", io, gi.in_val, gi.out_val);
 	}
 }
 
@@ -277,14 +278,17 @@ pin_in(unsigned p)
 	if (p >= NPINS || pins[p].gpio == NFC_PIN_NONE) {
 		return 0u;
 	}
-	return nami_gpio_read(pins[p].gpio);
+	int v = nami_gpio_read(pins[p].gpio);
+	return v > 0 ? 1u : 0u;
 }
 
 static void
 lines_log(const char *when)
 {
+	struct nami_gpio_info ven_info;
+	(void)nami_gpio_get_info(pins[P_VEN].gpio, &ven_info);
 	SAY("%s: VEN(gpio%u) out %u, IRQ(gpio%u) %u, PIDLE %u, CLKREQ %u\n", when,
-	    pins[P_VEN].gpio, (nami_gpio_io_raw_read(pins[P_VEN].gpio) >> 1) & 1u,
+	    pins[P_VEN].gpio, ven_info.out_val,
 	    pins[P_IRQ].gpio, pin_in(P_IRQ), pin_in(P_PIDLE), pin_in(P_CLKREQ));
 }
 
@@ -295,8 +299,9 @@ ven(bool high)
 	if (!nfc_hw_ok || pins[P_VEN].gpio == NFC_PIN_NONE) {
 		return;
 	}
-	(void)nami_gpio_cfg(pins[P_VEN].gpio, 0, high ? NAMI_GPIO_PULL_UP : NAMI_GPIO_PULL_NONE,
-	    NAMI_GPIO_DRV_2MA, true, high);
+	(void)nami_gpio_config(pins[P_VEN].gpio,
+	    NAMI_GPIO_DIR_OUT | (high ? NAMI_GPIO_OUT_HIGH : NAMI_GPIO_OUT_LOW),
+	    high ? NAMI_GPIO_PULL_UP : NAMI_GPIO_PULL_NONE, 2u, 0u);
 }
 
 /* ---- NCI packets ------------------------------------------------------------------------------------------------ */
@@ -319,7 +324,7 @@ nfc_rd(uint8_t *b, unsigned n)
 {
 	for (unsigned at = 0; at < n;) {
 		unsigned k = n - at > NFC_CHUNK ? NFC_CHUNK : n - at;
-		int err = nami_geni_i2c_xfer(nfc_se7, nfc_addr, NULL, 0, b + at, k);
+		int err = nami_i2c_write_read(nfc_se7, nfc_addr, NULL, 0, b + at, k);
 
 		if (err) {
 			return err;
@@ -340,7 +345,7 @@ nfc_wr(const uint8_t *b, unsigned n, const char *what)
 		return EPERM;
 	}
 	hex(h, sizeof(h), b, n);
-	err = nami_geni_i2c_xfer(nfc_se7, nfc_addr, b, n, NULL, 0);
+	err = nami_i2c_write_read(nfc_se7, nfc_addr, b, n, NULL, 0);
 	SAY("-> %s [%s] %s (%d)\n", what, h, err ? "FAILED" : "sent", err);
 	return err;
 }
@@ -614,7 +619,7 @@ sweet_nfc_init(void)
 		return;
 	}
 	/* Register the hard TX allow-list filter on our FDT-bound I2C bus/addr before any bus user runs. */
-	(void)nami_geni_i2c_require_filter_pa(nfc_se_pa, nfc_addr, nfc_tx_allowed);
+	(void)nami_i2c_require_tx_filter(nfc_se_pa, nfc_addr, nfc_tx_allowed);
 	if (!PE_parse_boot_argn("sweetnfc", &nfc_bootarg, sizeof(nfc_bootarg))) {
 		nfc_bootarg = 2;        /* 1154: no boot-arg = NFC on by default (P1 published at boot, persona) */
 		SAY("1154: NFC on by default (persona, P1 at boot); boot-arg sweetnfc=0 turns it off\n");
@@ -2416,7 +2421,7 @@ gw_host_packet(const uint8_t *p, unsigned n, uint8_t *out, unsigned *no, unsigne
 static int
 gw_chip_tx(const uint8_t *b, unsigned n)
 {
-	int err = nami_geni_i2c_xfer(nfc_se7, nfc_addr, b, n, NULL, 0); /* the bus checks nfc_tx_allowed() */
+	int err = nami_i2c_write_read(nfc_se7, nfc_addr, b, n, NULL, 0); /* the bus checks nfc_tx_allowed() */
 
 	if (gw_chip_said < 200) {
 		gw_chip_said++;
@@ -2766,7 +2771,7 @@ rdr_latch_loader(const uint8_t *p, unsigned n)
 static int
 rdr_wr_const(const uint8_t *b, unsigned n, const char *what)
 {
-	int err = nami_geni_i2c_xfer(nfc_se7, nfc_addr, b, n, NULL, 0);
+	int err = nami_i2c_write_read(nfc_se7, nfc_addr, b, n, NULL, 0);
 
 	rdr_hexlog("->chip", b, n, err ? "FAILED" : what);
 	return err;
@@ -2788,7 +2793,7 @@ rdr_tx(const uint8_t *b, unsigned n, const char *what)
 		rdr_ap_seg = false;
 		rdr_ap_n = n;
 		rdr_ap = b;
-		err = nami_geni_i2c_xfer(nfc_se7, nfc_addr, b, n, NULL, 0);
+		err = nami_i2c_write_read(nfc_se7, nfc_addr, b, n, NULL, 0);
 		rdr_ap = NULL;
 		rdr_ap_n = 0;
 		rdr_tx_n++;
@@ -2812,7 +2817,7 @@ rdr_tx(const uint8_t *b, unsigned n, const char *what)
 		rdr_ap_seg = true;
 		rdr_ap_n = 3 + k;
 		rdr_ap = sg;
-		err = nami_geni_i2c_xfer(nfc_se7, nfc_addr, sg, 3 + k, NULL, 0);
+		err = nami_i2c_write_read(nfc_se7, nfc_addr, sg, 3 + k, NULL, 0);
 		rdr_ap = NULL;
 		rdr_ap_n = 0;
 		rdr_ap_seg = false;

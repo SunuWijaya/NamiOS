@@ -37,155 +37,22 @@ public:
 
 OSDefineMetaClassAndStructors(NamiPlatformExpert, IODTPlatformExpert);
 
-/*
- * flame: the shim arms the APSS watchdog (qcom,wdt@17c10000, ~30 s bite)
- * and sets the PON reason to bootloader, so a kernel that hangs or panics
- * resets the phone into fastboot. Pet it while threads run. flamewdt=0
- * turns it off; flamereboot=N stops petting after about N seconds, which
- * bounds an unattended test run.
- */
-extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-
 #include <pexpert/arm64/nami_board.h>
-#include "nami_stall.h"      /* 1311 */
-#define FLAME_WDT_RST   0x04
-#define FLAME_WDT_EN    0x08
-#define FLAME_WDT_PET_S 5
-
-static void
-flame_wdt_thread(void *arg)
-{
-	volatile uint32_t *wdt = (volatile uint32_t *)arg;
-	int reboot_s = 0;
-	PE_parse_boot_argn("flamereboot", &reboot_s, sizeof(reboot_s));
-	for (int t = 0; reboot_s <= 0 || t < reboot_s; t += FLAME_WDT_PET_S) {
-		wdt[FLAME_WDT_RST / 4] = 1;
-		if (t == 0) {
-			sweet_stall_wdt_setup(wdt);     /* 1311: bark at 20 s -> SWEET STALL dump (bite unchanged) */
-		}
-		IOSleep(FLAME_WDT_PET_S * 1000);
-	}
-	IOLog("FLAME WDT: flamereboot=%d reached, no more pets: reset follows\n", reboot_s);
-	for (;;) {
-		IOSleep(1000000);
-	}
-}
-
-static volatile uint32_t *sweet_wdt_va;
-
-/*
- * PWR-13: pet the APSS watchdog from the system-sleep loop (no locks, no blocking). Returns whether it is
- * armed; the sleep loop keeps it armed and wakes within its pet interval (osfmk/arm64/cpu.c).
- */
-extern "C" bool sweet_wdt_pet_nosleep(void);
-extern "C" bool
-sweet_wdt_pet_nosleep(void)
-{
-	volatile uint32_t *wdt = sweet_wdt_va;
-	if (wdt == NULL) {
-		return false;
-	}
-	wdt[FLAME_WDT_RST / 4] = 1;
-	__asm__ volatile ("dsb sy" ::: "memory");
-	return (wdt[FLAME_WDT_EN / 4] & 1u) != 0;
-}
-
-static void
-flame_wdt_start(void)
-{
-	int enabled = 1;
-	uint64_t wdt_pa = 0;
-	PE_parse_boot_argn("flamewdt", &enabled, sizeof(enabled));
-	if (!nami_soc_pa(NAMI_PA_APSS_WDT, &wdt_pa)) {
-		IOLog("FLAME WDT: missing apss_wdt board address, skipping\n");
-		return;
-	}
-	volatile uint32_t *wdt = (volatile uint32_t *)ml_io_map((vm_offset_t)wdt_pa, 0x1000);
-	if (wdt == NULL) {
-		IOLog("FLAME WDT: mapping failed\n");
-		return;
-	}
-	if (!(wdt[FLAME_WDT_EN / 4] & 1)) {
-		IOLog("FLAME WDT: not armed by the shim\n");
-		return;
-	}
-	wdt[FLAME_WDT_RST / 4] = 1;
-	if (!enabled) {
-		wdt[FLAME_WDT_EN / 4] = 0;
-		IOLog("FLAME WDT: disabled (flamewdt=0)\n");
-		return;
-	}
-	sweet_wdt_va = wdt;
-	IOCreateThread(flame_wdt_thread, (void *)wdt);
-	IOLog("FLAME WDT: petting every %d s\n", FLAME_WDT_PET_S);
-}
-
-/*
- * Time of day: the PM8150 RTC (SPMI SID 0, peripheral 0x6000) counts seconds
- * from whenever it was last set; Android cannot write it either
- * (qcom,qpnp-rtc-write = 0) and keeps an offset. Here the offset is boot-arg
- * sweetrtcoff (tools/flame-run.sh computes it from the Mac's clock). The
- * RTC is published as the IORTC resource: IOKitInitializeTime waits up to
- * 30 s for it (every boot did) before reading the calendar.
- */
 #include "nami_pmic.h"
-
-#define PM8150_RTC_CTRL         0x6046
-#define PM8150_RTC_RDATA0       0x6048
-
-static int
-sweet_rtc_read(uint32_t *secs)
-{
-	uint8_t b[4], again;
-	(void)nami_pmic_register_range(0, 0x6000u, 0x60ffu, NAMI_PMIC_PERM_READ);
-	if (nami_pmic_init() != 0) {
-		return -1;
-	}
-	for (int tries = 0; tries < 3; tries++) {
-		for (unsigned i = 0; i < 4; i++) {
-			if (nami_pmic_read(0, PM8150_RTC_RDATA0 + i, &b[i]) != 0) {
-				return -1;
-			}
-		}
-		/* The low byte rolled over between the reads: read again (rtc-pm8xxx does the same). */
-		if (nami_pmic_read(0, PM8150_RTC_RDATA0, &again) != 0) {
-			return -1;
-		}
-		if (again >= b[0]) {
-			*secs = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
-			return 0;
-		}
-	}
-	return -1;
-}
-
-/* For the USB command server's "rtc" (bsd/dev/sweet_usb.c): offset calibration from the Mac. */
-extern "C" int
-sweet_rtc_seconds(uint32_t *secs)
-{
-	return sweet_rtc_read(secs);
-}
+#include "nami_reboot.h"
+#include "nami_rtc.h"
+#include "nami_wdt.h"
 
 long
 NamiPlatformExpert::getGMTTimeOfDay(void)
 {
-	uint32_t rtc = 0;
-	uint64_t off = 0;
-	if (sweet_rtc_read(&rtc) != 0) {
-		return 0;
-	}
-	(void)PE_parse_boot_argn("sweetrtcoff", &off, sizeof(off));
-	return (long)((uint64_t)rtc + off);
+	return nami_rtc_get_gmt_time();
 }
 
 void
 NamiPlatformExpert::setGMTTimeOfDay(long secs)
 {
-	uint32_t rtc = 0;
-	if (sweet_rtc_read(&rtc) == 0) {
-		IOLog("SWEET RTC: time set to %ld (RTC %u, offset %ld); the RTC is read-only, not kept\n",
-		    secs, rtc, secs - (long)rtc);
-	}
+	nami_rtc_set_gmt_time(secs);
 }
 
 extern "C" void sweet_log_mirror_start(void);
@@ -194,49 +61,25 @@ extern "C" void sweet_stall_start(void);
 extern "C" void sweet_psci_system_off(void);
 extern "C" void sweet_psci_system_reset(void);
 
-#define SWEET_RESTART_BOOTLDR   0x77665500U
-
-static volatile uint32_t *sweet_ps_hold_va;
-static volatile uint32_t *sweet_imem_reason_va;
-
 static int
 sweet_halt_restart(unsigned int type)
 {
 	if (type == kPEHaltCPU || type == kPEUPSDelayHaltCPU) {
-		/* Program PM8150 PS_HOLD = SHUTDOWN (0x4) and clear bootloader cookie BEFORE PSCI_SYSTEM_OFF:
-		 * Qualcomm TZ drops PS_HOLD directly and shim.c leaves PON_PS_HOLD_RESET_CTL = HARD_RESET (0x7). */
-		(void)nami_pmic_set_reboot_reason(0x00u);
-		if (sweet_imem_reason_va != NULL) {
-			*sweet_imem_reason_va = 0;
-		}
-		(void)nami_pmic_set_ps_hold_shutdown();
-		IOLog("SWEET POWER: kPEHaltCPU -> PMIC SHUTDOWN + PSCI SYSTEM_OFF\n");
+		nami_reboot_prepare(NAMI_REBOOT_REASON_SHUTDOWN);
+		IOLog("SWEET POWER: kPEHaltCPU -> %s + PSCI SYSTEM_OFF\n", nami_reboot_driver_name());
 		__asm__ volatile ("dsb sy" ::: "memory");
 		sweet_psci_system_off();
-		if (sweet_ps_hold_va != NULL) {
-			*sweet_ps_hold_va = 0;
-			__asm__ volatile ("dsb sy" ::: "memory");
-		}
+		nami_reboot_fallback_hw(true);
 		for (;;) {
 			__asm__ volatile ("wfe");
 		}
 	}
 	if (type == kPERestartCPU || type == kPEPanicRestartCPU || type == kPEPanicRestartCPUNoCallouts) {
 		bool to_fb = (type != kPERestartCPU) || (sweet_reboot_fastboot != 0);
-		if (to_fb) {
-			(void)nami_pmic_set_reboot_reason(0x02u); /* PON_REASON_BOOTLOADER */
-			if (sweet_imem_reason_va != NULL) {
-				*sweet_imem_reason_va = SWEET_RESTART_BOOTLDR;
-			}
-		} else {
-			(void)nami_pmic_set_reboot_reason(0x00u); /* normal reboot into boot_a */
-			if (sweet_imem_reason_va != NULL) {
-				*sweet_imem_reason_va = 0;
-			}
-		}
-		IOLog("SWEET POWER: %s -> PSCI SYSTEM_RESET (%s)\n",
+		nami_reboot_prepare(to_fb ? NAMI_REBOOT_REASON_BOOTLOADER : NAMI_REBOOT_REASON_NORMAL);
+		IOLog("SWEET POWER: %s -> PSCI SYSTEM_RESET (%s, driver=%s)\n",
 		    type == kPERestartCPU ? "kPERestartCPU" : "kPEPanicRestartCPU",
-		    to_fb ? "fastboot" : "normal");
+		    to_fb ? "fastboot" : "normal", nami_reboot_driver_name());
 		if (type != kPERestartCPU) {
 			/* Hold panic screen visible for ~12s before resetting to fastboot */
 			uint64_t freq = 0, start = 0, now = 0;
@@ -252,10 +95,7 @@ sweet_halt_restart(unsigned int type)
 		}
 		__asm__ volatile ("dsb sy" ::: "memory");
 		sweet_psci_system_reset();
-		if (sweet_ps_hold_va != NULL) {
-			*sweet_ps_hold_va = 0;
-			__asm__ volatile ("dsb sy" ::: "memory");
-		}
+		nami_reboot_fallback_hw(false);
 		for (;;) {
 			__asm__ volatile ("wfe");
 		}
@@ -361,32 +201,19 @@ NamiPlatformExpert::start(IOService *provider)
 	if (!IODTPlatformExpert::start(provider)) {
 		return false;
 	}
-	flame_wdt_start();
-	uint64_t ps_hold_pa = 0, imem_reason_pa = 0;
-	if (nami_soc_pa(NAMI_PA_PS_HOLD, &ps_hold_pa)) {
-		sweet_ps_hold_va = (volatile uint32_t *)ml_io_map((vm_offset_t)ps_hold_pa, 0x1000);
-	} else {
-		IOLog("SWEET POWER: missing ps_hold board address, skipping\n");
-	}
-	if (nami_soc_pa(NAMI_PA_IMEM_REASON, &imem_reason_pa)) {
-		sweet_imem_reason_va = (volatile uint32_t *)ml_io_map((vm_offset_t)(imem_reason_pa & ~0xfffULL), 0x1000);
-		if (sweet_imem_reason_va != NULL) {
-			sweet_imem_reason_va = (volatile uint32_t *)((uintptr_t)sweet_imem_reason_va + (imem_reason_pa & 0xfffULL));
-		}
-	} else {
-		IOLog("SWEET POWER: missing imem_reason board address, skipping\n");
-	}
+	(void)nami_wdt_start();
 	PE_parse_boot_argn("sweetrebootfb", &sweet_reboot_fastboot, sizeof(sweet_reboot_fastboot));
 	PE_halt_restart = sweet_halt_restart;
 #if CONFIG_NAMI_BRINGUP_DEBUG
 	sweet_poke_start();             /* register scripts: bsd/dev/sweet_poke.c */
 #endif
-	uint32_t rtc = 0;
-	uint8_t ctrl = 0;
-	if (sweet_rtc_read(&rtc) == 0 && nami_pmic_read(0, PM8150_RTC_CTRL, &ctrl) == 0) {
-		IOLog("SWEET RTC: PM8150 RTC %u s (ctrl %02x), time of day %ld\n", rtc, ctrl, getGMTTimeOfDay());
+	uint64_t rtc = 0;
+	if (nami_rtc_read_seconds(&rtc) == 0) {
+		IOLog("SWEET RTC: %s %llu s (%s), time of day %ld\n",
+		    nami_rtc_driver_name(), (unsigned long long)rtc,
+		    nami_rtc_is_readonly() ? "ro" : "rw", getGMTTimeOfDay());
 	} else {
-		IOLog("SWEET RTC: PM8150 RTC not readable; no time of day\n");
+		IOLog("SWEET RTC: no RTC driver readable (%s); no time of day\n", nami_rtc_driver_name());
 	}
 	/* Always publish IORTC (getGMTTimeOfDay() returns 0 when absent) so IOKitInitializeTime does not stall 30 s. */
 	publishResource("IORTC", this);

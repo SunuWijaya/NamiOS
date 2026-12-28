@@ -95,9 +95,10 @@ TEST(transport_alloc_map_info_iova_inside_the_window) {
     auto m = r.fake->memory(a->gpuAddress() + 12, 4);
     CHECK(m.size() == 4 && m[0] == 0x78 && m[3] == 0x12);
     const auto c = fakena::counts();
-    CHECK_EQ(c.allocs, 2u);
-    CHECK_EQ(c.maps, 2u);
-    CHECK_EQ(c.cpuMaps, 2u);
+    CHECK_EQ(c.allocMaps, 2u);
+    CHECK_EQ(c.allocs, 0u);
+    CHECK_EQ(c.maps, 0u);
+    CHECK_EQ(c.cpuMaps, 0u);
     // freed: its address is free again, and the next of its size takes it
     const uint64_t at = b->gpuAddress();
     b.reset();
@@ -941,4 +942,63 @@ TEST(transport_b5_b6_abi_permissions_and_wraparound) {
     CHECK_EQ(IOConnectCallStructMethod(conn, NativeAdrenoMethodSubmit, &sub, sizeof(sub), &rep, &rsz), kIOReturnBadArgument);
     IOServiceClose(conn);
     fakena::uninstall(fake2.get());
+}
+
+// (GPU-51 Perf #9) Verify BoAllocMap + WaitFence inline fault status (0 GetStatus calls on normal CB completions)
+// AND clean backward-compatible fallback when talking to an older kernel without those capability bits.
+TEST(transport_gpu51_fast_abi_and_fallback) {
+    // 1. Fast ABI (default): BoAllocMap skips BoMap/BoCpuMap; WaitFence inline status skips GetStatus on completions.
+    {
+        Rig r;
+        std::string why;
+        auto q = CommandQueue::make(*r.gpu, &why);
+        CHECK(q != nullptr);
+        auto a = newBuffer(*r.gpu, 4096, &why);
+        auto b = newBuffer(*r.gpu, 4096, &why);
+        CHECK(a != nullptr && b != nullptr);
+        memset(a->contents(), 0x42, 4096);
+
+        // First CB queries faultsAtCommit once; subsequent CBs must add 0 GetStatus calls!
+        auto cb1 = q->commandBuffer();
+        CHECK(cb1->copy(*a, 0, *b, 0, 4096));
+        cb1->commit();
+        cb1->waitUntilCompleted();
+        CHECK(cb1->status() == CommandBuffer::kCompleted);
+
+        const uint32_t stAfter1 = fakena::counts().statusCalls;
+        for (int i = 0; i < 4; i++) {
+            auto cb = q->commandBuffer();
+            CHECK(cb->copy(*a, 0, *b, 0, 4096));
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+        }
+        CHECK_EQ(fakena::counts().statusCalls, stAfter1);   // 0 per-CB GetStatus calls!
+        CHECK_EQ(fakena::counts().maps, 0u);
+        CHECK_EQ(fakena::counts().cpuMaps, 0u);
+        CHECK(fakena::counts().allocMaps >= 2u);
+    }
+
+    // 2. Old-kernel fallback (setFastAbi(false)): falls back to BoAlloc + BoMap + BoCpuMap and per-CB GetStatus.
+    {
+        fakena::setFastAbi(false);
+        struct Restore { ~Restore() { fakena::setFastAbi(true); } } restore;
+        Rig r;
+        int e = 0;
+        auto bo = r.gpu->newBo(4096, 0, &e);
+        CHECK_EQ(e, 0);
+        CHECK(bo != nullptr && bo->cpu() != nullptr);
+        const auto c = fakena::counts();
+        CHECK_EQ(c.allocMaps, 0u);
+        CHECK_EQ(c.allocs, 1u);
+        CHECK_EQ(c.maps, 1u);
+        CHECK_EQ(c.cpuMaps, 1u);
+        uint64_t faults = 99;
+        bool hasFaults = true;
+        auto ib = r.gpu->newBo(4096, 0, &e);
+        uint32_t fence = 0;
+        CHECK_EQ(run(r, *ib, memWrite(bo->gpuAddress(), {0x12345678u}), {{bo.get(), true}}, &fence), 0);
+        CHECK_EQ(r.gpu->wait(0, fence, 1000000000ll, &faults, &hasFaults), 0);
+        CHECK(!hasFaults);
+    }
 }

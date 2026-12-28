@@ -41,6 +41,16 @@ void loadIndirect(pm4::Stream& st, a6xx_state_type type, uint32_t dstOff, uint32
 
 // CP_LOAD_STATE6_FRAG with the data in the packet (Mesa writes zeros for the two address words)
 void loadDirect(pm4::Stream& st, a6xx_state_type type, uint32_t dstOff, uint32_t units, const uint32_t* data, uint32_t dwords) {
+    // (GPU-51 Perf #5) Stack fast-path avoids per-load std::vector heap allocation (covers 99%+ of compute loads).
+    if (dwords <= 125u) {
+        uint32_t w[128];
+        w[0] = loadState6_0(dstOff, type, SS6_DIRECT, SB6_CS_SHADER, units);
+        w[1] = 0;
+        w[2] = 0;
+        if (dwords != 0) memcpy(w + 3, data, 4ull * dwords);
+        st.packet(CP_LOAD_STATE6_FRAG, w, 3u + dwords);
+        return;
+    }
     std::vector<uint32_t> w;
     w.reserve(3 + dwords);
     w.push_back(loadState6_0(dstOff, type, SS6_DIRECT, SB6_CS_SHADER, units));
@@ -82,7 +92,7 @@ uint32_t log2u(uint32_t v) {
 const char* elementName(uint8_t e) { return e == kElemFloat ? "float" : e == kElemUint ? "uint" : e == kElemInt ? "int" : "?"; }
 
 std::string dimName(const KernelTexture& t) {
-    const char* d = t.dim == kTexDim1D ? "1D" : t.dim == kTexDim2D ? "2D" : t.dim == kTexDim3D ? "3D" : t.dim == kTexDimCube ? "a cube" : t.dim == kTexDimMS ? "2D multisample" : "an unknown dimension";
+    const char* d = t.dim == kTexDim1D ? "1D" : t.dim == kTexDim2D ? "2D" : t.dim == kTexDim3D ? "3D" : t.dim == kTexDimCube ? "a cube" : t.dim == kTexDimMS ? "2D multisample" : t.dim == kTexDimBuf ? "a texture buffer" : "an unknown dimension";
     return std::string(d) + (t.isArray ? " array" : "");
 }
 
@@ -234,7 +244,8 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     // an indexed `constant` load ir3 kept as an ldc reads UBO descriptor n, Metal's [[buffer(n)]]: one per UBO ir3 counts,
     // the bound buffer past its offset and its length in vec4 (fd6_emit_ubos, fd6_const.cc:266-296), each bound and
     // starting on a vec4 -- the ldc would otherwise read a descriptor nobody wrote
-    std::vector<uint32_t> ubos;
+    uint32_t ubos[kMaxHwUbos * 2];
+    uint32_t numUboWords = 0;
     if (k.numUbos > kMaxHwUbos) {
         return refuse(why, std::string(k.name) + " indexes " + n(k.numUbos) + " constant buffers: Adreno's UBO descriptor table holds " + n(kMaxHwUbos));
     }
@@ -243,8 +254,8 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             // the constant data (a module's constant table) where the program's words were uploaded (render.cpp's way)
             uint32_t d[2];
             uboDescriptor(program + k.constantDataOffset, (k.constantDataSize + 15) / 16, d);
-            ubos.push_back(d[0]);
-            ubos.push_back(d[1]);
+            ubos[numUboWords++] = d[0];
+            ubos[numUboWords++] = d[1];
             continue;
         }
         auto zeroUnboundOn = []() -> bool {
@@ -262,8 +273,8 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             if (u + 1 == k.numUbos && !zeroUnboundOn()) {
                 return refuse(why, std::string(k.name) + ": no buffer bound at index " + n(bufIdx) + " (a constant buffer it indexes)");
             }
-            ubos.push_back(0);
-            ubos.push_back(0);
+            ubos[numUboWords++] = 0;
+            ubos[numUboWords++] = 0;
             continue;
         }
         const Binding& x = buffers[bufIdx];
@@ -273,8 +284,8 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         }
         uint32_t d[2];
         uboDescriptor(x.buffer->gpuAddress() + x.offset, uint32_t(std::min<uint64_t>((x.buffer->length() - x.offset + 15) / 16, kUboMaxVec4)), d);
-        ubos.push_back(d[0]);
-        ubos.push_back(d[1]);
+        ubos[numUboWords++] = d[0];
+        ubos[numUboWords++] = d[1];
     }
     if (k.numTextureSlots > kMaxTextureSlots || (k.samplerMask >> kMaxTextureSlots) != 0) {
         return refuse(why, std::string(k.name) + " names texture or sampler indices past " + n(kMaxTextureSlots - 1) + ": the tables hold " + n(kMaxTextureSlots));
@@ -314,7 +325,8 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         // an image is stored through storageDescriptor, which knows the 2D, 2D-array and 3D layouts (and a cube's
         // faces, but Metal has no writable cube in a kernel's signature that reaches here as one); a sampled texture is
         // read through the same descriptor a draw uses, so every type a draw takes
-        const bool storable = tex->type() == TextureType::k2D || tex->type() == TextureType::k2DArray || tex->type() == TextureType::k3D;
+        const bool storable = tex->type() == TextureType::k2D || tex->type() == TextureType::k2DArray || tex->type() == TextureType::k3D ||
+                              tex->type() == TextureType::kTextureBuffer;
         if (!tex->isShaped(t) || (t.kind == kTexImage && !storable)) {
             return refuse(why, std::string(k.name) + " addresses texture " + n(i) + " as " + dimName(t) + (t.kind == kTexImage ? " image" : "") +
                                    "; texture " + n(i) + " is of type " + n(uint32_t(tex->type())) +
@@ -334,6 +346,10 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         *out = tex;
         return true;
     };
+    // (GPU-51 Perf #5) Validate all IBO/texture/sampler/constant/UBO bindings into stack arrays FIRST, then allocate
+    // a compact GPU descriptor piece (via o.taker when supplied) so we avoid allocating 8192 B and zeroing 2560 B per dispatch.
+    TexConst iboDescs[kMaxIbos];
+    uint64_t iboHoleMask = 0;
     for (uint32_t slot = 0; slot < nibo; slot++) {
         TexConst d{};
         if (k.numBufs != 0 || slot < k.numSsbos) {
@@ -347,7 +363,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             if (k.numBufs == 0 && zeroUnbound && (slot >= buffers.size() || buffers[slot].buffer == nullptr)) {
                 // (redfin GPU-14) optional unbound AIR compute buffer (e.g. CoreML bias/aux buffer): bind the
                 // table's zeroed scratch hole (real mapped memory, never faulting on speculative/guarded reads)
-                d = bufferIbo(table + kTableHoleAt, 1);
+                iboHoleMask |= (1ull << slot);
             } else {
                 uint64_t address = 0, bytes = 0;
                 if (!bound(slot, &address, &bytes)) {
@@ -366,10 +382,6 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
                 d = bufferIbo(address, uint32_t(bytes / 4));
             }
         } else {
-            // an image slot: Metal's [[texture(i)]] declared write or read_write lands at IBO numSsbos + i (ir3_image.c:50-52).
-            // An index in that range the kernel does not store through (tex_copy: in at texture 1 is sampled, out at 0 is
-            // the image, and ir3 counts images up to the highest index) gets the hole descriptor: one FMT6_32_UINT element
-            // over the table's own kTableHoleAt bytes, real memory nothing names (compute.hpp says why not zeros).
             uint32_t i = slot - k.numSsbos;
             if (i < kMaxTextureSlots && k.textures[i].kind == kTexImage) {
                 const Texture* tex = nullptr;
@@ -377,34 +389,36 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
                     return false;
                 }
                 const KernelTexture& t = k.textures[i];
-                d = t.levelOf == 0 ? tex->storageDescriptor() : t.level < tex->levels() ? tex->storageDescriptor(t.level) : bufferIbo(table + kTableHoleAt, 1);
+                if (t.levelOf == 0) {
+                    d = tex->storageDescriptor();
+                } else if (t.level < tex->levels()) {
+                    d = tex->storageDescriptor(t.level);
+                } else {
+                    iboHoleMask |= (1ull << slot);
+                }
             } else {
-                d = bufferIbo(table + kTableHoleAt, 1);
+                iboHoleMask |= (1ull << slot);
             }
         }
-        memcpy(tableCpu + kTableIbosAt + 64 * slot, d.dword, sizeof d.dword);
+        iboDescs[slot] = d;
     }
-    memset(tableCpu + kTableHoleAt, 0, 64);
-    writeBorderColors(tableCpu + kTableBorderColorAt);   // the entries a sampler's BCOLOR names
-    memset(tableCpu + kTableTimestampsAt, 0, 64);
 
-    // --- the textures and samplers: the two tables, only for a kernel with sampled textures (Gallium builds the CS_TEX
-    // group only when num_textures > 0, fd6_emit.cc:43-44, and leaves SP_CS_TEX_* stale otherwise) ---
+    // --- the textures and samplers: validated into stack buffers ---
     uint32_t numTex = k.numTextureSlots, numSampDesc = 0;
+    TexConst texDescs[kMaxTextureSlots];
+    uint32_t texValidMask = 0;
+    uint32_t sampDescs[kMaxTextureSlots][4];
+    uint32_t sampValidMask = 0;
     if (numTex != 0) {
-        memset(tableCpu + kTableTexConstAt, 0, kMaxTextureSlots * 64);   // an unaddressed slot is a zero descriptor, Gallium's dummy_view
-        memset(tableCpu + kTableTexSampAt, 0, kMaxTextureSlots * 16);    // ... and dummy_sampler
         for (uint32_t t = 0; t < numTex; t++) {
             if (k.textures[t].kind != kTexSampled) continue;
             const Texture* tex = nullptr;
             if (!boundTexture(t, &tex)) {
                 return false;
             }
-            TexConst d = tex->sampledDescriptor();
-            memcpy(tableCpu + kTableTexConstAt + 64 * t, d.dword, sizeof d.dword);
+            texDescs[t] = tex->sampledDescriptor();
+            texValidMask |= (1u << t);
         }
-        // at least one sampler descriptor whenever textures are loaded: an isaml (texture.read) names s#0 and reads no
-        // sampler, and whether the TP consults TEX_SAMP for it is unverified (Mesa never leaves a bound texture without one)
         numSampDesc = 1;
         for (uint32_t m = 0; m < kMaxTextureSlots; m++) {
             if ((k.samplerMask >> m) & 1) numSampDesc = m + 1;
@@ -414,47 +428,50 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             if (m >= bindings.samplers.size() || bindings.samplers[m] == nullptr) {
                 return refuse(why, std::string(k.name) + ": no sampler bound at index " + n(m));
             }
-            memcpy(tableCpu + kTableTexSampAt + 16 * m, bindings.samplers[m]->words, 16);
+            memcpy(sampDescs[m], bindings.samplers[m]->words, 16);
+            sampValidMask |= (1u << m);
         }
     }
 
-    // --- the constants ---
-    std::vector<uint32_t> imm(k.immediates, k.immediates + k.numImmediates);
-    if (immediates != nullptr) {
-        imm.assign(immediates, immediates + k.numImmediates);
+    // --- the constants (stack fast-path: constlen <= 256 -> at most 1024 dwords) ---
+    const uint32_t immPadded = (k.numImmediates + 3u) & ~3u;
+    if (immPadded / 4 > k.constlen) {
+        return refuse(why, std::string(k.name) + ": " + n(immPadded / 4) + " vec4 of constants at " + n(k.immediatesOffsetVec4) + " run past its constlen of " + n(k.constlen));
     }
-    imm.resize((imm.size() + 3) & ~size_t(3), 0);
+    uint32_t immBuf[256 * 4];
+    const uint32_t* immSrc = immediates != nullptr ? immediates : k.immediates;
+    if (k.numImmediates != 0 && immSrc != nullptr) {
+        memcpy(immBuf, immSrc, 4ull * k.numImmediates);
+    }
+    for (uint32_t z = k.numImmediates; z < immPadded; z++) immBuf[z] = 0;
     for (uint32_t i = 0; i < k.numBufs; i++) {
         if (k.bufs[i].constRegid != kNoConstRegid) {
-            // a text kernel that reads its buffer's address out of a constant (ldg/stg): computerator patches it in here too
             uint64_t address = 0, bytes = 0;
             bound(i, &address, &bytes);
             int64_t at = int64_t(k.bufs[i].constRegid) - int64_t(k.immediatesOffsetVec4) * 4;
-            if (at < 0 || uint64_t(at) + 1 >= imm.size()) {
+            if (at < 0 || uint64_t(at) + 1 >= immPadded) {
                 return refuse(why, std::string(k.name) + ": buffer " + n(i) + "'s address slot c" + n(k.bufs[i].constRegid / 4) + " is outside its constants");
             }
-            imm[size_t(at)] = uint32_t(address);
-            imm[size_t(at) + 1] = uint32_t(address >> 32);
+            immBuf[size_t(at)] = uint32_t(address);
+            immBuf[size_t(at) + 1] = uint32_t(address >> 32);
         }
     }
     if (k.numwgConstRegid != kNoConstRegid) {
         int64_t at = int64_t(k.numwgConstRegid) - int64_t(k.immediatesOffsetVec4) * 4;
-        if (at < 0 || uint64_t(at) + 2 >= imm.size()) {
+        if (at < 0 || uint64_t(at) + 2 >= immPadded) {
             return refuse(why, std::string(k.name) + ": the work group count's slot is outside its constants");
         }
-        for (int i = 0; i < 3; i++) imm[size_t(at) + i] = groups[i];
+        for (int i = 0; i < 3; i++) immBuf[size_t(at) + i] = groups[i];
         if (indirect != 0 && k.numwgConstRegid % 4 != 0) {
-            // the counts reach the slot by a vec4 load of the copy (below), so the slot has to be a vec4's start
             return refuse(why, std::string(k.name) + ": its work group count is at c" + n(k.numwgConstRegid / 4) + "." + "xyzw"[k.numwgConstRegid % 4] +
                                    ", not a vec4's start: an indirect dispatch loads the counts a vec4 at a time");
         }
     }
-    uint32_t immUnits = uint32_t(imm.size() / 4);
+    uint32_t immUnits = immPadded / 4;
     if (immUnits != 0 && k.immediatesOffsetVec4 + immUnits > k.constlen) {
         return refuse(why, std::string(k.name) + ": " + n(immUnits) + " vec4 of constants at " + n(k.immediatesOffsetVec4) + " run past its constlen of " + n(k.constlen));
     }
-    // struct ir3_driver_params_cs (Mesa ir3_shader.h), as Gallium's ir3_build_driver_params_cs fills it: a kernel whose
-    // threadgroup size is a dispatch argument reads it from here, and reads garbage if this is left out
+    // struct ir3_driver_params_cs (Mesa ir3_shader.h), as Gallium's ir3_build_driver_params_cs fills it
     uint32_t params[16] = {groups[0], groups[1], groups[2], 3, o.gridThreads[0], o.gridThreads[1], o.gridThreads[2], subgroup, local[0], local[1], local[2], log2u(subgroup), 0, 0, 0, 0};
     if (o.packed) {
         params[3] = sharedStride;
@@ -467,12 +484,12 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         return refuse(why, std::string(k.name) + ": its driver params at vec4 " + n(uint32_t(k.driverParamsOffsetVec4)) + " run past its constlen of " + n(k.constlen));
     }
     // (a source off 16 bytes is loaded direct from a snapshot of the words: render.cpp's PushedRange says why)
-    struct Range { uint32_t offsetVec4, units; uint64_t from; std::vector<uint32_t> words; };
-    std::vector<Range> ranges;
+    struct Range { uint32_t offsetVec4 = 0, units = 0; uint64_t from = 0; std::vector<uint32_t> words; };
+    Range ranges[kMaxUboRanges];
+    uint32_t numRanges = 0;
     for (uint32_t i = 0; i < k.numUboRanges; i++) {
         const KernelUboRange& r = k.uboRanges[i];
         if (k.constantDataUbo != 0 && r.block == k.constantDataUbo - 1) {
-            // the constant data's range: its words direct, zeros past their end (render.cpp: pushedRanges)
             if (r.offsetVec4 + r.sizeDwords / 4 > k.constlen) {
                 return refuse(why, std::string(k.name) + ": its constant data's range runs past its constlen");
             }
@@ -480,7 +497,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             for (uint32_t d = 0; d < r.sizeDwords; d++) {
                 if (uint64_t(r.startDword + d) * 4 + 4 <= k.constantDataSize) g.words[d] = k.words[k.constantDataOffset / 4 + r.startDword + d];
             }
-            ranges.push_back(std::move(g));
+            ranges[numRanges++] = std::move(g);
             continue;
         }
         const uint32_t bufIdx = (k.uboMapped && r.block < kMaxHwUbos) ? k.uboMap[r.block] : r.block;
@@ -492,7 +509,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
 #endif
         if (zeroUnbound && (bufIdx >= buffers.size() || buffers[bufIdx].buffer == nullptr) &&
             r.sizeDwords != 0 && r.sizeDwords % 4 == 0 && r.offsetVec4 + r.sizeDwords / 4 <= k.constlen) {
-            ranges.push_back(Range{r.offsetVec4, r.sizeDwords / 4, 0, std::vector<uint32_t>(r.sizeDwords, 0u)});
+            ranges[numRanges++] = Range{r.offsetVec4, r.sizeDwords / 4, 0, std::vector<uint32_t>(r.sizeDwords, 0u)};
             continue;
         }
         uint64_t address = 0, bytes = 0, mapped = 0;
@@ -502,10 +519,6 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         if (r.sizeDwords == 0 || r.sizeDwords % 4 != 0) {
             return refuse(why, std::string(k.name) + ": a constant range of " + n(r.sizeDwords) + " dwords, not a whole number of vec4");
         }
-        // The range is ir3's, in whole vec4 and padded: fill_id reads 4 bytes of its constant and the range is 64. The
-        // GPU reads the padding too, so the read must stay inside the object's pages, where nothing faults -- not
-        // inside the length the program bound. Metal binds 4 bytes by -setBytes:length:atIndex: to such a kernel as
-        // a matter of course (the plug-in's test on the phone, 28 October), and a refusal here failed that dispatch.
         if (uint64_t(r.startDword) * 4 + uint64_t(r.sizeDwords) * 4 > mapped) {
             return refuse(why, std::string(k.name) + " reads " + n(r.sizeDwords * 4) + " bytes at " + n(r.startDword * 4) + " of constant buffer " + n(bufIdx) +
                                    "; " + n(bytes) + " are bound and " + n(mapped) + " mapped behind the offset");
@@ -522,10 +535,70 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             g.words.resize(r.sizeDwords);
             memcpy(g.words.data(), static_cast<const uint8_t*>(x.buffer->contents()) + x.offset + 4ull * r.startDword, 4ull * r.sizeDwords);
         }
-        ranges.push_back(std::move(g));
+        ranges[numRanges++] = std::move(g);
     }
 
-    // --- nothing is refused from here on: the stream, in computerator's order ---
+    // --- nothing is refused from here on: allocate/populate compact table (or fixed kTable* layout) ---
+    uint32_t iboOff = kTableIbosAt;
+    uint32_t texConstOff = kTableTexConstAt;
+    uint32_t texSampOff = kTableTexSampAt;
+    uint32_t holeOff = kTableHoleAt;
+    uint32_t borderOff = kTableBorderColorAt;
+    uint32_t tsOff = kTableTimestampsAt;
+    uint32_t indOff = kTableIndirectAt;
+    if (o.taker != nullptr) {
+        uint32_t cur = 0;
+        auto takePart = [&](uint32_t sz, uint32_t align) -> uint32_t {
+            cur = (cur + align - 1u) & ~(align - 1u);
+            const uint32_t at = cur;
+            cur += sz;
+            return at;
+        };
+        if (o.tpState) borderOff = takePart(3u * 128u, 128u);
+        if (nibo != 0) iboOff = takePart(64u * nibo, 64u);
+        if (numTex != 0 && o.texState) {
+            texConstOff = takePart(64u * numTex, 64u);
+            texSampOff = takePart(16u * numSampDesc, 16u);
+        }
+        if (iboHoleMask != 0) holeOff = takePart(64u, 64u);
+        if (o.tail) tsOff = takePart(64u, 16u);
+        if (indirect != 0) indOff = takePart(32u, 16u);
+        if (cur != 0) {
+            if (!o.taker->take(o.taker->ctx, cur, &table, &tableCpu, why)) {
+                return false;
+            }
+        }
+    }
+    if (iboHoleMask != 0) {
+        memset(tableCpu + holeOff, 0, 64);
+        const TexConst holeDesc = bufferIbo(table + holeOff, 1);
+        for (uint32_t slot = 0; slot < nibo; slot++) {
+            if ((iboHoleMask >> slot) & 1ull) iboDescs[slot] = holeDesc;
+        }
+    }
+    if (nibo != 0) {
+        for (uint32_t slot = 0; slot < nibo; slot++) {
+            memcpy(tableCpu + iboOff + 64u * slot, iboDescs[slot].dword, sizeof(iboDescs[slot].dword));
+        }
+    }
+    if (o.tpState) writeBorderColors(tableCpu + borderOff);
+    if (o.tail) memset(tableCpu + tsOff, 0, 64);
+    if (numTex != 0 && o.texState) {
+        for (uint32_t t = 0; t < numTex; t++) {
+            if ((texValidMask >> t) & 1u) {
+                memcpy(tableCpu + texConstOff + 64u * t, texDescs[t].dword, sizeof(texDescs[t].dword));
+            } else {
+                memset(tableCpu + texConstOff + 64u * t, 0, 64);
+            }
+        }
+        for (uint32_t m = 0; m < numSampDesc; m++) {
+            if ((sampValidMask >> m) & 1u) {
+                memcpy(tableCpu + texSampOff + 16u * m, sampDescs[m], 16);
+            } else {
+                memset(tableCpu + texSampOff + 16u * m, 0, 16);
+            }
+        }
+    }
     if (o.invalidateFirst && chip().invalidateBeforeState) {
         // (redfin) the A620: what the CPU, a blit or an earlier dispatch wrote is what the loads below read
         // (tu_emit_cache_flush / fd6_barrier_flush run before a dispatch's state, not after it)
@@ -542,8 +615,8 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         // not it: Gallium writes both, fd6_emit.cc:977-981), and the border colour table both TP base registers read for
         // a CLAMP_TO_BORDER sampler (fd6_emit.cc:1035-1038): entry 0 of it, zeros, is in the dispatch's own table
         reg(stream, REG_A6XX_SP_TP_MODE_CNTL, spTpModeCntl());
-        reg64(stream, REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
-        reg64(stream, REG_A6XX_SP_PS_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
+        reg64(stream, REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR, table + borderOff);
+        reg64(stream, REG_A6XX_SP_PS_TP_BORDER_COLOR_BASE_ADDR, table + borderOff);
     }
     if (o.skipProgram) {
         if (o.invalidateCmd && nibo != 0) {
@@ -598,52 +671,46 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         loadIndirect(stream, ST6_SHADER, 0, std::min({k.instrlen, chip().instrCacheSize, o.preloadCap != 0 ? o.preloadCap : chip().instrCacheSize}), program);
     }
     if (immUnits != 0) {
-        loadDirect(stream, ST6_CONSTANTS, k.immediatesOffsetVec4, immUnits, imm.data(), uint32_t(imm.size()));
+        loadDirect(stream, ST6_CONSTANTS, k.immediatesOffsetVec4, immUnits, immBuf, immPadded);
     }
     if (k.driverParamsOffsetVec4 >= 0) {
         loadDirect(stream, ST6_CONSTANTS, uint32_t(k.driverParamsOffsetVec4), 4, params, 16);
     }
-    for (const Range& r : ranges) {
+    for (uint32_t ri = 0; ri < numRanges; ri++) {
+        const Range& r = ranges[ri];
         if (!r.words.empty()) {
             loadDirect(stream, ST6_CONSTANTS, r.offsetVec4, r.units, r.words.data(), uint32_t(r.words.size()));
         } else {
             loadIndirect(stream, ST6_CONSTANTS, r.offsetVec4, r.units, r.from);
         }
     }
-    if (!ubos.empty()) {
-        loadDirect(stream, ST6_UBO, 0, uint32_t(ubos.size() / 2), ubos.data(), uint32_t(ubos.size()));
+    if (numUboWords != 0) {
+        loadDirect(stream, ST6_UBO, 0, numUboWords / 2, ubos, numUboWords);
     }
     if (nibo != 0) {
-        loadIndirect(stream, ST6_IBO, 0, nibo, table + kTableIbosAt);
-        reg64(stream, REG_A6XX_SP_CS_IBO, table + kTableIbosAt);
+        loadIndirect(stream, ST6_IBO, 0, nibo, table + iboOff);
+        reg64(stream, REG_A6XX_SP_CS_IBO, table + iboOff);
         reg(stream, REG_A6XX_SP_CS_IBO_COUNT, nibo);
     }
     if (numTex != 0 && o.texState) {
-        // Gallium's CS_TEX group, in its order (fd6_texture.cc:593-687): the samplers, their pointer, the textures, their
-        // pointer, the count. SP_CS_CONFIG's NTEX and NSAMP (above) stay ir3's num_samp, which counts images too and so may
-        // exceed this count, as in every Gallium dispatch of a shader with an image.
-        loadIndirect(stream, ST6_SHADER, 0, numSampDesc, table + kTableTexSampAt, SB6_CS_TEX);
-        reg64(stream, REG_A6XX_SP_CS_TEX_SAMP, table + kTableTexSampAt);
-        loadIndirect(stream, ST6_CONSTANTS, 0, numTex, table + kTableTexConstAt, SB6_CS_TEX);
-        reg64(stream, REG_A6XX_SP_CS_TEX_CONST, table + kTableTexConstAt);
+        loadIndirect(stream, ST6_SHADER, 0, numSampDesc, table + texSampOff, SB6_CS_TEX);
+        reg64(stream, REG_A6XX_SP_CS_TEX_SAMP, table + texSampOff);
+        loadIndirect(stream, ST6_CONSTANTS, 0, numTex, table + texConstOff, SB6_CS_TEX);
+        reg64(stream, REG_A6XX_SP_CS_TEX_CONST, table + texConstOff);
         reg(stream, REG_A6XX_SP_CS_TEX_COUNT, numTex);
     }
     if (indirect != 0) {
-        // the counts into the table's two vec4s, as turnip does for an offset CP_LOAD_STATE6 cannot read from
-        // (tu_cmd_buffer.cc:6714-6738): wait for what may still write them, copy, have the copies land and the caches
-        // forget the old words, then load each vec4 over what the direct loads above put there. The fourth lanes are
-        // the words those loads had: the slot's own fourth immediate, and the params' work_dim
-        uint32_t* lanes = reinterpret_cast<uint32_t*>(tableCpu + kTableIndirectAt);
+        uint32_t* lanes = reinterpret_cast<uint32_t*>(tableCpu + indOff);
         lanes[3] = 0;
         if (k.numwgConstRegid != kNoConstRegid) {
             const size_t at = size_t(k.numwgConstRegid - k.immediatesOffsetVec4 * 4) + 3;
-            lanes[3] = at < imm.size() ? imm[at] : 0;
+            lanes[3] = at < immPadded ? immBuf[at] : 0;
         }
         lanes[7] = params[3];
         stream.waitForIdle();
         for (uint32_t v = 0; v < 2; v++) {
             for (uint32_t i = 0; i < 3; i++) {
-                const uint64_t dst = table + kTableIndirectAt + 16 * v + 4 * i, src = indirect + 4 * i;
+                const uint64_t dst = table + indOff + 16 * v + 4 * i, src = indirect + 4 * i;
                 uint32_t w[5] = {0, uint32_t(dst), uint32_t(dst >> 32), uint32_t(src), uint32_t(src >> 32)};
                 stream.packet(CP_MEM_TO_MEM, w, 5);
             }
@@ -651,8 +718,8 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         stream.packet(pm4::kWaitMemWrites, nullptr, 0);
         event(stream, CACHE_INVALIDATE);
         stream.waitForIdle();
-        if (k.numwgConstRegid != kNoConstRegid) loadIndirect(stream, ST6_CONSTANTS, k.numwgConstRegid / 4, 1, table + kTableIndirectAt);
-        if (k.driverParamsOffsetVec4 >= 0) loadIndirect(stream, ST6_CONSTANTS, uint32_t(k.driverParamsOffsetVec4), 1, table + kTableIndirectAt + 16);
+        if (k.numwgConstRegid != kNoConstRegid) loadIndirect(stream, ST6_CONSTANTS, k.numwgConstRegid / 4, 1, table + indOff);
+        if (k.driverParamsOffsetVec4 >= 0) loadIndirect(stream, ST6_CONSTANTS, uint32_t(k.driverParamsOffsetVec4), 1, table + indOff + 16);
     }
     if (o.invalidate) {
         // what the CPU or a blit wrote last is what the kernel reads
@@ -689,10 +756,12 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     if (instrlenWorkaround) {
         event(stream, LABEL);
     }
-    stream.waitForIdle();
+    if (o.waitAfter || instrlenWorkaround || indirect != 0 || o.tail) {
+        stream.waitForIdle();
+    }
     if (o.tail) {
         // the end, as computerator's cache_flush: the GPU says it is done, the caches are flushed, and the flush is waited for
-        uint64_t ts = table + kTableTimestampsAt;
+        uint64_t ts = table + tsOff;
         if (o.tailRbDone) {
             eventTimestamp(stream, RB_DONE_TS, ts, 1, o.tailTimestampBit);
             waitForWord(stream, ts, 1);
@@ -773,10 +842,6 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
     if (program == 0) {
         return fail(std::string("no memory for the program: ") + why);
     }
-    Piece table;
-    if (!piece(compute::kTableBytes, &table, &why)) {
-        return fail(std::string("no memory for the descriptors: ") + why);
-    }
     uint32_t loc[3] = {k.localSize[0], k.localSize[1], k.localSize[2]};
     if (local != nullptr) {
         for (int i = 0; i < 3; i++) loc[i] = local[i];
@@ -848,6 +913,8 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
     }
     // (GPU-37) HM_CS_BATCH (default 1): batch consecutive compute dispatches without per-dispatch RB_DONE_TS +
     // CACHE_FLUSH_TS DRAM polls; emit a single CACHE_FLUSH_TS in closeCompute() before render/blit/copy/commit.
+    // (GPU-51 Perf #5) HM_CS_HAZARD (default 1): hazard-driven WFI + CACHE_INVALIDATE on RAW/WAW/WAR intervals
+    // (by underlying GPU VA range, preserving HM_HEAP_ALIAS safety since aliased textures share one heap Buffer).
     auto csBatchOn = []() {
 #ifdef __APPLE__
         static const bool on = [] { const char* e = getenv("HM_CS_BATCH"); return e == nullptr || e[0] == 0 || atoi(e) != 0; }();
@@ -857,8 +924,77 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
         return e == nullptr || e[0] == 0 || atoi(e) != 0;
 #endif
     };
+    auto csHazardOn = []() {
+#ifdef __APPLE__
+        static const bool on = [] { const char* e = getenv("HM_CS_HAZARD"); return e == nullptr || e[0] == 0 || atoi(e) != 0; }();
+        return on;
+#else
+        const char* e = getenv("HM_CS_HAZARD");
+        return e == nullptr || e[0] == 0 || atoi(e) != 0;
+#endif
+    };
+    auto rangesOverlap = [](const std::vector<CsRange>& a, const std::vector<CsRange>& b) -> bool {
+        for (const CsRange& x : a) {
+            for (const CsRange& y : b) {
+                if (x.lo < y.hi && y.lo < x.hi) return true;
+            }
+        }
+        return false;
+    };
+    auto addRange = [](std::vector<CsRange>& list, uint64_t lo, uint64_t len) {
+        if (len == 0) return;
+        const uint64_t hi = lo + len;
+        for (const CsRange& r : list) {
+            if (r.lo == lo && r.hi == hi) return;
+        }
+        list.push_back(CsRange{lo, hi});
+    };
+
+    // Collect this dispatch's read/write GPU VA intervals (stack-sized for common dispatches).
+    std::vector<CsRange> curReads, curWrites;
+    curReads.reserve(16);
+    curWrites.reserve(8);
+    for (size_t i = 0; i < bindings.buffers.size(); i++) {
+        const Binding& bb = bindings.buffers[i];
+        if (bb.buffer == nullptr) continue;
+        const uint64_t lo = bb.buffer->gpuAddress(), len = bb.buffer->length();
+        addRange(curReads, lo, len);
+        const bool writes = i >= 64 || ((k.bufferWriteMask >> i) & 1ull) != 0;
+        if (writes) addRange(curWrites, lo, len);
+    }
+    if (scratch != nullptr) {
+        addRange(curReads, scratch->gpuAddress(), scratch->length());
+        addRange(curWrites, scratch->gpuAddress(), scratch->length());
+    }
+    if (args != nullptr) {
+        addRange(curReads, args->gpuAddress(), args->length());
+    }
+    for (size_t i = 0; i < b->textures.size(); i++) {
+        const Texture* t = b->textures[i];
+        if (t == nullptr || t->buffer() == nullptr) continue;
+        const uint64_t lo = t->buffer()->gpuAddress(), len = t->buffer()->length();
+        bool writes = i < kMaxTextureSlots && k.textures[i].kind == kTexImage && k.textures[i].write;
+        bool reads = i >= kMaxTextureSlots || k.textures[i].kind != kTexImage || k.textures[i].read || !k.textures[i].write;
+        for (const KernelTexture& l : k.textures) {
+            if (l.levelOf == i + 1) {
+                writes |= l.write != 0;
+                reads |= l.read != 0;
+            }
+        }
+        if (reads) addRange(curReads, lo, len);
+        if (writes) addRange(curWrites, lo, len);
+    }
+    if (b != &bindings) {
+        for (size_t i = 0; i < bindings.textures.size(); i++) {
+            const Texture* t = bindings.textures[i];
+            if (t == nullptr || t->buffer() == nullptr || (i < b->textures.size() && b->textures[i] == t)) continue;
+            addRange(curReads, t->buffer()->gpuAddress(), t->buffer()->length());
+        }
+    }
+
     compute::Options useOpts = options;
     const bool batch = csBatchOn() && options.tail && !options.tailTimestampBit;
+    const bool hazard = batch && csHazardOn();
     // (GPU-49 B22b) Compute post-pack shared memory size (matching encodeAny) before comparing csLastShared_.
     const uint32_t rawSharedBytes = std::max(k.sharedSize, b->sharedBytes);
     uint32_t sharedBytes = rawSharedBytes;
@@ -870,29 +1006,51 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
     // (GPU-49 B22a) Flush dirty UCHE writes to DRAM before a batched dispatch whose CP reads (indirect args or
     // pushed ST6_CONSTANTS UBO ranges) could observe stale DRAM written by an earlier dispatch in the open batch.
     if (csOpen_) {
-        bool cpHazard = (args != nullptr);
-        if (!cpHazard && !csWritten_.empty()) {
+        bool cpHazard = (args != nullptr && !csBatchWritten_.empty());
+        if (!cpHazard && !csBatchWritten_.empty()) {
             for (uint32_t ri = 0; ri < k.numUboRanges && !cpHazard; ri++) {
                 const KernelUboRange& r = k.uboRanges[ri];
                 if (k.constantDataUbo != 0 && r.block == k.constantDataUbo - 1) continue;
                 const uint32_t bufIdx = (k.uboMapped && r.block < kMaxHwUbos) ? k.uboMap[r.block] : r.block;
                 if (bufIdx < b->buffers.size() && b->buffers[bufIdx].buffer != nullptr) {
                     const Buffer* uboBuf = b->buffers[bufIdx].buffer;
-                    if (std::find(csWritten_.begin(), csWritten_.end(), uboBuf) != csWritten_.end()) {
-                        cpHazard = true;
+                    const uint64_t ulo = uboBuf->gpuAddress(), uhi = ulo + uboBuf->length();
+                    for (const CsRange& wr : csBatchWritten_) {
+                        if (ulo < wr.hi && wr.lo < uhi) {
+                            cpHazard = true;
+                            break;
+                        }
                     }
                 }
             }
         }
         if (cpHazard) closeCompute();
     }
+    bool preWfi = false;
+    bool clearHazardWindow = false;
     if (batch) {
         useOpts.tail = false;
+        useOpts.waitAfter = !hazard || args != nullptr;
         if (csOpen_) {
             useOpts.prelude = false;
             useOpts.tpState = false;
             useOpts.marker = false;
             useOpts.invalidateFirst = false;
+            if (hazard) {
+                const bool rawOrWaw = csBarrierPending_ || rangesOverlap(curReads, csWrittenRanges_) || rangesOverlap(curWrites, csWrittenRanges_);
+                const bool war = !rawOrWaw && rangesOverlap(curWrites, csReadRanges_);
+                if (rawOrWaw) {
+                    preWfi = true;
+                    useOpts.invalidate = true;
+                    clearHazardWindow = true;
+                } else if (war) {
+                    preWfi = true;
+                    useOpts.invalidate = false;
+                    clearHazardWindow = true;
+                } else {
+                    useOpts.invalidate = false;
+                }
+            }
             if (csLastProg_ == program && csLastShared_ == sharedBytes && k.pvtmemSize == 0 &&
                 options.preloadCap == 0 && options.invalidateCmd && !options.pvtForcePerFiber) {
                 useOpts.skipProgram = true;
@@ -901,67 +1059,109 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
     } else if (csOpen_) {
         closeCompute();
     }
-    pm4::Stream added;
-    const bool encoded = args != nullptr ? compute::encodeIndirect(added, k, args->gpuAddress() + offset, loc, *b, immediates, program, table.gpuAddress(),
-                                                                   table.contents(), &why, useOpts)
-                                         : compute::encode(added, k, groups, loc, *b, immediates, program, table.gpuAddress(), table.contents(), &why, useOpts);
-    if (!encoded) {
-        return refuseWork(why);
+
+    // (GPU-51 Perf #5) Compact descriptor piece allocation via TableTaker (256-1024 B instead of 8192 B per dispatch).
+    struct CsTableCtx { CommandBuffer* cb; Piece* p; };
+    Piece table;
+    CsTableCtx tctx{this, &table};
+    const compute::Options::TableTaker taker{
+        [](void* ctx, uint64_t bytes, uint64_t* gpu, uint8_t** cpu, std::string* w) -> bool {
+            auto* c = static_cast<CsTableCtx*>(ctx);
+            if (!c->cb->piece(bytes, c->p, w)) {
+                *w = "no memory for the descriptors: " + *w;
+                return false;
+            }
+            *gpu = c->p->gpuAddress();
+            *cpu = c->p->contents();
+            return true;
+        },
+        &tctx};
+    useOpts.taker = &taker;
+
+    // (GPU-51 Perf #5) Encode directly into stream_ when no render pass is open (avoiding temp Stream + packet re-decode).
+    // When a render pass IS open, encode into reused scratch_[0] first so a refusal never closes the open render pass.
+    bool encoded = false;
+    uint64_t capPipeId = 0;
+    uint32_t capSlot = 0xffffffffu;
+    const bool directEncode = (open_ == nullptr && !capActive && !(profile_ || tuning_));
+    if (directEncode) {
+        const size_t savedSize = stream_.size();
+        stream_.packet(pm4::kNop, nullptr, 0);
+        if (preWfi) stream_.waitForIdle();
+        encoded = args != nullptr
+                      ? compute::encodeIndirect(stream_, k, args->gpuAddress() + offset, loc, *b, immediates, program, 0, nullptr, &why, useOpts)
+                      : compute::encode(stream_, k, groups, loc, *b, immediates, program, 0, nullptr, &why, useOpts);
+        if (!encoded) {
+            stream_.truncate(savedSize);
+            return refuseWork(why);
+        }
+        counts_.dispatches++;
+    } else {
+        pm4::Stream& tmp = scratch_[0];
+        tmp.clear();
+        encoded = args != nullptr
+                      ? compute::encodeIndirect(tmp, k, args->gpuAddress() + offset, loc, *b, immediates, program, 0, nullptr, &why, useOpts)
+                      : compute::encode(tmp, k, groups, loc, *b, immediates, program, 0, nullptr, &why, useOpts);
+        if (!encoded) {
+            return refuseWork(why);
+        }
+        counts_.dispatches++;
+        closePass();   // a dispatch reads what the draws before it wrote: their pass's tail first
+        stampStart(kPassDispatch, groups ? groups[0] : 0, groups ? groups[1] : 0);
+        if (capActive) {
+            const uint64_t csHash = framecap::hashBytes(k.words, k.numWords * 4ull);
+            capPipeId = uint64_t(uintptr_t(&k)) ^ (csHash * 0x9e3779b97f4a7c15ull);
+            framecap::PipelineInfo pi;
+            pi.pipelineId = capPipeId;
+            pi.flags = framecap::kPipeCompute;
+            pi.label = k.name != nullptr ? k.name : "";
+            pi.fsName = pi.label;
+            pi.fsHash = csHash;
+            pi.fsWords = k.numWords;
+            pi.fsMaxReg = k.maxReg;
+            pi.fsMaxHalfReg = k.maxHalfReg;
+            pi.fsPvtBytes = k.pvtmemSize;
+            pi.fsWaveDoubled = k.doubleThreadsize ? 1u : 0u;
+            pi.fsConstLen = k.constlen;
+            if (xrUse != b) pi.emulatedFlags |= framecap::kEmuXr;
+            if (!ycDecoded_.empty()) pi.emulatedFlags |= framecap::kEmuYcbcr;
+            if (pi.emulatedFlags != 0) pi.flags |= framecap::kPipeEmulated;
+            cap_->definePipeline(pi);
+            capRecordComputeStateIfStandalone(k, bindings, capPipeId);
+            capSlot = capStampBefore(false);
+        }
+        stream_.packet(pm4::kNop, nullptr, 0);
+        if (preWfi) stream_.waitForIdle();
+        stream_.appendRaw(tmp);
+        if (capSlot != 0xffffffffu) capStampAfter(capSlot);
+        stampEnd();
     }
-    counts_.dispatches++;
-    const std::vector<uint32_t>& w = added.words();
-    closePass();   // a dispatch reads what the draws before it wrote: their pass's tail first
     if (batch) {
+        if (clearHazardWindow) {
+            csReadRanges_.clear();
+            csWrittenRanges_.clear();
+            csBarrierPending_ = false;
+        }
         csOpen_ = true;
         csLastProg_ = program;
         csLastShared_ = sharedBytes;
-    }
-    stampStart(kPassDispatch, groups ? groups[0] : 0, groups ? groups[1] : 0);
-    uint64_t capPipeId = 0;
-    uint32_t capSlot = 0xffffffffu;
-    if (capActive) {
-        const uint64_t csHash = framecap::hashBytes(k.words, k.numWords * 4ull);
-        capPipeId = uint64_t(uintptr_t(&k)) ^ (csHash * 0x9e3779b97f4a7c15ull);
-        framecap::PipelineInfo pi;
-        pi.pipelineId = capPipeId;
-        pi.flags = framecap::kPipeCompute;
-        pi.label = k.name != nullptr ? k.name : "";
-        pi.fsName = pi.label;
-        pi.fsHash = csHash;
-        pi.fsWords = k.numWords;
-        pi.fsMaxReg = k.maxReg;
-        pi.fsMaxHalfReg = k.maxHalfReg;
-        pi.fsPvtBytes = k.pvtmemSize;
-        pi.fsWaveDoubled = k.doubleThreadsize ? 1u : 0u;
-        pi.fsConstLen = k.constlen;
-        if (xrUse != b) pi.emulatedFlags |= framecap::kEmuXr;
-        if (!ycDecoded_.empty()) pi.emulatedFlags |= framecap::kEmuYcbcr;
-        if (pi.emulatedFlags != 0) pi.flags |= framecap::kPipeEmulated;
-        cap_->definePipeline(pi);
-        capRecordComputeStateIfStandalone(k, bindings, capPipeId);
-        capSlot = capStampBefore(false);
-    }
-    stream_.packet(pm4::kNop, nullptr, 0);   // (a marker between encoders in the stream, for whoever reads it back)
-    for (size_t i = 0; i < w.size();) {
-        pm4::Header h = pm4::decode(w[i]);
-        // the encoder's packets are copied whole; Stream has no append, and the header is re-read only to find each end
-        if (h.kind == pm4::Header::kRegisters) {
-            stream_.registers(h.reg, &w[i + 1], h.count);
+        const bool didPostWfi = useOpts.waitAfter || (k.instrlen > a6xx::chip().instrCacheSize) ||
+                                (useOpts.preloadCap != 0 && k.instrlen > useOpts.preloadCap) || (args != nullptr);
+        if (didPostWfi) {
+            csReadRanges_.clear();
+            csWrittenRanges_.clear();
+            csBarrierPending_ = false;
         } else {
-            stream_.packet(h.opcode, h.count ? &w[i + 1] : nullptr, h.count);
+            for (const CsRange& r : curReads) addRange(csReadRanges_, r.lo, r.hi - r.lo);
+            for (const CsRange& r : curWrites) addRange(csWrittenRanges_, r.lo, r.hi - r.lo);
         }
-        i += 1 + h.count;
+        for (const CsRange& r : curWrites) addRange(csBatchWritten_, r.lo, r.hi - r.lo);
     }
-    if (capSlot != 0xffffffffu) capStampAfter(capSlot);
-    stampEnd();
     for (size_t i = 0; i < bindings.buffers.size(); i++) {
         const Binding& bb = bindings.buffers[i];
         if (bb.buffer != nullptr) {
             const bool writes = i >= 64 || ((k.bufferWriteMask >> i) & 1ull) != 0;
             use(*bb.buffer, writes);
-            if (batch && writes && std::find(csWritten_.begin(), csWritten_.end(), bb.buffer) == csWritten_.end()) {
-                csWritten_.push_back(bb.buffer);
-            }
         }
     }
     if (scratch != nullptr) use(*scratch, true);
@@ -1021,12 +1221,21 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
     return true;
 }
 
+void CommandBuffer::computeBarrier() {
+    if (csOpen_) csBarrierPending_ = true;
+}
+
 void CommandBuffer::closeCompute() {
     if (!csOpen_) return;
     csOpen_ = false;
     csLastProg_ = 0;
     csLastShared_ = 0;
-    csWritten_.clear();
+    csReadRanges_.clear();
+    csWrittenRanges_.clear();
+    csBatchWritten_.clear();
+    csBarrierPending_ = false;
+    // (GPU-51 Perf #5) Drain any overlapped compute waves before flushing UCHE to DRAM.
+    stream_.waitForIdle();
     Piece ts;
     std::string why;
     if (piece(16, &ts, &why)) {

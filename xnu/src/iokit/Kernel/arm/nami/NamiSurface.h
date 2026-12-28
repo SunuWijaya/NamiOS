@@ -76,6 +76,8 @@ public:
 	volatile uint8_t          cohClean;     /* 1: no CPU write since the last clean (0 at creation: clean first) */
 	volatile uint8_t          cohCleaning;  /* GPU-48 B3: 1 while a coh_flush clean is in flight (coh_lock) */
 	volatile uint8_t          cohInvalBusy; /* GPU-48 B3: 1 while a coh_flush invalidate is in flight (coh_lock) */
+	volatile uint8_t          cohHwCoherent;/* SYS-43: 1 when written by hardware-coherent GPU (skip PoC flush) */
+	volatile uint8_t          cohDirtyTracked;/* GPU-51: 1 when user PTE modify bits track CPU writes since last clean */
 	/* DSP-07 B.1 / DSP-09 B: CICP color metadata from create props / sel 0x1b SetBulkAttachments */
 	volatile uint8_t          ycbcrMatrix;      /* 0=unset, 1=709, 5/6=601, 7=240M, 9=2020 */
 	volatile uint8_t          colorPrimaries;   /* 0=unset, 1=709, 9=2020, 12=P3_D65 */
@@ -175,6 +177,21 @@ void sweet_surface_xring_wait(const uint32_t *ids, const uint64_t *pas, const ui
 void sweet_surface_coh_after(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes, uint32_t n, uint32_t fence);
 void sweet_surface_coh_lock(NamiSurface *s, uint32_t options);   /* IOSurfaceLock's options */
 void sweet_surface_coh_unlock(NamiSurface *s, bool readOnly);
+void sweet_surface_coh_unlock_kernel(NamiSurface *s, bool readOnly); /* GPU-51: kernel KVA write clears cohDirtyTracked */
+
+/* SYS-43 / GPU-51: internal backend entry points wired into core/nami_surface.h nami_surface_ops */
+extern "C" {
+void nami_surface_coh_before_impl(const uint32_t *ids, const uint64_t *pas, uint32_t n, uint32_t coh_flags);
+void nami_surface_coh_after_impl(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes,
+    uint32_t n, uint32_t queue_id, uint64_t fence, uint32_t coh_flags);
+void nami_surface_xqueue_wait_impl(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes,
+    uint32_t n, uint32_t queue_id);
+void nami_surface_coh_before_handles_impl(void *const *handles, uint32_t n, uint32_t coh_flags);
+void nami_surface_coh_after_handles_impl(void *const *handles, const uint8_t *writes,
+    uint32_t n, uint32_t queue_id, uint64_t fence, uint32_t coh_flags);
+void nami_surface_xqueue_wait_handles_impl(void *const *handles, const uint8_t *writes,
+    uint32_t n, uint32_t queue_id);
+}
 
 /*
  * Publish physical memory (the panel framebuffer) as a surface. Returns a

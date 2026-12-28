@@ -52,6 +52,9 @@ class DeviceProfile:
     status: str = "reference"
     fdt_first: bool = False
     supports_touchid: bool = True
+    boot_ramdisk_partition: str = "boot"
+    init_boot_partition_size: int = 8 * 1024 * 1024
+    vendor_boot_partition_size: int = 64 * 1024 * 1024
 
     @property
     def base_bootargs(self) -> list[str]:
@@ -78,8 +81,8 @@ def load_device_profile(codename: str = "redfin", devices_dir: Path | None = Non
     dev = raw["device"]
     ios = raw["ios"]
     boot = raw["boot"]
-    adt = dict(raw["adt"])
-    fw = raw["firmware"]
+    adt = dict(raw.get("adt") or {})
+    fw = raw.get("firmware") or {}
     soc_addrs = {k: int(v) for k, v in raw.get("soc", {}).get("addrs", {}).items()}
     return DeviceProfile(
         codename=str(dev["codename"]),
@@ -88,14 +91,14 @@ def load_device_profile(codename: str = "redfin", devices_dir: Path | None = Non
         soc=str(dev["soc"]),
         soc_codename=str(dev.get("soc_codename", "")),
         soc_marketing=str(dev.get("soc_marketing", "")),
-        gpu=str(dev["gpu"]),
-        gpu_chip_id=int(dev["gpu_chip_id"]),
+        gpu=str(dev.get("gpu", "")),
+        gpu_chip_id=int(dev.get("gpu_chip_id", 0)),
         ios_version=str(ios["version"]),
         ios_build=str(ios["build"]),
         ios_product_main=str(ios["product_main"]),
         ios_device_class_main=str(ios["device_class_main"]),
-        ios_product_touchid=str(ios["product_touchid"]),
-        ios_device_class_touchid=str(ios["device_class_touchid"]),
+        ios_product_touchid=str(ios.get("product_touchid", ios["product_main"])),
+        ios_device_class_touchid=str(ios.get("device_class_touchid", ios["device_class_main"])),
         boot_partition_size=int(boot["partition_size"]),
         boot_header_version=str(boot["header_version"]),
         boot_os_version=str(boot["os_version"]),
@@ -106,7 +109,7 @@ def load_device_profile(codename: str = "redfin", devices_dir: Path | None = Non
         touchid_cmdline=tuple(str(x) for x in boot.get("touchid_cmdline", ())),
         boot_defaults={str(k): str(v) for k, v in boot.get("defaults", {}).items()},
         adt_config=adt,
-        gpu_boot_fw_files=tuple(str(x) for x in fw["gpu_boot_files"]),
+        gpu_boot_fw_files=tuple(str(x) for x in fw.get("gpu_boot_files", ())),
         wlan_board_data=str(fw.get("wlan_board_data", "")),
         modem_rfc=str(fw.get("modem_rfc", "")),
         factory_hint=str(fw.get("factory_hint", "")),
@@ -114,6 +117,9 @@ def load_device_profile(codename: str = "redfin", devices_dir: Path | None = Non
         status=str(dev.get("status", "reference")),
         fdt_first=bool(raw.get("soc", {}).get("fdt_first", False)),
         supports_touchid=bool(raw.get("features", {}).get("touchid", False)),
+        boot_ramdisk_partition=str(boot.get("ramdisk_partition", "boot")).strip().lower() or "boot",
+        init_boot_partition_size=int(boot.get("init_boot_partition_size", 8 * 1024 * 1024)),
+        vendor_boot_partition_size=int(boot.get("vendor_boot_partition_size", 64 * 1024 * 1024)),
     )
 
 
@@ -179,19 +185,47 @@ def build_cmdline(
     """
     prof = device or ACTIVE_DEVICE
     args = list(prof.minimal_cmdline) if minimal else list(prof.base_bootargs)
-    # Insert ufsroot immediately after the first rd=... root token (rd=ufsroot0 or rd=namiroot0)
-    rd_idx = next((i for i, a in enumerate(args) if a.startswith("rd=")), None)
-    if rd_idx is None:
-        raise ValueError("device profile minimal/base cmdline has no rd=... root token")
+    # Insert ufsroot immediately after rd=ufsroot0 / rd=namiroot0
+    rd_idx = next((i for i, a in enumerate(args) if a.startswith("rd=")), len(args) - 1)
     args.insert(rd_idx + 1, f"ufsroot={partition_name}")
     if enable_touchid:
         args.extend(prof.touchid_cmdline)
+    if not minimal:
+        # INS-03: normal installer images restart into the boot slot instead of stopping in fastboot.
+        # Kept out of devices/*/device.toml [boot.defaults] so pa27 RAM boots and bring-up images stay at 1.
+        if not any(a.split("=", 1)[0] in ("sweetrebootfb", "namirebootfb") for a in args):
+            args.append("sweetrebootfb=0")
     if extra_args:
         # Replace matching key=val args cleanly (XNU honors the first occurrence)
         extra_keys = {a.split("=", 1)[0] for a in extra_args if a.strip()}
+        if "namirebootfb" in extra_keys:
+            extra_keys.add("sweetrebootfb")
+        elif "sweetrebootfb" in extra_keys:
+            extra_keys.add("namirebootfb")
         args = [a for a in args if a.split("=", 1)[0] not in extra_keys]
         args.extend([a.strip() for a in extra_args if a.strip()])
     return " ".join(args)
+
+
+def build_bringup_cmdline(
+    partition_name: str = "userdata",
+    extra_args: list[str] | None = None,
+    device: DeviceProfile | None = None,
+) -> str:
+    """Build safe minimal XNU boot-args for first-boot bring-up on a new device.
+
+    Keeps USB Ethernet (`sweetusb=2`), early serial/framebuffer logging, and `nami.nodefaults=1`
+    so unverified peripheral defaults do not probe unknown hardware on an unfamiliar board.
+    """
+    prof = device or ACTIVE_DEVICE
+    bringup_extras = ["nami.nodefaults=1", "sweetusb=2", "wdt=-1", *(extra_args or ())]
+    return build_cmdline(
+        partition_name=partition_name,
+        enable_touchid=False,
+        extra_args=bringup_extras,
+        minimal=True,
+        device=prof,
+    )
 
 
 # Required GPU firmware files embedded into boot ADT by tools/mkpayload.py --gpufw
@@ -210,173 +244,180 @@ class InputSlotSpec:
     enables: str
 
 
-INPUT_SLOTS: tuple[InputSlotSpec, ...] = (
-    InputSlotSpec(
-        id="ipsw_main",
-        title="iOS 27.3 IPSW (iPhone 11 Pro — iPhone12,3, build 24C69)",
-        required=True,
-        category="apple",
-        summary=(
-            "Apple's official iOS 27.3 (24C69) restore image for iPhone 11 Pro "
-            "(iPhone12,3 / D421AP). Provides the OS rootfs, SystemOS & AppOS Cryptexes, "
-            "and D421AP DeviceTree."
+def build_input_slots(device: DeviceProfile | None = None, *, bringup: bool = False) -> tuple[InputSlotSpec, ...]:
+    """Return input slot specifications tailored to `device` (and optional `bringup` mode).
+
+    In `bringup=True`, only the open-source NamiOS build pack (`oss_bundle`) is required:
+    a porter can pack a RAM-bootable bring-up `boot.img` with zero proprietary Apple/Android files.
+    """
+    d = device or ACTIVE_DEVICE
+    code = d.codename
+    model = d.model
+    soc = d.soc_marketing or d.soc.upper()
+    hint = f" ({d.factory_hint})" if d.factory_hint else ""
+    fw_formats = (
+        f"{code}-*-factory-*.zip ({model} factory image)",
+        f"image-{code}-*.zip + radio-{code}-*.img",
+        f"vendor.img + radio-{code}-*.img",
+        f"Pre-pulled fw-{code}/ + hexagon/ folder (or live ADB/TWRP pull)",
+    )
+    return (
+        InputSlotSpec(
+            id="ipsw_main",
+            title=f"iOS {d.ios_version} IPSW ({d.ios_product_main} / {d.ios_device_class_main.upper()}, build {d.ios_build})",
+            required=not bringup,
+            category="apple",
+            summary=(
+                f"Apple's official iOS {d.ios_version} ({d.ios_build}) restore image for {d.ios_product_main} "
+                f"({d.ios_device_class_main.upper()}). Provides the OS rootfs, SystemOS & AppOS Cryptexes, "
+                "and Apple DeviceTree."
+            ),
+            where_to_get=(
+                f"Download the official {d.ios_product_main} iOS {d.ios_version} ({d.ios_build}) Restore IPSW "
+                "from Apple (e.g. via ipsw.me). You may drop the .ipsw file directly or a folder containing "
+                "the 3 decrypted DMGs + d421ap.adt."
+            ),
+            accepted_formats=(
+                f"{d.ios_product_main}_*_{d.ios_version}_{d.ios_build}_Restore.ipsw",
+                "Folder with 141-81209-101.dmg, 141-81129-109.dmg, 141-82350-110.dmg + d421ap.adt",
+            ),
+            enables="Core iOS operating system, frameworks, apps, and Apple DeviceTree",
         ),
-        where_to_get=(
-            "Download iPhone12,3,iPhone12,5_27.3_24C69_Restore.ipsw directly from Apple "
-            "(e.g. via ipsw.me for iPhone 11 Pro, iOS 27.3 / 24C69). You may drop the "
-            ".ipsw file directly or a folder containing the 3 decrypted DMGs + d421ap.adt."
+        InputSlotSpec(
+            id="pixel_factory",
+            title=f"{model} ({code}) Stock Firmware",
+            required=not bringup,
+            category="google_qualcomm",
+            summary=(
+                f"Qualcomm/OEM hardware firmware for {soc} ({d.gpu}): GPU microcode, "
+                "Hexagon ADSP, speaker/audio firmware, Wi-Fi/BT, Modem/IPA, Venus video, Camera, and TA blobs."
+            ),
+            where_to_get=(
+                f"Download the official {model} ({code}) stock factory image{hint} and drop it here, "
+                f"run 'ios27-installer --device {code} pull-device' over ADB/TWRP, "
+                f"or drop an extracted vendor.img + radio.img / fw-{code} folder."
+            ),
+            accepted_formats=fw_formats,
+            enables="GPU acceleration, Wi-Fi, Bluetooth, Audio, Cellular/VoLTE, Video, Sensors",
         ),
-        accepted_formats=(
-            "iPhone12,3,iPhone12,5_27.3_24C69_Restore.ipsw",
-            "Folder with 141-81209-101.dmg, 141-81129-109.dmg, 141-82350-110.dmg + d421ap.adt",
+        InputSlotSpec(
+            id="oss_bundle",
+            title="NamiOS Open-Source Build Pack",
+            required=True,
+            category="oss",
+            summary=(
+                "Compiled open-source NamiOS components (ZERO proprietary files): "
+                "generic NamiOS XNU kernel, boot shim, NamiMetal (Mesa 25.0.7), RedwoodAudio HAL, "
+                "NamiHaptics, NamiFPS, iOS 27 shims, SSH/shell tools, and pacstrip."
+            ),
+            where_to_get=(
+                "Auto-detected if you have a local NamiOS build checkout, OR drop a "
+                "namios-oss-*.tar.gz release pack (maintainers build it with "
+                "'ios27-installer pack-oss')."
+            ),
+            accepted_formats=(
+                "namios-oss-*.tar.gz / .tar.xz / .zip (prebuilt open-source release pack)",
+                "Auto-detected from local NamiOS repo + ~/ios27-redfin-data/builds",
+            ),
+            enables="XNU kernel, bootloader shim, Adreno Metal driver, audio/haptics/FPS/UI shims",
         ),
-        enables="Core iOS 27.3 operating system, frameworks, apps, and Apple DeviceTree",
-    ),
-    InputSlotSpec(
-        id="pixel_factory",
-        title="Google Pixel 5 (redfin) Stock Firmware",
-        required=True,
-        category="google_qualcomm",
-        summary=(
-            "Qualcomm/Google hardware firmware for Snapdragon 765G: Adreno 620 GPU, "
-            "Hexagon ADSP, stereo speakers (CS35L41), Wi-Fi (WCN3990), Bluetooth (WCN3998), "
-            "Modem + RF cards, IPA, VoLTE carrier profiles (MCFG), Venus video, Camera ICP, "
-            "and Fingerprint TZ TA."
+        InputSlotSpec(
+            id="pixel_device_unique",
+            title=f"Your {model} Per-Device Calibration & Modem EFS (Recommended)",
+            required=False,
+            category="device_unique",
+            summary=(
+                f"Hardware-unique files from your own {model}: modem EFS partitions "
+                "(modemst1, modemst2, fsg, fsc — hold your IMEI & radio NV) and /persist "
+                "factory sensor/speaker calibration + /sys/devices/soc0."
+            ),
+            where_to_get=(
+                "Cannot be downloaded because these files are unique to your physical phone. "
+                f"Boot your {model} into TWRP, connect USB, and run 'ios27-installer --device {code} pull-device' "
+                "(read-only) — or drop a previously pulled device-backup.tar.gz / folder."
+            ),
+            accepted_formats=(
+                "Live read-only TWRP pull via USB ('pull-device')",
+                "device-backup/ folder or .tar.gz containing rmtfs/*.img + persist/ + soc0/",
+            ),
+            enables="Cellular SIM/calls/VoLTE/mobile data, factory-calibrated ALS/gyro/accel sensors, TrustZone persist",
         ),
-        where_to_get=(
-            "Easiest: download the official Google Pixel 5 (redfin) factory image ZIP "
-            "(UP1A.231105.001.B2) from developers.google.com/android/images#redfin and drop "
-            "the ZIP here. Alternatively, click 'Pull from Pixel 5' with your phone connected "
-            "over USB in Android (ADB) or TWRP, or drop an extracted vendor.img + radio.img / fw-redfin folder."
+        InputSlotSpec(
+            id="ipsw_touchid",
+            title=f"iOS {d.ios_version} Touch ID IPSW ({d.ios_product_touchid}, build {d.ios_build})",
+            required=False,
+            category="apple",
+            summary=(
+                f"Optional second iOS {d.ios_version} ({d.ios_build}) IPSW for a Touch ID iPhone ({d.ios_product_touchid}). "
+                "Only 1 library (libBKDM1.dylib, relinked via dsc-relink.py) and the biometrickitd.mesa "
+                "launchd job are extracted so a hardware fingerprint sensor works as Touch ID."
+            ),
+            where_to_get=(
+                f"Download {d.ios_product_touchid}_{d.ios_version}_{d.ios_build}_Restore.ipsw from Apple, "
+                "OR drop pre-relinked libBKDM1.dylib + com.apple.biometrickitd.mesa.plist."
+            ),
+            accepted_formats=(
+                f"{d.ios_product_touchid}_{d.ios_version}_{d.ios_build}_Restore.ipsw",
+                "Folder containing pre-relinked libBKDM1.dylib + mesa launchd plist",
+            ),
+            enables="Fingerprint sensor as Apple Touch ID (enrolment, unlock, Rest Finger to Open)",
         ),
-        accepted_formats=(
-            "redfin-up1a.*-factory-*.zip (Google Pixel 5 factory image)",
-            "image-redfin-*.zip + radio-redfin-*.img",
-            "vendor.img + radio-redfin-*.img",
-            "Pre-pulled fw-redfin/ + hexagon/ folder (or live ADB/TWRP pull)",
+        InputSlotSpec(
+            id="ssh_pubkey",
+            title="SSH Public Key (Optional)",
+            required=False,
+            category="optional",
+            summary=(
+                "Installed into /private/var/root/.ssh/authorized_keys and mobile's "
+                "authorized_keys so you can SSH over USB Ethernet (192.168.7.2) with Dropbear."
+            ),
+            where_to_get=(
+                "Drop your ~/.ssh/id_ed25519.pub (or id_rsa.pub) file, paste your public key "
+                "in the UI, or let the installer auto-detect ~/.ssh/*.pub."
+            ),
+            accepted_formats=("*.pub (OpenSSH public key)",),
+            enables="Passwordless root/mobile SSH access over USB Ethernet (192.168.7.2)",
         ),
-        enables="GPU acceleration, Wi-Fi, Bluetooth, Audio, Cellular/VoLTE, Video, Sensors, Touch ID TA",
-    ),
-    InputSlotSpec(
-        id="oss_bundle",
-        title="NamiOS Open-Source Build Pack",
-        required=True,
-        category="oss",
-        summary=(
-            "Compiled open-source NamiOS components (ZERO proprietary files): "
-            "SM7250 XNU kernel, boot shim, NamiMetal (Mesa 25.0.7), RedwoodAudio HAL, "
-            "NamiHaptics, NamiFPS, iOS 27 shims, bluetool, SSH/shell tools, and pacstrip."
+        InputSlotSpec(
+            id="twrp_img",
+            title=f"TWRP Recovery Image for {model} ({code}) (Optional)",
+            required=False,
+            category="optional",
+            summary=(
+                f"Official TWRP image for {model} ({code}). Used only if you want the installer "
+                "to automatically RAM-boot TWRP over Fastboot for pulling device files, reading logs, "
+                "or direct flashing."
+            ),
+            where_to_get=f"Download twrp-*-{code}.img from https://twrp.me/.",
+            accepted_formats=(f"twrp-*-{code}.img",),
+            enables="One-click RAM boot into TWRP for firmware pull, boot reports, and direct USB flashing",
         ),
-        where_to_get=(
-            "Auto-detected if you have a local NamiOS build checkout, OR drop a "
-            "namios-oss-*.tar.gz release pack (maintainers build it with "
-            "'ios27-installer pack-oss')."
+        InputSlotSpec(
+            id="kexts",
+            title="Drop-In NamiOS Driver Kexts (Optional)",
+            required=False,
+            category="optional",
+            summary=(
+                "Standalone precompiled ARM64 NamiOS `.kext` driver modules (`NAMI_KEXT_META`). "
+                "Validated against the base kernel's KPI ABI before building and prelinked into "
+                "the boot payload via `tools/mkpayload.py --kext` without compiling XNU."
+            ),
+            where_to_get=(
+                f"Build device kexts with `python3 tools/build-device-kexts.py --device {code} --out OUT` "
+                f"or drop a `namios-kexts-{code}-*.tar.gz` / `.zip` pack or folder here "
+                "(or pass `--kexts DIR_OR_TARBALL` on the CLI)."
+            ),
+            accepted_formats=(
+                f"namios-kexts-{code}-*.tar.gz / .zip (release kext pack archive)",
+                "*.kext (relocatable ARM64 Mach-O with NAMI_KEXT_META)",
+                "Folder containing *.kext files",
+            ),
+            enables="Drop-in hardware drivers on top of a generic NamiOS base kernel without recompiling XNU",
         ),
-        accepted_formats=(
-            "namios-oss-*.tar.gz / .tar.xz / .zip (prebuilt open-source release pack)",
-            "Auto-detected from local NamiOS repo + ~/ios27-redfin-data/builds",
-        ),
-        enables="XNU kernel, bootloader shim, Adreno Metal driver, audio/haptics/FPS/UI shims",
-    ),
-    InputSlotSpec(
-        id="pixel_device_unique",
-        title="Your Pixel 5 Per-Device Calibration & Modem EFS (Recommended)",
-        required=False,
-        category="device_unique",
-        summary=(
-            "Hardware-unique files from your own Pixel 5: modem EFS partitions "
-            "(modemst1, modemst2, fsg, fsc — hold your IMEI & radio NV) and /persist "
-            "factory sensor/speaker calibration + /sys/devices/soc0."
-        ),
-        where_to_get=(
-            "Cannot be downloaded because these files are unique to your physical phone. "
-            "Boot your Pixel 5 into TWRP, connect USB, and click 'Pull from Pixel 5' "
-            "(read-only) — or drop a previously pulled device-backup.tar.gz / folder."
-        ),
-        accepted_formats=(
-            "Live read-only TWRP pull via USB ('Pull from Pixel 5')",
-            "device-backup/ folder or .tar.gz containing rmtfs/*.img + persist/ + soc0/",
-        ),
-        enables="Cellular SIM/calls/VoLTE/mobile data, factory-calibrated ALS/gyro/accel sensors, TrustZone persist",
-    ),
-    InputSlotSpec(
-        id="ipsw_touchid",
-        title="iOS 27.3 Touch ID IPSW (iPhone SE 3rd gen — iPhone14,6, build 24C69)",
-        required=False,
-        category="apple",
-        summary=(
-            "Optional second iOS 27.3 (24C69) IPSW for a Touch ID iPhone (iPhone14,6). "
-            "Only 1 library (libBKDM1.dylib, 1.4 MB relinked via dsc-relink.py) and the "
-            "biometrickitd.mesa launchd job are extracted so the Pixel 5 rear fingerprint "
-            "sensor works as Touch ID."
-        ),
-        where_to_get=(
-            "Download iPhone14,6_27.3_24C69_Restore.ipsw from Apple (ipsw.me -> iPhone SE "
-            "3rd gen -> iOS 27.3 / 24C69), OR drop pre-relinked libBKDM1.dylib + "
-            "com.apple.biometrickitd.mesa.plist."
-        ),
-        accepted_formats=(
-            "iPhone14,6_27.3_24C69_Restore.ipsw",
-            "Folder containing pre-relinked libBKDM1.dylib + mesa launchd plist",
-        ),
-        enables="Rear fingerprint sensor as Apple Touch ID (enrolment, unlock, Rest Finger to Open)",
-    ),
-    InputSlotSpec(
-        id="ssh_pubkey",
-        title="SSH Public Key (Optional)",
-        required=False,
-        category="optional",
-        summary=(
-            "Installed into /private/var/root/.ssh/authorized_keys and mobile's "
-            "authorized_keys so you can SSH over USB Ethernet (192.168.7.2) with Dropbear."
-        ),
-        where_to_get=(
-            "Drop your ~/.ssh/id_ed25519.pub (or id_rsa.pub) file, paste your public key "
-            "in the UI, or let the installer auto-detect ~/.ssh/*.pub."
-        ),
-        accepted_formats=("*.pub (OpenSSH public key)",),
-        enables="Passwordless root/mobile SSH access over USB Ethernet (192.168.7.2)",
-    ),
-    InputSlotSpec(
-        id="twrp_img",
-        title="TWRP Recovery Image for Pixel 5 (Optional)",
-        required=False,
-        category="optional",
-        summary=(
-            "Official TWRP image for Pixel 5 (redfin). Used only if you want the installer "
-            "to automatically RAM-boot TWRP over Fastboot for pulling device files or "
-            "direct flashing."
-        ),
-        where_to_get=(
-            "Download twrp-3.7.0_11-0-redfin.img (or newer for redfin) from "
-            "https://twrp.me/google/googlepixel5.html."
-        ),
-        accepted_formats=("twrp-*-redfin.img",),
-        enables="One-click RAM boot into TWRP for firmware pull and direct USB flashing",
-    ),
-    InputSlotSpec(
-        id="kexts",
-        title="Drop-In NamiOS Driver Kexts (Optional)",
-        required=False,
-        category="optional",
-        summary=(
-            "Standalone precompiled ARM64 NamiOS `.kext` driver modules (`NAMI_KEXT_META`). "
-            "Validated against the base kernel's KPI ABI before building and prelinked into "
-            "the boot payload via `tools/mkpayload.py --kext` without compiling XNU."
-        ),
-        where_to_get=(
-            "Build custom drivers with `python3 tools/mk-nami-kext.py` or drop a community "
-            "device driver `.kext` pack (`namios-kexts-*.tar.gz` / `.zip` or folder) here "
-            "(or pass `--kexts DIR_OR_TARBALL` on the CLI)."
-        ),
-        accepted_formats=(
-            "namios-kexts-*.tar.gz / .zip (release kext pack archive)",
-            "*.kext (relocatable ARM64 Mach-O with NAMI_KEXT_META)",
-            "Folder containing *.kext files",
-        ),
-        enables="Drop-in hardware drivers on top of a generic NamiOS base kernel without recompiling XNU",
-    ),
-)
+    )
+
+
+INPUT_SLOTS: tuple[InputSlotSpec, ...] = build_input_slots(ACTIVE_DEVICE)
 
 INPUT_SLOT_MAP: dict[str, InputSlotSpec] = {s.id: s for s in INPUT_SLOTS}
 

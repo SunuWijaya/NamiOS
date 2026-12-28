@@ -1,6 +1,6 @@
 # sweetmon: live monitor and one-button traces for redfin
 
-What runs where (design and wire protocol: `docs/redfin/sweetmon.md` on branch ws-z-mon):
+What runs where (the wire protocol is described at the top of `phone/tools/sweetmon.c`):
 
 | Piece | Where | What it does |
 |---|---|---|

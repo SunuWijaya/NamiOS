@@ -1,92 +1,108 @@
-# Local builds in WSL (no Mac, no GitHub runners)
+# Local builds on Linux
 
-The four CI builds run on the user's PC in WSL (Ubuntu 26.04, 16 threads), started through the phone agent. Same
-steps and sources as `.github/workflows/{shim,userland,metal2,xnu}.yml`; Linux tools instead of Xcode.
+Builds the kernel, boot shim, Metal driver and phone programs on Linux or WSL2, without a Mac. The last tested system is Ubuntu
+26.04 on WSL2.
 
-| Target | Local (WSL) | CI when runners are free (2026-10-25/26 runs) |
+```bash
+tools/agent/localbuild/build.sh TARGET [REF]
+```
+
+> **`REF` is a branch or commit and defaults to `main`. Only committed code is built.** From a task branch, always name it, or you
+> build `main` by accident.
+
+## Targets
+
+| Target | Builds |
+|---|---|
+| `xnu` | The kernel with all drivers in it, `kernel.development.nami.gz` |
+| `xnu` with `NAMI_NO_DRIVERS=1` | The base kernel that drop-in kexts are linked onto |
+| `shim` | The boot shim, `shim-Image.lz4`, and two test images that start only the shim |
+| `hmesa` | Mesa 25.0.7 and the Metal shader compiler. Needed once before `metal-mesa`, and again after a change in `metal/compiler/` |
+| `metal-mesa` (same as `hmetal-mesa`) | The Metal driver with host tests; `NamiMetal.bundle` is in the result's `bench/` folder |
+| `metal` (same as `hmetal`) | The Metal library and its tests without the shader compiler |
+| `userland` | SSH, shell and phone tools |
+| `ios27-userland` | Everything NamiOS puts into the iOS file system. Needs the mounted iOS system image and pinned files from the maintainer's machine |
+| `xnu-tree` | A kernel from another git tree (`XNU_TREE_URL`) |
+
+Kexts have their own tool, `tools/build-device-kexts.py`: see [the kext guide](../../../docs/building-and-releasing-kexts.md).
+
+## Set up once
+
+1. **Packages:** the list is `BUILD_APT` in [`phone-agent.sh`](../phone-agent.sh). `lb.sh env` shows what is missing.
+2. **Apple SDKs:** `xtool setup` unpacks the iPhoneOS and macOS SDKs from an Xcode `.xip` that you download yourself. They are not in
+   this repository.
+3. **Toolchain:** `bash tools/agent/localbuild/setup.sh all`. It builds a patched clang, which is the slow part (about 30 to 40 minutes on 16
+   threads), Apple's linker, `mig`, `iig`, `ldid` and Rust, without root. For the kernel alone, `setup.sh xnu-tools` is enough.
+4. **Your clone:** builds fetch from `~/ios27-redfin`. If yours is elsewhere, set `REPO_URL=/path/to/clone`.
+
+| Folder | What | Change it with |
 |---|---|---|
-| shim | ~10 s | ~30 s (Linux runner) |
-| userland | ~2 min | 1-11 min (macOS) |
-| metal2 | ~5 min full; Mesa/bridge rebuild only what changed | 6-10 min (macOS) |
-| xnu | 10-60 s incremental; ~3-4 min full | 4-18 min (macOS), plus queueing; runners were unavailable for hours on 2026-10-26 |
+| `~/redfin27-build/` | Sources, work folders, compiler cache | `BR` |
+| `~/redfin27-build/toolchain/` | Toolchain (`~/redfin-build/toolchain/` is used if it exists) | `TC` |
+| `~/ios27-redfin-data/builds/` | Results | `PF27` |
 
-## Use (from `device_bash`)
+## Build a kernel
 
-    . tools/agent/pf-env.sh; cd "$PF/agent"          # the iOS 27 workspace (pf-env.sh resolves it)
-    ask(){ echo "$2" > inbox/$1.req; for i in $(seq ${3:-60}); do [ -f outbox/$1.out ] && break; sleep 1; done; cat outbox/$1.out 2>/dev/null || echo "no-answer $1"; }
-    ask k1-x "build xnu ws-q-quickwins"       # TARGET shim|userland|metal2|xnu, REF branch or commit (default redfin-qol)
+```bash
+# all drivers built in
+tools/agent/localbuild/build.sh xnu task/MY-BRANCH
 
-The action returns at once (`started pid ... -> builds/logs/<...>.log`); the build runs in the background. Results:
-`builds/<TARGET>/<REF>-<sha10>/` in the project folder: `BUILD.txt` (source sha, ref, time, `result ok|FAILED`),
-`build.log`, and the outputs:
+# base kernel for kexts
+NAMI_NO_DRIVERS=1 LB_SUFFIX=-nodrivers tools/agent/localbuild/build.sh xnu task/MY-BRANCH
+```
 
-- xnu: `kernel.development.nami.gz` (as on the builds-xnu branch), `SHA256SUMS`, `KLOG_PA.txt` (the agent's
-  `klog` address for this kernel); on failure `errors.txt`, `errors-context.txt`, `tail.txt`, `make.log.gz`.
-- userland: the same files as the builds-userland branch (RedwoodAudio.driver with `_CodeSignature`, dropbearmulti,
-  dash, toybox, wland, sensd, btd, fastrpcd, phone tools, ...).
-- metal2: `SweetMetal2.bundle` (as builds-metal2), `libvulkan_freedreno.dylib`, `m2vtest`, `turnip/`.
-- shim: `shim-Image.lz4` (the kernel slot of rNN boot images), `redfin-probe{,-safe}.img`, `shim.elf`.
+`LB_SUFFIX` is added to the name of the result folder. **Without it, the base kernel overwrites the full kernel of the same commit.**
 
-Wait with `sleep` + `tail -3 builds/logs/<log>` (one `device_bash` call is at most ~180 s), or poll `BUILD.txt`.
-Read failures with `grep`/`head` on `errors.txt`; never cat a whole log. Other actions: `build-jobs`, `build-kill`,
-`build-env`, `build-setup STEP` (toolchain, already done), `build-apt` (the only sudo step), `build-diag` (runs
-`localbuild/diag.sh`, a throwaway check script).
+A first build takes a few minutes. After that only changed files are compiled, usually in well under a minute.
 
-One build per target at a time (later ones wait for the lock); different targets run in parallel.
+| Setting | Effect |
+|---|---|
+| `XNU_CLEAN=1` | Start from scratch. Needed after a change in `config/MASTER*` |
+| `XNU_KEEP_GOING=0` | Stop at the first error |
+| `JOBS=N` | Number of parallel compilers. Use fewer if memory is short |
+| `PA_CCACHE=0` | Do not use the compiler cache |
 
-## Updating these scripts
+Two full kernels can build at the same time, in `work/xnu-slot-0` and `work/xnu-slot-1`; a third waits. The base kernel always builds in
+`work/xnu-nodrivers`, **which all branches share**: kexts compile against the headers of whatever was built there last.
 
-Edit directly in `tools/agent/localbuild/` on a `task/<ID>` worktree branch and merge to `main`. `bin/*` wrappers are
-re-installed by each userland/metal2 build.
+## Results
 
-## How it works
+Each build gets a folder `builds/<TARGET>/<REF>-<commit>/`:
 
-- `env.sh` paths: `~/redfin27-build/{src,work}` in WSL (ext4), reusing `~/redfin-build/toolchain` when present (else
-  `~/redfin27-build/toolchain`). Apple SDKs: the iPhoneOS 27 / MacOSX 27 SDKs
-  `xtool setup` extracted from the user's Xcode 27 .xip into `~/.swiftpm/swift-sdks/darwin.artifactbundle`.
-- **xnu** (`xnu.sh`): UniXNU's Linux toolchain (github.com/UniXNU/UniXNU `scripts/linux`, BSD-2-Clause-Patent, pinned
-  in `env.sh`; built by `setup.sh`/`tc.py` without root): clang 24 with `__builtin_xnu_type_*`
-  (`toolchain/llvm/bin/clang`), cctools-port ld64-956.6, mig (bootstrap_cmds-138), iig-port, their clang/plutil/
-  install shims; our `bin/xcrun`. blacktop's patch steps, then `xnu/patches` (`*.sh` then `*.patch`, C locale order)
-  on a pristine xnu-8796.141.3 (a patch that does not apply fails the build with `PATCH FAILED: NAME`, unless NAME is in
-  `patch-skip-allow.txt`; the log says `patches applied: N`); changed files are rsynced into the build tree, so make is incremental. Linux-only
-  source rewrites (not kernel patches; logged as `linux:` in the build log): mawk syscall table, arm64 ISA asm syntax,
-  kextsymboltool lseek on /dev/null, and `KALLOC_TYPE_IS_COMPATIBLE_PTR` in C++ (`__remove_pointer` instead of
-  `*(void *)` in `__typeof__`, which Apple clang only warns about). Also `-Wno-error=incompatible-pointer-types` (an
-  error in clang 21+, a warning in Xcode 15). Target `arm64-apple-macos14.0`, SWEET's `-march=armv8.2-a+crypto`.
-  Fakeroot made once: AvailabilityVersions (needs ruby), installhdrs, libplatform, libfirehose_kernel (one file,
-  compiled directly), libcc_kext (compiler-rt profile runtime). No CTF (no ctfconvert on Linux) and no dSYM.
-- **userland/metal2**: the distribution's clang 21 for iOS (`bin/ios-cc` = `-target arm64-apple-ios16.0 -isysroot
-  <iPhoneOS27 SDK>`), linked with **xtool's ld64.lld** (`toolset/bin/orig`): Ubuntu's lld cannot read the iOS 27
-  SDK's `arm64e.x1` .tbd stubs. `bin/codesign` = ldid (`-Cadhoc`, bundles signed as bundles with CodeResources and
-  CFBundleIdentifier, entitlements kept). nm/strip/lipo/otool/ar = LLVM's. Rust 1.98.0 (rustup, user install).
-  Mesa is a blobless checkout reset and re-patched each run; the meson build dir is kept (rebuilt from scratch when
-  `bin/*` changes).
+| File | What |
+|---|---|
+| `BUILD.txt` | Commit, time and `result ok` or `result FAILED`. Look here first |
+| `build.log` | The full log |
+| `SHA256SUMS` | Checksums of the results |
+| `errors.txt`, `errors-context.txt`, `tail.txt` | Kernel only, after a failure: the compiler errors, the same with context, and the end of the log |
+| `COMPILER.txt`, `KLOG_PA.txt` | Kernel only: compiler and flags, and where the kernel log lies in memory |
+| `PRIVATE-OVERLAY.txt` | Kernel only: private patches applied on top; `none` in a normal clone |
 
-## The r29a boot failure (2026-10-26) and its fix
+Try a kernel in QEMU before you put it on a phone: `python3 tools/qemu-smoke.py --kernel FILE` (base kernel only).
 
-r29a (local kernel ws-q-bt 9f1431a) reset before USB networking; the CI kernel of the same commit (r29b) booted.
-Cause: `libfirehose_kernel.a`, which xnu.sh compiles itself (not through xnu's makefiles), was built with no `-mcpu`.
-For an `arm64-apple-macos` triple upstream clang then picks target-cpu **apple-m1**, and the backend used an M1-only
-instruction in `firehose_buffer_stream_chunk_install`: `stlur` (FEAT_LRCPC2, Armv8.4). SM7250's Cortex-A76/A55
-cores don't have it -> undefined instruction on the first kernel os_log. The kernel's own objects were fine: xnu's
-makefiles pass SWEET's `-mcpu=cortex-a55+crypto` (patch 0095), so they are A55 code (`ldapr`, `udot`: both legal
-on A76/A55; `xpaclri` is a hint = NOP).
+On the maintainer's machine, `pa27 build TARGET REF` starts the same build in the background.
 
-Fix (xnu.sh): `-mcpu=generic` in the clang shim's flags (xnu's own `-mcpu` comes later and wins); a full rebuild
-whenever the compiler or these flags change (`COMPILER.txt` in the output records them); and an **ISA check** after
-the link that fails the build on any Armv8.4+ instruction (stlur/ldapur, FlagM, SHA3/SM, BF16, I8MM, SB, LS64...).
-Output folders from before the fix carry `DO-NOT-BOOT.txt` instead of `COMPILER.txt`.
+## How the kernel build works
 
-Checked equal to the CI kernel of 8d69d7e: kalloc_type views (all 1564 signatures, flags, sizes), the startup entry
-table (4160 entries, same order), `__mod_init_func`/`__mod_term_func` lists, section set (minus `__ctf`). Remaining
-differences: compiler codegen (no hot/cold splitting, more NEON, no `___chkstk_darwin`), alignment padding in
-`.s` files is zero bytes instead of NOPs (only after unconditional branches/ret, never executed), symbol addresses.
+- [UniXNU](https://github.com/UniXNU/UniXNU) provides the Linux ports of Apple's build tools. `env.sh` pins the commit. Our clang adds
+  `__builtin_xnu_type_*`, which XNU needs and other clangs lack.
+- `xnu.sh` exports `xnu/src/` at `REF` and copies only changed files into the work folder, so `make` stays incremental. A few edits
+  that only Linux needs are made there and logged as `linux:`. They never reach git.
+- XNU's headers and small support libraries are built once into `work/xnu-sdk` and shared by all builds.
+- **The kernel must run on the oldest supported core,** the Cortex-A55. Clang would choose Apple M1 for this target and use
+  instructions these phones do not have, which crashes at the first log message. So everything is built with `-mcpu=generic`, and
+  a check after linking fails the build if it finds an instruction those cores lack.
+- iOS programs are linked with the linker that `xtool` ships, because Ubuntu's cannot read the iOS 27 SDK. They are signed with `ldid`.
 
-## Known differences from CI output (checked on redfin-qol a2c5c3b)
+## Files
 
-- Kernel: same segment layout and entry; ~3.5% less code (upstream clang: no hot/cold splitting, no
-  `___chkstk_darwin` stack probes, different inlining). **Symbol addresses differ from the CI kernel of the same
-  commit**, so use the build's `KLOG_PA.txt`. First boot (r29a) failed: see above; fixed builds not boot-tested yet.
-- Userland: LC_BUILD_VERSION sdk 27.0 (CI 17.5), minos 16.0 as CI; ~15% smaller; upstream clang's ObjC ARC calls
-  (no `objc_release_x19` helpers); code signature identifier = file name for plain binaries (CI: `name-<hash>`).
+| File | What |
+|---|---|
+| `build.sh` | One build: fetches `REF`, picks a work folder, builds, stores the result |
+| `xnu.sh` | The kernel build itself |
+| `setup.sh`, `tc.py` | Build the toolchain, all or in steps: `unixnu probe llvm cctools mig iig hostcc shims ldid rust` |
+| `env.sh` | Paths, pinned versions, compiler cache |
+| `lb.sh` | Wrapper used by `pa27`; `lb.sh env` reports what is installed |
+| `bin/` | Stand-ins for Apple's `xcrun`, `codesign`, `nm`, `strip` and others |
+| `ios27-bootstrap.sha256` | Checksums of the pinned files that `ios27-userland` imports |
+| `diag.sh`, `patch-skip-allow.txt` | Leftovers: a scratch script, and a list used only for old branches with `xnu/patches/` |

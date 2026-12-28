@@ -1908,7 +1908,9 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
    case AIR_SV_BASE_VERTEX: return nir_load_first_vertex(&c->b);
    case AIR_SV_BASE_INSTANCE: return nir_load_base_instance(&c->b);
    case AIR_SV_FRONT_FACING: return nir_load_front_face(&c->b, 1);
-   case AIR_SV_SAMPLE_ID: return nir_load_sample_id(&c->b);
+   case AIR_SV_SAMPLE_ID:
+      c->nir->info.fs.uses_sample_shading = true;
+      return nir_load_sample_id(&c->b);
    case AIR_SV_SAMPLE_MASK_IN: return nir_load_sample_mask_in(&c->b);
    case AIR_SV_POINT_COORD: return nir_load_point_coord(&c->b);
    case AIR_SV_THREAD_POS_GRID: return nir_load_global_invocation_id(&c->b, 32);
@@ -3654,6 +3656,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          var->data.interpolation = INTERP_MODE_SMOOTH;
       var->data.centroid = md_key(node, "air.centroid") >= 0;
       var->data.sample = md_key(node, "air.sample") >= 0;
+      if (var->data.sample && c->nir->info.stage == MESA_SHADER_FRAGMENT)
+         c->nir->info.fs.uses_sample_shading = true;
       if (c->nir->info.stage == MESA_SHADER_FRAGMENT) {
          int fi = md_key(node, "air.fragment_input");
          const char *vname = fi >= 0 ? md_str(node, fi + 1) : NULL;
@@ -3671,9 +3675,29 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return true;
    }
 
-   /* The layer and the viewport a fragment was drawn into, read BY the fragment
-    * stage: a flat varying of the slot the vertex stage writes them to. After a
-    * vertex stage that writes none the link makes it 0 (link.cpp, GPU-44). */
+   /* The layer, viewport, and primitive ID a fragment was drawn into, read BY the fragment
+    * stage: flat varyings. After a vertex stage that writes no layer/viewport the link makes it 0 (link.cpp, GPU-44);
+    * primitive_id is filled by the fixed-function PC/VPC (VFD_CONTROL_6.PRIMID4PSEN / PC_PS_CNTL.PRIMITIVEIDEN, GPU-53). */
+   if (c->nir->info.stage == MESA_SHADER_FRAGMENT && md_key(node, "air.primitive_id") >= 0) {
+      if (md_key(node, "air.arg_unused") >= 0) {
+         c->params[param] = air_val_ssa(c, nir_undef(&c->b, air_nir_components(t),
+                                                     air_nir_bit_size(c, t)));
+         return true;
+      }
+      if (t->kind != AIR_TYPE_INT)
+         return air_error(c, "interface: a fragment's primitive_id that is not an integer");
+      nir_variable *var = nir_find_variable_with_location(c->nir, nir_var_shader_in, VARYING_SLOT_PRIMITIVE_ID);
+      if (!var) {
+         var = nir_variable_create(c->nir, nir_var_shader_in, glsl_uint_type(), "primitive_id");
+         var->data.location = VARYING_SLOT_PRIMITIVE_ID;
+         var->data.interpolation = INTERP_MODE_FLAT;
+         var->data.driver_location = c->nir->num_inputs++;
+      }
+      nir_def *pid = nir_load_var(&c->b, var);
+      c->params[param] = air_val_ssa(c, t->bits < 32 ? nir_u2uN(&c->b, pid, t->bits) : pid);
+      return true;
+   }
+
    if (c->nir->info.stage == MESA_SHADER_FRAGMENT &&
        (md_key(node, "air.render_target_array_index") >= 0 ||
         md_key(node, "air.viewport_array_index") >= 0)) {

@@ -10,6 +10,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+#endif
 
 namespace hakios {
 namespace trace {
@@ -25,9 +28,19 @@ inline State& state() {
     return s;
 }
 inline bool on() { return state().sink.load(std::memory_order_relaxed) != nullptr; }
-// the clock every trace time is in: steady_clock (mach_absolute_time's on Darwin = CLOCK_UPTIME_RAW in ns)
+// (GPU-51 Perf #8) Fast mach_absolute_time() on Darwin (hits locore fast-path under tb24=1 instead of clock_gettime EL1 trap)
 inline int64_t nowNs() {
+#if defined(__APPLE__)
+    static const mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t info{};
+        mach_timebase_info(&info);
+        if (info.denom == 0) info.numer = info.denom = 1;
+        return info;
+    }();
+    return int64_t((__uint128_t(mach_absolute_time()) * tb.numer) / tb.denom);
+#else
     return int64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
 }
 inline void event(const char* kind, const char* what, int64_t startNs, int64_t durNs, uint64_t bytes) {
     if (Sink s = state().sink.load(std::memory_order_acquire)) s(kind, what != nullptr ? what : "", startNs, durNs, bytes, state().ctx.load());

@@ -20,11 +20,13 @@ from typing import Any
 from . import REPO_ROOT, default_pf27_dir
 from .catalog import (
     ACTIVE_DEVICE,
+    DeviceProfile,
     INPUT_SLOTS,
     IOS_BUILD,
     IOS_PRODUCT_MAIN,
     IOS_PRODUCT_TOUCHID,
     MAIN_IPSW_DEFAULTS,
+    build_input_slots,
     check_host_tools,
 )
 from .sparse import is_fbpk, is_sparse, parse_fbpk
@@ -623,11 +625,15 @@ def scan_inputs(
     repo_root: Path = REPO_ROOT,
     pf27_dir: Path | None = None,
     work_dir: Path | None = None,
+    device: DeviceProfile | None = None,
+    bringup: bool = False,
 ) -> dict[str, Any]:
     """Scan an inputs directory + optional extra paths + local OSS/SSH/TWRP auto-discovery.
 
     Returns a complete JSON-serializable report for both the CLI and Web UI.
     """
+    prof = device or ACTIVE_DEVICE
+    slot_specs = build_input_slots(prof, bringup=bringup)
     artifacts: list[DetectedArtifact] = []
     seen_paths: set[str] = set()
 
@@ -708,7 +714,7 @@ def scan_inputs(
     if not any(a.slot == "twrp_img" for a in artifacts):
         pf = pf27_dir or default_pf27_dir()
         if pf.is_dir():
-            for cand in sorted(pf.glob("twrp*redfin*.img")):
+            for cand in sorted(pf.glob(f"twrp*{prof.codename}*.img")):
                 art = inspect_file(cand)
                 if art:
                     art.details["auto_detected"] = True
@@ -716,7 +722,7 @@ def scan_inputs(
                     break
 
     # Organize by slot and evaluate readiness
-    by_slot: dict[str, list[DetectedArtifact]] = {s.id: [] for s in INPUT_SLOTS}
+    by_slot: dict[str, list[DetectedArtifact]] = {s.id: [] for s in slot_specs}
     unrecognized: list[DetectedArtifact] = []
     for a in artifacts:
         if a.slot in by_slot:
@@ -730,7 +736,7 @@ def scan_inputs(
     dev = ACTIVE_DEVICE
     dev_label = dev.model.replace("Google ", "") if dev.vendor == "Google" else dev.model
 
-    for spec in INPUT_SLOTS:
+    for spec in slot_specs:
         items = by_slot[spec.id]
         status = "missing"
         note = ""
@@ -877,12 +883,17 @@ def scan_inputs(
     except OSError:
         free_gb = 0.0
 
-    disk_ok = free_gb >= 45.0
+    min_gb = 0.5 if bringup else 45.0
+    rec_gb = 1.0 if bringup else 55.0
+    disk_ok = free_gb >= min_gb
     if not disk_ok:
-        warnings.append(f"Only {free_gb} GiB free at {check_path}; recommend at least 55 GiB for IPSW + APFS build.")
+        warnings.append(f"Only {free_gb} GiB free at {check_path}; recommend at least {rec_gb} GiB.")
 
     can_build = len(required_missing) == 0
     return {
+        "device": prof.codename,
+        "device_model": prof.model,
+        "bringup": bringup,
         "can_build": can_build,
         "required_missing": required_missing,
         "warnings": warnings,
@@ -892,7 +903,7 @@ def scan_inputs(
         "disk": {
             "path": str(check_path),
             "free_gb": free_gb,
-            "recommended_gb": 55.0,
+            "recommended_gb": rec_gb,
             "ok": disk_ok,
         },
         "touchid_available": any(s["id"] == "ipsw_touchid" and s["status"] == "ready" for s in slots_out),

@@ -1,8 +1,10 @@
 /*
- * NamiOS Touch ID / QSEE / RPMB driver interfaces (SYS-12 step 6).
+ * NamiOS Touch ID / TEE secure-storage / RPMB / fingerprint sensor driver interfaces
+ * (SYS-12 step 6, generalized in SYS-44).
  *
- * Used by general iokit/SweetMesa.cpp; registered by periph/sweet_fpcd.c,
- * qcom/sweet_qsee.c, and qcom/sweet_ufs.c.
+ * Used by general iokit/NamiMesa.cpp; registered by fingerprint daemon bridges
+ * (periph/nami_fpcd.c), TEE secure-storage backends (e.g. qcom/nami_qsee.c,
+ * Trusty/TEEGRIS/Kinibi), and storage/sensor drivers.
  */
 #ifndef _NAMI_TOUCHID_H_
 #define _NAMI_TOUCHID_H_
@@ -17,6 +19,7 @@ extern "C" {
 
 #define NAMI_FPCD_OPS_ABI_VERSION    1u
 #define NAMI_QSEE_FS_OPS_ABI_VERSION 1u
+#define NAMI_TEE_FS_OPS_ABI_VERSION  NAMI_QSEE_FS_OPS_ABI_VERSION /* vendor-neutral alias */
 #define NAMI_FPC_IRQ_OPS_ABI_VERSION 1u
 
 struct nami_fpcd_ops {

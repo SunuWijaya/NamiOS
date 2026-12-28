@@ -518,21 +518,73 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
                 CHECK_EQ(ez.reg(REG_A6XX_GRAS_SU_DEPTH_PLANE_CNTL), A6XX_GRAS_SU_DEPTH_PLANE_CNTL_Z_MODE(A6XX_LATE_Z));
             }
         }
-        p = handProgram();
-        p.fs.writesStencilref = 1;
-        refused(r, p, pass, d, "hand_fs writes a stencil reference: no stencil attachment is served");
-        p = handProgram();
-        p.fs.sampleMaskRegid = regid(1, 0);
-        refused(r, p, pass, d, "hand_fs writes a sample mask: no multisampling is served");
-        p = handProgram();
-        p.fs.sampleIdRegid = regid(1, 0);
-        refused(r, p, pass, d, "hand_fs reads the sample id or the sample mask: no multisampling is served");
-        p = handProgram();
-        p.fs.ijRegid[a6xx::IJ_PERSP_CENTROID] = regid(1, 0);
-        refused(r, p, pass, d, "hand_fs reads centroid or per-sample barycentrics: no multisampling is served");
-        p = handProgram();
-        p.fs.perSamp = 1;
-        refused(r, p, pass, d, "hand_fs runs per sample: no multisampling is served");
+        // (GPU-53) Stencil ref output, sample mask output, sample_id/sample_mask_in, centroid/per-sample barycentrics,
+        // per-sample shading, and primitive_id are now wired in hardware registers (G3.2).
+        {
+            using namespace a6xx;
+            p = handProgram();
+            p.fs.writesStencilref = 1;
+            p.fs.stencilRefRegid = regid(1, 0);
+            // Without stencil attachment: Metal drops [[stencil]] output cleanly.
+            Encoded eNoS(r, p, pass, d);
+            CHECK(eNoS.ok);
+            CHECK_EQ(eNoS.reg(REG_A6XX_RB_FS_OUTPUT_CNTL0) & A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_STENCILREF, 0u);
+            // With stencil attachment: emits STENCILREF_REGID, FRAG_WRITES_STENCILREF, and LATE_Z.
+            TextureDesc sd;
+            sd.format = PixelFormat::kStencil8;
+            sd.width = 64;
+            sd.height = 64;
+            sd.usage = kTextureUsageRenderTarget;
+            std::string swhy;
+            auto st = Texture::make(*r.gpu, sd, &swhy);
+            CHECK(st != nullptr);
+            if (st != nullptr) {
+                RenderPass sp = pass;
+                sp.stencil = st.get();
+                Draw sdDraw = d;
+                sdDraw.stencil.enabled = true;
+                Encoded es(r, p, sp, sdDraw);
+                CHECK(es.ok);
+                CHECK_EQ((es.reg(REG_A6XX_SP_FS_OUTPUT_CNTL0) & A6XX_SP_FS_OUTPUT_CNTL0_STENCILREF_REGID__MASK) >>
+                             A6XX_SP_FS_OUTPUT_CNTL0_STENCILREF_REGID__SHIFT,
+                         uint32_t(regid(1, 0)));
+                CHECK(es.reg(REG_A6XX_RB_FS_OUTPUT_CNTL0) & A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_STENCILREF);
+                CHECK_EQ(es.reg(REG_A6XX_GRAS_SU_DEPTH_PLANE_CNTL), A6XX_GRAS_SU_DEPTH_PLANE_CNTL_Z_MODE(A6XX_LATE_Z));
+            }
+
+            p = handProgram();
+            p.fs.writesSmask = 1;
+            p.fs.sampleMaskRegid = regid(1, 1);
+            {
+                Encoded e(r, p, pass, d);
+                CHECK(e.ok);
+                CHECK_EQ((e.reg(REG_A6XX_SP_FS_OUTPUT_CNTL0) & A6XX_SP_FS_OUTPUT_CNTL0_SAMPMASK_REGID__MASK) >>
+                             A6XX_SP_FS_OUTPUT_CNTL0_SAMPMASK_REGID__SHIFT,
+                         uint32_t(regid(1, 1)));
+                CHECK(e.reg(REG_A6XX_RB_FS_OUTPUT_CNTL0) & A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_SAMPMASK);
+            }
+
+            p = handProgram();
+            p.fs.sampleIdRegid = regid(1, 2);
+            p.fs.sampleMaskInRegid = regid(1, 3);
+            p.fs.perSamp = 1;
+            p.fs.ijRegid[a6xx::IJ_PERSP_CENTROID] = regid(2, 0);
+            p.fs.ijRegid[a6xx::IJ_PERSP_SAMPLE] = regid(2, 2);
+            {
+                Encoded e(r, p, pass, d);
+                CHECK(e.ok);
+                CHECK(e.reg(REG_A6XX_RB_SAMPLE_CNTL) & A6XX_RB_SAMPLE_CNTL_PER_SAMP_MODE);
+                CHECK(e.reg(REG_A6XX_GRAS_SAMPLE_CNTL) & A6XX_GRAS_SAMPLE_CNTL_PER_SAMP_MODE);
+                CHECK(e.reg(REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL) & A6XX_GRAS_LRZ_PS_INPUT_CNTL_SAMPLEID);
+                CHECK_EQ((e.reg(REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL) & A6XX_GRAS_LRZ_PS_INPUT_CNTL_FRAGCOORDSAMPLEMODE__MASK) >>
+                             A6XX_GRAS_LRZ_PS_INPUT_CNTL_FRAGCOORDSAMPLEMODE__SHIFT,
+                         uint32_t(FRAGCOORD_SAMPLE));
+                CHECK(e.reg(REG_A6XX_RB_RENDER_CONTROL1) & A6XX_RB_RENDER_CONTROL1_SAMPLEID);
+                CHECK(e.reg(REG_A6XX_RB_RENDER_CONTROL1) & A6XX_RB_RENDER_CONTROL1_SAMPLEMASK);
+                CHECK(e.reg(REG_A6XX_GRAS_CNTL) & A6XX_GRAS_CNTL_IJ_PERSP_CENTROID);
+                CHECK(e.reg(REG_A6XX_GRAS_CNTL) & A6XX_GRAS_CNTL_IJ_PERSP_SAMPLE);
+            }
+        }
         p = handProgram();
         p.fs.fbRead = 1;   // a stage that reads its target with no fetch slot of its own: it gets the barrier, nothing to refuse
         {
@@ -556,7 +608,17 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         }
         p = handProgram();
         p.fs.readsPrimid = 1;
-        refused(r, p, pass, d, "hand_fs reads the primitive id: not served");
+        p.fs.inputs[1] = StageInput{21 /* VARYING_SLOT_PRIMITIVE_ID */, uint8_t(regid(0, 2)), 0x1, 0, 0, 1, 0, 0};
+        p.fs.numInputs = 2;
+        p.fs.totalIn = 1;
+        {
+            using namespace a6xx;
+            Encoded e(r, p, pass, d);
+            CHECK(e.ok);
+            CHECK_EQ(e.reg(REG_A6XX_VFD_CONTROL_6), A6XX_VFD_CONTROL_6_PRIMID4PSEN);
+            CHECK_EQ(e.reg(REG_A6XX_PC_PS_CNTL), A6XX_PC_PS_CNTL_PRIMITIVEIDEN);
+            CHECK_EQ((e.reg(REG_A6XX_VPC_CNTL_0) & A6XX_VPC_CNTL_0_PRIMIDLOC__MASK) >> A6XX_VPC_CNTL_0_PRIMIDLOC__SHIFT, 0u);
+        }
         p = handProgram();
         p.fs.numSamplerPrefetch = 1;
         refused(r, p, pass, d, "hand_fs prefetches a texture and loads none: ir3's tables disagree");
@@ -12316,5 +12378,46 @@ TEST(gpu19_ubwc_gmem_non16_alignment_and_isolate_ml_without_memless) {
         }
         CHECK_EQ(passes[1], passes[0]);
         CHECK_EQ(tiles[1], tiles[0]);
+    }
+}
+
+// (GPU-53) A1BGR5Unorm RB format/swap asymmetry (FMT6_5_5_5_1_UNORM + XYZW in RB vs FMT6_1_5_5_5_UNORM + WXYZ in TP),
+// RGB9E5Float refused as render target, and 2DMultisampleArray accepted as render target.
+TEST(gpu53_a1bgr5_rb_swap_and_msaa_array_target) {
+    using namespace a6xx;
+    Rig r;
+    auto a1 = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kA1BGR5Unorm);
+    CHECK(a1 != nullptr);
+    if (a1 != nullptr) {
+        RenderPass p{};
+        p.color0 = a1.get();
+        p.load = LoadAction::kClear;
+        Encoded e(r, handProgram(), p, wholeDraw(3, 64, 64));
+        CHECK(e.ok);
+        const uint32_t bufInfo = e.reg(regRbMrt(REG_A6XX_RB_MRT_BUF_INFO, 0));
+        CHECK_EQ((bufInfo & A6XX_RB_MRT_BUF_INFO_COLOR_FORMAT__MASK) >> A6XX_RB_MRT_BUF_INFO_COLOR_FORMAT__SHIFT,
+                 uint32_t(FMT6_5_5_5_1_UNORM));
+        CHECK_EQ((bufInfo & A6XX_RB_MRT_BUF_INFO_COLOR_SWAP__MASK) >> A6XX_RB_MRT_BUF_INFO_COLOR_SWAP__SHIFT,
+                 uint32_t(XYZW));
+    }
+
+    TextureDesc msDesc;
+    msDesc.type = TextureType::k2DMultisampleArray;
+    msDesc.format = PixelFormat::kRGBA8Unorm;
+    msDesc.width = 64;
+    msDesc.height = 64;
+    msDesc.depth = 2;
+    msDesc.samples = 4;
+    msDesc.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    std::string why;
+    auto msArr = Texture::make(*r.gpu, msDesc, &why);
+    CHECK(msArr != nullptr);
+    if (msArr != nullptr) {
+        RenderPass p{};
+        p.color0 = msArr.get();
+        p.slice = 1;
+        p.load = LoadAction::kClear;
+        Encoded e(r, handProgram(), p, wholeDraw(3, 64, 64));
+        CHECK(e.ok);
     }
 }

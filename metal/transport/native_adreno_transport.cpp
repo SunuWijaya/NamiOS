@@ -383,17 +383,24 @@ public:
         Bo& bo = b->second;
         if (bo.imported) return bo.importBase;   // the caller's own pages: its mapping is the one
         if (bo.cpu != nullptr) return bo.cpu;
-        NativeAdrenoAbiBoCpuMap m{bo.handle};
-        NativeAdrenoAbiBoCpuMapReply r{};
-        if (method(NativeAdrenoMethodBoCpuMap, &m, sizeof(m), &r, sizeof(r)) != KERN_SUCCESS) return nullptr;
+        uint32_t token = bo.token;
+        if (!bo.hasToken) {
+            NativeAdrenoAbiBoCpuMap m{bo.handle};
+            NativeAdrenoAbiBoCpuMapReply r{};
+            if (method(NativeAdrenoMethodBoCpuMap, &m, sizeof(m), &r, sizeof(r)) != KERN_SUCCESS) return nullptr;
+            token = r.token;
+        }
         mach_vm_address_t address = 0;
         mach_vm_size_t size = 0;
-        if (IOConnectMapMemory64(c_, r.token, mach_task_self(), &address, &size, kIOMapAnywhere | kIOMapWriteCombineCache) != KERN_SUCCESS) {
-            NativeAdrenoAbiBoCpuUnmap u{bo.handle, r.token, 0};
-            method(NativeAdrenoMethodBoCpuUnmap, &u, sizeof(u), nullptr, 0);
+        if (IOConnectMapMemory64(c_, token, mach_task_self(), &address, &size, kIOMapAnywhere | kIOMapWriteCombineCache) != KERN_SUCCESS) {
+            if (!bo.hasToken) {
+                NativeAdrenoAbiBoCpuUnmap u{bo.handle, token, 0};
+                method(NativeAdrenoMethodBoCpuUnmap, &u, sizeof(u), nullptr, 0);
+            }
             return nullptr;
         }
-        bo.token = r.token;
+        bo.token = token;
+        bo.hasToken = true;
         bo.cpu = reinterpret_cast<void*>(uintptr_t(address));
         return bo.cpu;
     }
@@ -405,9 +412,20 @@ public:
         unmapLocked(b->second);
     }
 
+    int waitFenceWithFaults(uint32_t queue, uint32_t fence, const MsmTimespec& timeout,
+                            uint64_t* faultsOut, bool* hasFaults) override {
+        std::unique_lock<std::mutex> g(lock_);
+        if (queue != 0 && queues_.count(queue) == 0) {
+            if (hasFaults != nullptr) *hasFaults = false;
+            return EINVAL;
+        }
+        return waitFence(g, fence, timeout, faultsOut, hasFaults);
+    }
+
     int64_t nowNs() override {
-        // hakios's deadlines are of mach_continuous_time, as upstream's iokit_transport.cpp
-        return int64_t(mach_continuous_time() * timebase_.numer / timebase_.denom);
+        // (GPU-51 Perf #8) Use mach_absolute_time() (63 ns locore fast-path under tb24=1 vs mach_continuous_time() trap);
+        // WaitFence converts deadlines back to relative timeout_ns using this same nowNs() clock.
+        return int64_t((__uint128_t(mach_absolute_time()) * timebase_.numer) / timebase_.denom);
     }
 
 private:
@@ -418,6 +436,7 @@ private:
         uint64_t vaBytes = 0;    // the VA range taken for it
         void* cpu = nullptr;     // BoCpuMap'd (driver-made only)
         uint32_t token = 0;
+        bool hasToken = false;   // (GPU-51 Perf #9) cpu_token already provided by BoAllocMap
         bool imported = false;
         bool readOnly = false;
         void* importBase = nullptr;   // imported: the caller's address (cleaned/invalidated around the GPU's use)
@@ -438,15 +457,20 @@ private:
         bool kcoh = false;           // (xnu 1314) the kernel owns this import's cache maintenance (kernelCoherent())
     };
 
-    kern_return_t method(uint32_t m, const void* in, size_t inSize, void* out, size_t outSize) {
+    kern_return_t methodVar(uint32_t m, const void* in, size_t inSize, void* out, size_t* outSize) {
         // {'NTNL', method, payload} through selector 0, as v2test and the darwin backend call it
         uint8_t buf[4096];   // (redfin xnu 1258) a submission with its BO list: up to the inline struct input
         const uint32_t hdr[2] = {kTunnel, m};
         memcpy(buf, hdr, 8);
         if (inSize > sizeof(buf) - 8) return kIOReturnBadArgument;
         if (inSize != 0) memcpy(buf + 8, in, inSize);
+        const bool hasOut = out != nullptr && outSize != nullptr && *outSize != 0;
+        return IOConnectCallStructMethod(c_, 0, buf, 8 + inSize, hasOut ? out : nullptr, hasOut ? outSize : nullptr);
+    }
+
+    kern_return_t method(uint32_t m, const void* in, size_t inSize, void* out, size_t outSize) {
         size_t o = outSize;
-        return IOConnectCallStructMethod(c_, 0, buf, 8 + inSize, outSize ? out : nullptr, outSize ? &o : nullptr);
+        return methodVar(m, in, inSize, out, outSize ? &o : nullptr);
     }
 
     // --- the GPU addresses: first fit in [va_start, va_start + va_size), 4 KiB granules (a BO aligned to its own
@@ -514,6 +538,7 @@ private:
         bo.vaBytes = bytes;
         const uint32_t h = nextHandle_++;
         bos_[h] = bo;
+        if (bo.surfaceId != 0 && bo.surface != nullptr) surfaceToHandle_[bo.surfaceId] = h;
         *handle = h;
         if (boTrace()) fprintf(stderr, "hm-bo + %u %#llx %#llx%s%s\n", h, (unsigned long long)bo.iova, (unsigned long long)bytes,
                                bo.surface != nullptr ? " surface" : bo.imported ? " user" : "", bo.readOnly ? " ro" : "");
@@ -530,6 +555,29 @@ private:
     int gemNew(MsmGemNew& n) {
         const uint64_t bytes = (n.size + kPage - 1) & ~(kPage - 1);
         if (bytes == 0 || bytes > params_.max_bo_bytes) return EINVAL;
+        // (GPU-51 Perf #9) Combined BoAllocMap skips BoMap + BoCpuMap kernel round-trips on kernels advertising it.
+        if ((params_.flags & NativeAdrenoParamsBoAllocMap) != 0) {
+            const uint64_t va = vaTake(bytes);
+            if (va == 0) return ENOMEM;
+            NativeAdrenoAbiBoAllocMap req{bytes, 12, 0, va, 3u, 0, 2, 0};
+            NativeAdrenoAbiBoAllocMapReply rep{};
+            if (kern_return_t k = method(NativeAdrenoMethodBoAllocMap, &req, sizeof(req), &rep, sizeof(rep))) {
+                vaGive(va, bytes);
+                return errnoOf(k, NativeAdrenoMethodBoAllocMap);
+            }
+            Bo bo{};
+            bo.handle = rep.handle;
+            bo.bytes = bytes;
+            bo.iova = rep.iova != 0 ? rep.iova : va;
+            bo.vaBytes = bytes;
+            bo.token = rep.cpu_token;
+            bo.hasToken = rep.cpu_token != 0;
+            const uint32_t h = nextHandle_++;
+            bos_[h] = bo;
+            n.handle = h;
+            if (boTrace()) fprintf(stderr, "hm-bo + %u %#llx %#llx\n", h, (unsigned long long)bo.iova, (unsigned long long)bytes);
+            return 0;
+        }
         NativeAdrenoAbiBoAlloc a{bytes, 12, 0};
         NativeAdrenoAbiBoAllocReply r{};
         if (kern_return_t k = method(NativeAdrenoMethodBoAlloc, &a, sizeof(a), &r, sizeof(r))) return errnoOf(k, NativeAdrenoMethodBoAlloc);
@@ -576,12 +624,14 @@ private:
             CFRelease(ref);
             return 0;
         }
-        for (const auto& [h, b] : bos_) {
-            if (b.surfaceId == s.surface && b.surface != nullptr) {
+        if (auto sit = surfaceToHandle_.find(s.surface); sit != surfaceToHandle_.end()) {
+            auto bit = bos_.find(sit->second);
+            if (bit != bos_.end() && bit->second.surfaceId == s.surface && bit->second.surface != nullptr) {
                 CFRelease(ref);
-                s.handle = h;
+                s.handle = sit->second;
                 return 0;
             }
+            surfaceToHandle_.erase(sit);
         }
         // (the lookup's reference is the buffer's: released with it)
         if (int e = import(start, end - start, ref, &s.handle)) {
@@ -597,8 +647,13 @@ private:
     // Asked after kHakiosSurface imported the surface (Texture::wrapSurface).
     int surfaceUbwc(HakiosSurfaceUbwc& u) {
         const Bo* found = nullptr;
-        for (const auto& [h, b] : bos_) {
-            if (b.surfaceId == u.surface && b.surface != nullptr) found = &b;
+        if (auto sit = surfaceToHandle_.find(u.surface); sit != surfaceToHandle_.end()) {
+            auto bit = bos_.find(sit->second);
+            if (bit != bos_.end() && bit->second.surfaceId == u.surface && bit->second.surface != nullptr) {
+                found = &bit->second;
+            } else {
+                surfaceToHandle_.erase(sit);
+            }
         }
         if (found == nullptr) return ENOENT;
         NativeAdrenoAbiMetadata in{};
@@ -619,10 +674,16 @@ private:
 
     void unmapLocked(Bo& bo) {
         IOConnectUnmapMemory64(c_, bo.token, mach_task_self(), mach_vm_address_t(uintptr_t(bo.cpu)));
-        NativeAdrenoAbiBoCpuUnmap u{bo.handle, bo.token, 0};
-        method(NativeAdrenoMethodBoCpuUnmap, &u, sizeof(u), nullptr, 0);
+        // (GPU-51 Perf #9) Kernels advertising BoAllocMap treat BoCpuUnmap as a no-op; skip the extra IOKit trap.
+        if ((params_.flags & NativeAdrenoParamsBoAllocMap) == 0) {
+            NativeAdrenoAbiBoCpuUnmap u{bo.handle, bo.token, 0};
+            method(NativeAdrenoMethodBoCpuUnmap, &u, sizeof(u), nullptr, 0);
+        }
         bo.cpu = nullptr;
-        bo.token = 0;
+        if ((params_.flags & NativeAdrenoParamsBoAllocMap) == 0) {
+            bo.token = 0;
+            bo.hasToken = false;
+        }
     }
 
     // (ws-hm-int6) the pending invalidates of the buffer HANDLE (non-zero) or of every buffer over IOSurface SURFACE,
@@ -772,6 +833,10 @@ private:
         if (b == bos_.end()) return ENOENT;
         Bo bo = b->second;
         bos_.erase(b);
+        if (bo.surfaceId != 0) {
+            auto sit = surfaceToHandle_.find(bo.surfaceId);
+            if (sit != surfaceToHandle_.end() && sit->second == handle) surfaceToHandle_.erase(sit);
+        }
         // (ws-hm-int6/GPU-48 B7) a pending non-kcoh invalidate is done before the import goes (even if bo.kcoh==true):
         // the surface outlives this buffer, and a CPU that reads it later must not find stale cache lines.
         if (bo.cpuInvalPending && bo.importBase != nullptr && !bo.readOnly) {
@@ -1078,7 +1143,9 @@ private:
     }
 
     // until FENCE (a deadline of nowNs's clock), then the imported BOs whose GPU writes that fence covers invalidated
-    int waitFence(std::unique_lock<std::mutex>& g, uint32_t fence, const MsmTimespec& deadline) {
+    int waitFence(std::unique_lock<std::mutex>& g, uint32_t fence, const MsmTimespec& deadline,
+                  uint64_t* faultsOut = nullptr, bool* hasFaults = nullptr) {
+        if (hasFaults != nullptr) *hasFaults = false;
         int64_t left = 0;
         constexpr int64_t kMaxSec = INT64_MAX / 1000000000LL;
         if (deadline.seconds >= kMaxSec) {
@@ -1091,15 +1158,24 @@ private:
             left = (at > now) ? (at - now) : 0;
         }
         NativeAdrenoAbiWaitFence w{fence, uint64_t(left)};
+        const bool wantStatus = (faultsOut != nullptr && hasFaults != nullptr &&
+                                 (params_.flags & NativeAdrenoParamsWaitFenceStatus) != 0);
+        NativeAdrenoAbiWaitFenceReply wrep{};
+        size_t wrepSize = wantStatus ? sizeof(wrep) : 0;
         // the wait without our lock: the core's completion thread waits while its commit thread submits
         g.unlock();
         int e;
         {
             prof::Scope t(prof::kWaitIo);
-            e = errnoOf(method(NativeAdrenoMethodWaitFence, &w, sizeof(w), nullptr, 0), NativeAdrenoMethodWaitFence);
+            e = errnoOf(methodVar(NativeAdrenoMethodWaitFence, &w, sizeof(w), wantStatus ? &wrep : nullptr, wantStatus ? &wrepSize : nullptr),
+                        NativeAdrenoMethodWaitFence);
         }
         g.lock();
         if (e != 0) return e;
+        if (wantStatus && wrepSize >= sizeof(wrep)) {
+            *faultsOut = wrep.faults;
+            *hasFaults = true;
+        }
         if (fence != 0 && fence != 0xffffffffu) {
             uint32_t& pa = passedFence_[fenceRing(fence)];
             if (fenceAfter(fence, pa)) pa = fence;
@@ -1306,6 +1382,7 @@ private:
     NativeAdrenoAbiDeviceInfo info_{};
     std::map<uint64_t, uint64_t> free_;   // GPU address -> bytes free there
     std::unordered_map<uint32_t, Bo> bos_; // the core's handles (O(1) lookup, pointer-stable)
+    std::unordered_map<uint32_t, uint32_t> surfaceToHandle_; // (GPU-51 Perf #9) IOSurface ID -> BO handle O(1) index
     std::vector<uint32_t> writeDirtyBos_; // (GPU-36) imported BOs with pending writeFence
     uint32_t listGen_ = 0;                // (GPU-36) O(1) listBos() dedup generation
     std::map<uint32_t, uint64_t> queues_; // the core's queue ids -> the kernel's

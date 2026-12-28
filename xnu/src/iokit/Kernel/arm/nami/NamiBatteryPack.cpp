@@ -176,7 +176,9 @@ AppleSmartBatteryPack::update(const SweetPackData &d)
 		put(data, "AverageCurrent", d.ma);
 		put(data, "InstantAmperage", d.instantMa);
 		if (d.tempReal) {
-			put(data, "Temperature", d.tempC10);    /* centi-degrees C */
+			put(data, "Temperature", d.tempC10);        /* centi-degrees C */
+			/* USR-18: dasd _DASBatteryTemperatureReader reads VirtualTemperature (centi-degC) */
+			put(data, "VirtualTemperature", d.tempC10);
 		}
 		put(data, "FullyCharged", d.full);
 		put(data, "UpdateTime", (int)secs);

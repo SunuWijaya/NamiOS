@@ -24,15 +24,19 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = Path(__file__).resolve().parent
 
 
-def _load_linker():
-    if "nami_kext_link" in sys.modules:
-        return sys.modules["nami_kext_link"]
-    spec = importlib.util.spec_from_file_location("nami_kext_link", TOOLS_DIR / "nami-kext-link.py")
+def _load_module(name: str, path: Path):
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["nami_kext_link"] = mod
+    sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+def _load_linker():
+    return _load_module("nami_kext_link", TOOLS_DIR / "nami-kext-link.py")
 
 
 def find_toolchain() -> tuple[Path, Path]:
@@ -54,7 +58,13 @@ def find_toolchain() -> tuple[Path, Path]:
     return clang, ld
 
 
+def is_nami_kext_sdk(sdk_dir: Path | None) -> bool:
+    return sdk_dir is not None and (sdk_dir / "nami-kext-sdk.json").is_file()
+
+
 def default_xnu_sdk() -> Path:
+    if "XNU_SDK_DIR" not in os.environ and is_nami_kext_sdk(REPO_ROOT):
+        return REPO_ROOT  # these tools run from an unpacked nami-kext-sdk
     return Path(os.environ.get("XNU_SDK_DIR", str(Path.home() / "redfin27-build" / "work" / "xnu-sdk")))
 
 
@@ -78,8 +88,10 @@ def include_flags_for_tree(
     """Build compiler -I flags targeting public Kernel.framework + nami/core (or in-tree EXPORT_HDRS)."""
     flags: list[str] = []
     # Standalone exported nami-kext-sdk layout
-    if xnu_sdk is not None and (xnu_sdk / "nami-kext-sdk.json").is_file():
+    if is_nami_kext_sdk(xnu_sdk):
         inc_base = xnu_sdk / "include"
+        if not (inc_base / "Kernel.framework").is_dir():
+            raise FileNotFoundError(f"{xnu_sdk} has no XNU headers (exported before SYS-48): use a newer nami-kext-sdk")
         for sub in (
             "nami/core",
             "nami/qcom",
@@ -150,46 +162,90 @@ def include_flags_for_tree(
     return flags
 
 
-def export_nami_kext_sdk(dest_dir: Path, repo_root: Path = REPO_ROOT) -> dict:
-    """Export an open-source, self-contained `nami-kext-sdk` directory (headers + KPI export list)."""
+# Apple's corecrypto licence forbids passing its files on, so no header under it may enter the SDK.
+NO_REDISTRIBUTION = b"Internal Use License"
+# Refused by name in every release (installer/oss_pack.py PROPRIETARY_DENY_RE); no driver needs them.
+SKIPPED_HEADERS = ("fairplay",)
+
+
+def _copy_headers(src_dir: Path, dst_dir: Path, *, recurse: bool) -> int:
+    """Copy the redistributable headers of src_dir (symlinks as files) and return how many.
+
+    Private e-mail addresses (net/bpf.h credits people by theirs) are taken out: the release audit refuses them.
+    """
+    rules = dict(_load_module("nami_secret_scan", TOOLS_DIR / "agent" / "secret-scan.py").TEXT_RULES)
+    n = 0
+    for h in sorted(src_dir.rglob("*.h") if recurse else src_dir.glob("*.h")):
+        data = h.read_bytes()
+        if h.name.startswith(SKIPPED_HEADERS) or NO_REDISTRIBUTION in data:
+            continue
+        dst = dst_dir / h.relative_to(src_dir)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        text = rules["personal-email"].sub("address removed", data.decode("latin-1"))
+        dst.write_bytes(text.encode("latin-1"))
+        n += 1
+    return n
+
+
+def export_nami_kext_sdk(dest_dir: Path, repo_root: Path = REPO_ROOT, xnu_sdk: Path | None = None) -> dict:
+    """Export a self-contained, redistributable `nami-kext-sdk` directory.
+
+    It holds NamiOS's and XNU's kernel headers, the KPI export list, the kext tools and the licences. XNU's headers are
+    the ones a kernel build installs (`xnu_sdk`, default `default_xnu_sdk()`), so one must have run. Only
+    Kernel.framework is taken from there: usr/include also holds files of Apple's proprietary macOS SDK.
+    """
     nkl = _load_linker()
+    xnu_sdk = xnu_sdk or default_xnu_sdk()
+    kfw = xnu_sdk / "System" / "Library" / "Frameworks" / "Kernel.framework" / "Versions" / "A"
+    for need in (kfw / "PrivateHeaders", kfw / "Headers"):
+        if not any(need.glob("*/*.h")):
+            raise FileNotFoundError(
+                f"XNU's kernel headers are not in {need}: build a kernel once (tools/agent/localbuild/build.sh xnu) "
+                "or set XNU_SDK_DIR"
+            )
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
     inc = dest_dir / "include"
-    nami_core_dst = inc / "nami" / "core"
-    nami_core_dst.mkdir(parents=True, exist_ok=True)
+    xnu_src = repo_root / "xnu" / "src"
 
-    # Copy NamiOS core headers (100% open-source, our own files)
-    core_src = repo_root / "xnu" / "src" / "bsd" / "dev" / "nami" / "core"
-    copied_headers = 0
-    for h in sorted(core_src.glob("*.h")):
-        shutil.copy2(h, nami_core_dst / h.name)
-        copied_headers += 1
+    # NamiOS core headers and board schema, laid out as include_flags_for_tree() searches them
+    nami_headers = _copy_headers(xnu_src / "bsd" / "dev" / "nami" / "core", inc / "nami" / "core", recurse=False)
+    pexp_dst = inc / "pexpert" / "pexpert" / "arm64"
+    pexp_dst.mkdir(parents=True)
+    for h in sorted((xnu_src / "pexpert" / "pexpert" / "arm64").glob("nami_board*.h")):
+        shutil.copyfile(h, pexp_dst / h.name)
+        nami_headers += 1
 
-    # Copy board schema headers (open-source pexpert/arm64/nami_board*.h)
-    pexp_dst = inc / "pexpert" / "arm64"
-    pexp_dst.mkdir(parents=True, exist_ok=True)
-    for h in sorted((repo_root / "xnu" / "src" / "pexpert" / "pexpert" / "arm64").glob("nami_board*.h")):
-        shutil.copy2(h, pexp_dst / h.name)
-        copied_headers += 1
+    # XNU's own headers (APSL-2.0, some BSD and MIT) and our TargetConditionals.h
+    xnu_headers = 0
+    for sub in ("PrivateHeaders", "Headers"):
+        xnu_headers += _copy_headers(kfw / sub, inc / "Kernel.framework" / sub, recurse=True)
+    xnu_headers += _copy_headers(xnu_src / "EXTERNAL_HEADERS", inc / "EXTERNAL_HEADERS", recurse=False)
+    sdk_files = repo_root / "tools" / "kext-sdk"
+    shutil.copyfile(sdk_files / "TargetConditionals.h", inc / "EXTERNAL_HEADERS" / "TargetConditionals.h")
+    nami_headers += 1
 
     # Export KPI allowlist (open-source Apple APSL config/*.exports symbol list)
-    exports = nkl.dump_kpi_export_list(repo_root / "xnu" / "src" / "config")
+    exports = nkl.dump_kpi_export_list(xnu_src / "config")
     (dest_dir / "kpi-exports.txt").write_text("\n".join(exports) + "\n", encoding="utf-8")
 
-    # Copy host kext tools so community porters can build/validate kexts directly from the SDK
+    # Host kext tools, so that kexts can be built and checked with the SDK alone
     tools_dst = dest_dir / "tools"
-    tools_dst.mkdir(parents=True, exist_ok=True)
+    tools_dst.mkdir()
     for tname in ("mk-nami-kext.py", "nami-kext-link.py"):
-        src = repo_root / "tools" / tname
-        if src.is_file():
-            shutil.copy2(src, tools_dst / tname)
+        shutil.copy2(repo_root / "tools" / tname, tools_dst / tname)
 
-    abi_ver = nkl.read_header_kpi_abi_version(repo_root)
+    shutil.copyfile(sdk_files / "README.md", dest_dir / "README.md")
+    for rel in ("LICENSE", "xnu/src/APPLE_LICENSE"):
+        lic = dest_dir / "licenses" / rel
+        lic.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(repo_root / rel, lic)
+
     manifest = {
         "schema_version": 1,
-        "kpi_abi_version": abi_ver,
-        "headers": copied_headers,
+        "kpi_abi_version": nkl.read_header_kpi_abi_version(repo_root),
+        "headers": nami_headers + xnu_headers,
+        "xnu_headers": xnu_headers,
         "kpi_exports": len(exports),
     }
     (dest_dir / "nami-kext-sdk.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -219,6 +275,8 @@ def compile_kext(
     clang, ld = find_toolchain()
     if sdk_dir is None:
         sdk_dir = default_xnu_sdk()
+    if exports_dir is None and is_nami_kext_sdk(sdk_dir):
+        exports_dir = sdk_dir / "kpi-exports.txt"
     if in_tree and xnu_build_dir is None:
         xnu_build_dir = default_xnu_build_dir()
 

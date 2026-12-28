@@ -324,7 +324,7 @@
 #define MAX_L2_CLINE                   6
 #define MAX_CPUS                       NAMI_SMP_MAX_CPUS
 #if defined(NAMI_AMP) && NAMI_AMP
-#define MAX_CPU_CLUSTERS               2
+#define MAX_CPU_CLUSTERS               4
 #else
 #define MAX_CPU_CLUSTERS               1
 #endif

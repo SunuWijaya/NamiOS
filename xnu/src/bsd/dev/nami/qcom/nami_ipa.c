@@ -891,13 +891,12 @@ static uint32_t gsi_intid;
 #define GSI_IEOB_IRQ_CLR        (GSI_EE0_BASE + 0x30c0u)
 static bool gsi_spi_ok, gsi_slp_armed;
 static uint32_t gsi_slp_type;
-extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
-extern void sweet_spi_mask(uint32_t intid, bool masked);
+/* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
 
 static void
 gsi_irq(__unused void *arg)
 {
-	sweet_spi_mask(gsi_intid, true);        /* only the sleep loop uses it, without taking it */
+	nami_kpi_irq_set_mask(gsi_intid, true);        /* only the sleep loop uses it, without taking it */
 }
 
 static void
@@ -908,8 +907,8 @@ gsi_irq_attach(void)
 			printf("SWEET IPA: missing ipa_gsi board IRQ, sleep wake off\n");
 			return;
 		}
-		gsi_spi_ok = sweet_spi_attach(gsi_intid, false, gsi_irq, NULL);
-		sweet_spi_mask(gsi_intid, true);
+		gsi_spi_ok = (nami_kpi_irq_attach(gsi_intid,
+		    NAMI_IRQ_LEVEL_HIGH | NAMI_IRQ_START_MASKED | NAMI_IRQ_WAKE_SOURCE | NAMI_IRQ_WAKE_DATA, gsi_irq, NULL) == 0);
 	}
 }
 
@@ -946,7 +945,7 @@ sweet_ipa_syssleep_enter(void)
 	gsi_wr(GSI_TYPE_IRQ_MSK, gsi_slp_type | 1u << 3);       /* IEOB */
 	(void)gsi_rd(GSI_TYPE_IRQ_MSK);
 	gsi_slp_armed = true;
-	sweet_spi_mask(gsi_intid, false);
+	nami_kpi_irq_set_mask(gsi_intid, false);
 	return ev_waiting();
 }
 
@@ -964,7 +963,7 @@ sweet_ipa_syssleep_exit(void)
 	gsi_wr(GSI_TYPE_IRQ_MSK, gsi_slp_type);
 	gsi_wr(GSI_IEOB_IRQ_MSK, 0);
 	gsi_wr(GSI_IEOB_IRQ_CLR, 1u << ipa_cfg->ev_shared);
-	sweet_spi_mask(gsi_intid, true);
+	nami_kpi_irq_set_mask(gsi_intid, true);
 }
 
 static int

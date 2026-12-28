@@ -430,9 +430,73 @@ def apply_touchid_label(root, center=0.5, width=0.272):
 
 
 _NAMI_BOARD_RESERVED_KEYS = frozenset({
-    'name', 'AAPL,phandle', 'codename', 'model', 'soc', 'gpu-model', 'wlan-board-data',
+    'name', 'AAPL,phandle', 'codename', 'model', 'soc', 'gpu-model', 'cpu-name', 'wlan-board-data',
     'boot-fish', 'audio-cfg', 'audio-mic-codec', 'battery-profile', 'default-boot-args',
+    'display-panel', 'tlmm-pin-tiles', 'geni-clk-override',
 })
+
+
+def derive_reserved_memory_carveouts(fdt_source):
+    """Derive NamiOS display/modem /reserved-memory carve-outs from a real device FDT (SYS-46).
+
+    Accepts raw FDT bytes, a Path/str to a DTB file, or a parsed tools/fdt.py Node root.
+    Returns a dict with any discovered keys:
+      - splash_fb / splash_fb_size: base and size of `/reserved-memory/cont_splash_region*`
+      - dsi_pkt_mem: top 4 KiB page of `cont_splash_region` (`(end - 0x1000) & ~0xfff`)
+      - mdss_carve: display scanout carve-out inside `cont_splash_region` (below `dsi_pkt_mem`)
+      - rmtfs_mem: base of `/reserved-memory/rmtfs_mem*` if explicitly present in FDT
+    """
+    import fdt as _fdt  # local tools/fdt.py
+
+    if isinstance(fdt_source, (str, os.PathLike)):
+        root = _fdt.parse(Path(fdt_source).read_bytes())
+    elif isinstance(fdt_source, (bytes, bytearray, memoryview)):
+        root = _fdt.parse(bytes(fdt_source))
+    else:
+        root = fdt_source
+
+    out = {}
+    rsv = root.child('reserved-memory') if hasattr(root, 'child') else None
+    if rsv is None:
+        return out
+
+    for ch in rsv.children:
+        nm = ch.name.lower()
+        lbl = (ch.str('label') or '').lower()
+        regs = ch.reg()
+        if not regs:
+            continue
+        base, size = regs[0]
+        if base == 0 or size == 0:
+            continue
+        if nm.startswith('cont_splash_region') or lbl == 'cont_splash_region':
+            out['splash_fb'] = base
+            out['splash_fb_size'] = size
+            if size >= 0x2000:
+                dsi_pkt = (base + size - 0x1000) & ~0xfff
+                out['dsi_pkt_mem'] = dsi_pkt
+                if size >= 0x1800000:
+                    carve = (base + 0x1400000) & ~0xfffff
+                    if carve < dsi_pkt:
+                        out['mdss_carve'] = carve
+                elif size >= 0x400000:
+                    carve = (base + (size // 2)) & ~0xfffff
+                    if base < carve < dsi_pkt:
+                        out['mdss_carve'] = carve
+        elif nm.startswith('rmtfs_mem') or nm.startswith('rmtfs_region') or lbl == 'rmtfs_mem':
+            out.setdefault('rmtfs_mem', base)
+    return out
+
+_QCOM_SOC_RX = re.compile(r'^(?:qcom|sm\d|sdm\d|msm\d|apq\d|mdm\d|qcs\d|qcm\d|sc\d)', re.I)
+
+
+def is_qualcomm_soc(soc):
+    """Return True if the board's [device].soc string identifies a Qualcomm SoC."""
+    s = str(soc or '').strip()
+    if not s:
+        return False
+    low = s.lower()
+    return bool(_QCOM_SOC_RX.match(s) or 'qcom' in low or 'snapdragon' in low)
 
 _AUDIO_PIN_BUS_MAP = {'none': 0, 'lpi': 1, 'apps': 2}
 _AUDIO_CFG_MAGIC = 0x4e415531  # "NAU1"
@@ -627,11 +691,14 @@ def load_required_board_keys(repo_dir=None, git_sha=None):
     return keys
 
 
-def validate_nami_board_node(root, required_keys, fdt_only=False, board_only_addrs=None):
-    """Validate that root's /chosen/nami-board has all metadata, addrs, irqs, and streams required by the kernel.
+def validate_nami_board_node(root, required_keys, fdt_only=False, board_only_addrs=None, device_data=None):
+    """Validate that root's /chosen/nami-board has required metadata and valid SoC keys.
 
-    When fdt_only=True (MKIMAGE_ADT_FDT_ONLY=1), only metadata and board_only_addrs are required
-    in the ADT because all FDT-discoverable addrs/irqs/streams are populated from ABL's live FDT.
+    For Qualcomm SoCs (e.g. sm7250/redfin), validates against `required_keys` (derived from
+    nami_board_gen.h); when fdt_only=True, only metadata and board_only_addrs are required.
+    For non-Qualcomm SoCs (Exynos, Tensor, MediaTek, QEMU virt), validates generic metadata,
+    any keys declared in `device_data['soc']` (if given), and the binary layout of every
+    board property present — never requiring Qualcomm-only keys.
     Raises ValueError naming every missing or malformed property.
     """
     chosen = next((c for c in root.children if c.name == 'chosen'), None)
@@ -641,29 +708,73 @@ def validate_nami_board_node(root, required_keys, fdt_only=False, board_only_add
     if board is None:
         raise ValueError('ADT is missing /chosen/nami-board node')
 
+    soc_raw = board.prop('soc')
+    soc_str = soc_raw.rstrip(b'\0').decode('ascii', errors='replace') if soc_raw else ''
+    is_qcom = is_qualcomm_soc(soc_str)
+
     missing = []
-    for meta in ('codename', 'model', 'soc', 'default-boot-args'):
+    for meta in ('codename', 'model', 'soc'):
         v = board.prop(meta)
         if v is None or len(v.rstrip(b'\0')) == 0:
             missing.append(meta)
-    req_addrs = required_keys.get('addrs') or ()
-    if fdt_only:
-        keep = set(board_only_addrs or ())
-        req_addrs = [k for k in req_addrs if k in keep]
-    for k in req_addrs:
-        v = board.prop(k)
-        if v is None or len(v) != 8 or struct.unpack('<Q', v)[0] == 0:
-            missing.append(k)
-    if not fdt_only:
-        for k in required_keys.get('irqs') or ():
+    def_args = board.prop('default-boot-args')
+    if def_args is None or (is_qcom and len(def_args.rstrip(b'\0')) == 0):
+        missing.append('default-boot-args')
+
+    if is_qcom:
+        req_addrs = (required_keys or {}).get('addrs') or ()
+        if fdt_only:
+            keep = set(board_only_addrs or ())
+            req_addrs = [k for k in req_addrs if k in keep]
+        for k in req_addrs:
             v = board.prop(k)
-            if v is None or len(v) != 4 or struct.unpack('<I', v)[0] == 0:
+            if v is None or len(v) != 8 or struct.unpack('<Q', v)[0] == 0:
                 missing.append(k)
-        for k in required_keys.get('streams') or ():
-            v = board.prop(k)
-            # 0 is a valid stream ID (e.g. GPU gfx3d_user = [0, 0x401]): check property presence and 8-byte layout only.
-            if v is None or len(v) != 8:
-                missing.append(k)
+        if not fdt_only:
+            for k in (required_keys or {}).get('irqs') or ():
+                v = board.prop(k)
+                if v is None or len(v) != 4 or struct.unpack('<I', v)[0] == 0:
+                    missing.append(k)
+            for k in (required_keys or {}).get('streams') or ():
+                v = board.prop(k)
+                # 0 is a valid stream ID (e.g. GPU gfx3d_user = [0, 0x401]): check property presence and 8-byte layout only.
+                if v is None or len(v) != 8:
+                    missing.append(k)
+    else:
+        if device_data is not None:
+            soc_tbl = device_data.get('soc') or {}
+            keep = set(board_only_addrs or soc_tbl.get('board_only_addrs') or ())
+            decl_addrs = list((soc_tbl.get('addrs') or {}).keys())
+            if fdt_only:
+                decl_addrs = [k for k in decl_addrs if k in keep]
+            for k in decl_addrs:
+                v = board.prop(str(k))
+                if v is None or len(v) != 8 or struct.unpack('<Q', v)[0] == 0:
+                    missing.append(str(k))
+            if not fdt_only:
+                for k in (soc_tbl.get('irqs') or {}).keys():
+                    pk = f'irq-{k}'
+                    v = board.prop(pk)
+                    if v is None or len(v) != 4 or struct.unpack('<I', v)[0] == 0:
+                        missing.append(pk)
+                for k in (soc_tbl.get('streams') or {}).keys():
+                    pk = f'stream-{k}'
+                    v = board.prop(pk)
+                    if v is None or len(v) != 8:
+                        missing.append(pk)
+        # Validate wire layout of every custom non-reserved key present on the board node.
+        for k, _, v in board.props:
+            if k in _NAMI_BOARD_RESERVED_KEYS:
+                continue
+            if k.startswith('irq-'):
+                if len(v) != 4 or struct.unpack('<I', v)[0] == 0:
+                    missing.append(k)
+            elif k.startswith('stream-'):
+                if len(v) != 8:
+                    missing.append(k)
+            else:
+                if len(v) != 8 or struct.unpack('<Q', v)[0] == 0:
+                    missing.append(k)
     if missing:
         raise ValueError(f"/chosen/nami-board missing {len(missing)} required key(s): {', '.join(missing)}")
 
@@ -679,11 +790,13 @@ def _max_phandle(root):
     return hi
 
 
-def build_nami_board_node(device_data, phandle_val, fdt_only=False):
+def build_nami_board_node(device_data, phandle_val, fdt_only=False, fdt_source=None):
     """Build the /chosen/nami-board ADT node from parsed device.toml data.
 
     When fdt_only=True, omit FDT-discoverable [soc.addrs], [soc.irqs], and [soc.streams],
     keeping only metadata, default-boot-args, and [soc].board_only_addrs.
+    When fdt_source is supplied (raw FDT bytes, DTB path, or fdt.Node), auto-derives
+    missing `/reserved-memory` carve-outs such as `dsi_pkt_mem` (`cont_splash_region` end - 0x1000).
     """
     dev = device_data.get('device') or {}
     for req in ('codename', 'model', 'soc'):
@@ -692,10 +805,16 @@ def build_nami_board_node(device_data, phandle_val, fdt_only=False):
     boot_defs = (device_data.get('boot') or {}).get('defaults') or {}
     default_args = ' '.join(f'{k}={v}' for k, v in boot_defs.items())
     soc = device_data.get('soc') or {}
-    addrs = soc.get('addrs') or {}
+    addrs = dict(soc.get('addrs') or {})
     irqs = soc.get('irqs') or {}
     streams = soc.get('streams') or {}
     board_only = set(soc.get('board_only_addrs') or ())
+
+    if fdt_source is not None:
+        carve = derive_reserved_memory_carveouts(fdt_source)
+        if 'dsi_pkt_mem' in carve and 'dsi_pkt_mem' not in addrs:
+            addrs['dsi_pkt_mem'] = carve['dsi_pkt_mem']
+            board_only.add('dsi_pkt_mem')
 
     props = [
         ('AAPL,phandle', u32(phandle_val)),
@@ -705,6 +824,15 @@ def build_nami_board_node(device_data, phandle_val, fdt_only=False):
     ]
     if dev.get('gpu'):
         props.append(('gpu-model', cstr(str(dev['gpu']))))
+    if dev.get('cpu_name'):
+        props.append(('cpu-name', cstr(str(dev['cpu_name']))))
+    disp = device_data.get('display') or {}
+    if disp.get('panel'):
+        props.append(('display-panel', cstr(str(disp['panel']).strip())))
+    if soc.get('tlmm_pin_tiles'):
+        props.append(('tlmm-pin-tiles', cstr(str(soc['tlmm_pin_tiles']).strip())))
+    if soc.get('geni_clk_override'):
+        props.append(('geni-clk-override', cstr(str(soc['geni_clk_override']).strip())))
     boot_fish = str((device_data.get('boot') or {}).get('fish') or dev['codename']).strip()
     if boot_fish:
         props.append(('boot-fish', cstr(boot_fish)))
@@ -791,7 +919,7 @@ def resolve_cpu_cluster_types(device_data, ncpus=None):
             tok = str(raw).strip().upper()
             if tok in ('E', 'LITTLE', 'SILVER'):
                 mapped.append(ord('E'))
-            elif tok in ('M', 'MID', 'MEDIUM', 'GOLD', 'P', 'BIG', 'PRIME'):
+            elif tok in ('M', 'M1', 'M2', 'MID', 'MID1', 'MID2', 'MEDIUM', 'GOLD', 'P', 'BIG', 'PRIME'):
                 mapped.append(ord('P'))
             elif tok in ('S', 'SMP', '', '0'):
                 mapped.append(0)
@@ -839,7 +967,7 @@ def apply_cpu_cluster_types(root, device_data):
     return updated
 
 
-def apply_nami_board(root, repo_dir=None, codename=None, device_data=None, git_sha=None, fdt_only=False):
+def apply_nami_board(root, repo_dir=None, codename=None, device_data=None, git_sha=None, fdt_only=False, fdt_source=None):
     """Idempotently install or update /chosen/nami-board and /cpus cluster-type from device.toml.
 
     Returns a short summary string if anything was added or updated, or None if already identical.
@@ -861,7 +989,7 @@ def apply_nami_board(root, repo_dir=None, codename=None, device_data=None, git_s
         ph_val = _max_phandle(root) + 1
 
     effective_fdt_only = bool(fdt_only or (data.get('soc') or {}).get('fdt_first', False))
-    new_node = build_nami_board_node(data, ph_val, fdt_only=effective_fdt_only)
+    new_node = build_nami_board_node(data, ph_val, fdt_only=effective_fdt_only, fdt_source=fdt_source)
     board_changed = not (old is not None and old.props == new_node.props and old.children == new_node.children)
     if board_changed:
         if existing_idx is not None:
@@ -978,8 +1106,12 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
     else:
         phys_base = int(mem_tbl.get('phys_base', PHYS_BASE))
         mem_size = int(mem_tbl.get('mem_size', MEM_SIZE))
+    is_qcom = (not qemu) and (not declarative or is_qualcomm_soc(dev_tbl.get('soc') or 'sm7250'))
     gicd = QEMU_GICD if qemu else int(soc_addrs_tbl.get('gicd', GICD))
     gicr = QEMU_GICR if qemu else int(soc_addrs_tbl.get('gicr', GICR))
+    gic_ver = 3 if qemu else int(dev_tbl.get('gic_version', 3))
+    gicr_stride = 0x20000 if qemu else int(dev_tbl.get('gicr_stride', 0x40000 if gic_ver >= 4 else 0x20000))
+    gicd_size = GICD_SIZE if qemu else int(dev_tbl.get('gicd_size', GICD_SIZE))
     timebase = QEMU_TIMEBASE if qemu else int(dev_tbl.get('timebase_hz', TIMEBASE))
     seed = seed if seed is not None else os.urandom(256)
     phandle = iter(range(1, 1000))
@@ -1074,22 +1206,48 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
     # devices/<codename>/device.toml cpu_clusters or amp_first_p, or live FDT).
     # Boot-args cpus=N, sweetamp=0, and sweetampp=N can still override at boot.
     ncpus = max(1, int(qemu_cpus)) if qemu else int(dev_tbl.get('cpus', 8))
+    gicr_size = max(GICR_SIZE, ncpus * gicr_stride) if qemu else int(dev_tbl.get('gicr_size', max(GICR_SIZE, ncpus * gicr_stride)))
+    io_starts = [gicd, gicr] + ([QEMU_PL011] if qemu else [])
+    io_ends = [gicd + gicd_size, gicr + gicr_size] + ([QEMU_PL011 + QEMU_PL011_SIZE] if qemu else [])
+    if not qemu and soc_addrs_tbl.get('soc_base') is not None:
+        soc_base = int(soc_addrs_tbl['soc_base'])
+    elif min(io_starts) >= SOC_BASE and max(io_ends) <= 0x100000000:
+        soc_base = SOC_BASE
+    else:
+        soc_base = max(0x1000, min(io_starts) & ~0xfffff)
+    arm_io_range_size = max(0x100000000 - soc_base, ((max(io_ends) - soc_base + 0xfffff) & ~0xfffff))
+
     ctypes = [0] * ncpus if (qemu or not dev_tbl) else resolve_cpu_cluster_types(cfg_data, ncpus=ncpus)
     mpidrs = dev_tbl.get('cpu_mpidrs') if (not qemu and dev_tbl) else None
     if mpidrs is not None and (not isinstance(mpidrs, (list, tuple)) or len(mpidrs) != ncpus):
         raise ValueError(f'[device].cpu_mpidrs length must equal cpus ({ncpus})')
+    resolved_mpidrs = [
+        core if qemu else (int(mpidrs[core]) if mpidrs is not None else (core << 8))
+        for core in range(ncpus)
+    ]
+    cpu_reg_64 = any(m > 0xffffffff for m in resolved_mpidrs)
+    raw_cpu_compat = dev_tbl.get('cpu_compatible') if not qemu else None
+    if isinstance(raw_cpu_compat, str) and raw_cpu_compat.strip():
+        cpu_compat_list = [raw_cpu_compat.strip(), 'ARM,v8']
+    elif isinstance(raw_cpu_compat, (list, tuple)) and raw_cpu_compat:
+        cpu_compat_list = [str(x).strip() for x in raw_cpu_compat if str(x).strip()]
+        if 'ARM,v8' not in cpu_compat_list:
+            cpu_compat_list.append('ARM,v8')
+    elif is_qcom or qemu:
+        cpu_compat_list = ['qcom,kryo470', 'qcom,kryo485', 'ARM,v8']
+    else:
+        cpu_compat_list = ['arm,armv8', 'ARM,v8']
+    cpu_compat_bytes = b''.join(cstr(s) for s in cpu_compat_list)
+
     cpu_nodes = []
     for core in range(ncpus):
         ctype = ctypes[core]
-        if qemu:
-            mpidr_val = core
-        else:
-            mpidr_val = int(mpidrs[core]) if mpidrs is not None else (core << 8)
+        mpidr_val = resolved_mpidrs[core]
         cpu_nodes.append(node(f'cpu{core}', [
             ph(),
             ('device_type', cstr('cpu')),
-            ('compatible', cstr('qcom,kryo470') + cstr('qcom,kryo485') + cstr('ARM,v8')),
-            ('reg', u32(mpidr_val)),  # actual MPIDR Aff1:Aff0, NOT logical ID
+            ('compatible', cpu_compat_bytes),
+            ('reg', u64(mpidr_val) if cpu_reg_64 else u32(mpidr_val)),  # actual MPIDR (Aff3:Aff2:Aff1:Aff0)
             ('cpu-id', u32(core)),   # descriptive: XNU assigns IDs by DT order
             ('cluster-id', u32(0)),  # descriptive; see ml_parse_cpu_topology
             ('cluster-type', u32(ctype)),
@@ -1106,17 +1264,21 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
             ('peripheral-frequency', u32(timebase)),
             ('fixed-frequency', u32(timebase)),
         ]))
-    cpus = node('cpus', [ph(), ('#address-cells', u32(1)),
+    cpus = node('cpus', [ph(), ('#address-cells', u32(2 if cpu_reg_64 else 1)),
                          ('#size-cells', u32(0))], cpu_nodes)
 
     vtimer = QEMU_VTIMER_INTID if qemu else int(dev_tbl.get('vtimer_intid', VTIMER_INTID))
-    gic = node('gic', [
+    gic_compat = (cstr('arm,gic-v4') + cstr('arm,gic-v3')) if gic_ver >= 4 else cstr('arm,gic-v3')
+    gic_props = [
         ph(),
-        ('compatible', cstr('arm,gic-v3')),
+        ('compatible', gic_compat),
         ('interrupt-controller', b''),
         ('virtual-timer-intid', u32(vtimer)),
-        ('reg', u64(gicd - SOC_BASE, GICD_SIZE, gicr - SOC_BASE, GICR_SIZE)),
-    ])
+        ('reg', u64(gicd - soc_base, gicd_size, gicr - soc_base, gicr_size)),
+    ]
+    if gicr_stride != 0x20000 or gic_ver >= 4 or (not qemu and 'gicr_stride' in dev_tbl):
+        gic_props.append(('redistributor-stride', u64(gicr_stride)))
+    gic = node('gic', gic_props)
     uart0_ph = next(phandle) if qemu else None
     arm_io_children = [gic]
     if qemu:
@@ -1124,8 +1286,11 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
             ('AAPL,phandle', u32(uart0_ph)),
             ('compatible', cstr('arm,pl011')),
             ('device_type', cstr('serial')),
-            ('reg', u64(QEMU_PL011 - SOC_BASE, QEMU_PL011_SIZE)),
+            ('reg', u64(QEMU_PL011 - soc_base, QEMU_PL011_SIZE)),
         ]))
+    wlan_compat = str(dev_tbl.get('wlan_compatible') or feat_tbl.get('wlan_compatible') or (
+        'flame,wcn3990' if (is_qcom or qemu or not declarative) else 'nami,wlan'
+    )).strip()
     arm_io_children += [
         # No hardware: watchdogd checks IODeviceTree:/arm-io/wdt for no-pmu and
         # otherwise crashes trying to set the PMU boot stage (customer builds
@@ -1137,7 +1302,7 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
         node('wlan', [
             ph(),
             ('device_type', cstr('wlan')),
-            ('compatible', cstr('flame,wcn3990')),
+            ('compatible', cstr(wlan_compat)),
         ]),
         node('disp0', [
             ph(),
@@ -1159,7 +1324,7 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
         ('soc-generation', cstr(persona['soc_generation'])),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-        ('ranges', u64(0, SOC_BASE, 0x100000000 - SOC_BASE)),
+        ('ranges', u64(0, soc_base, arm_io_range_size)),
     ], arm_io_children)
 
     fbcon = node('nami-fbcon', [
@@ -1175,11 +1340,13 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
     pram_pa = QEMU_PRAM_PA if qemu else int(mem_tbl.get('panic_log_pa', PANIC_LOG_PA))
     pram = node('pram', [ph(), ('reg', struct.pack('<2Q', pram_pa, PANIC_LOG_SIZE))])
 
-    # bsd/dev/nami/qcom/nami_ufs.c: the UFS host ABL leaves running (absolute physical reg).
+    # UFS host node (board-driven compatible; emitted when present or on Qualcomm/legacy boards).
+    include_ufs = (not qemu) and (is_qcom or not declarative or ('ufs' in soc_addrs_tbl) or bool(dev_tbl.get('ufs_compatible')))
     ufs_pa = int(soc_addrs_tbl.get('ufs', UFS))
+    ufs_compat = str(dev_tbl.get('ufs_compatible') or ('qcom,ufshc' if (is_qcom or not declarative) else 'jedec,ufs-2.0')).strip()
     ufs = node('nami-ufs', [
         ph(),
-        ('compatible', cstr('qcom,ufshc')),
+        ('compatible', cstr(ufs_compat)),
         ('reg', u64(ufs_pa, UFS_SIZE)),
     ])
 
@@ -1239,10 +1406,24 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
         root_children.append(fbcon)
     root_children.append(buttons)
     root_children += product
-    root_children += [pram] if qemu else [ufs, pram]
+    root_children += [ufs, pram] if include_ufs else [pram]
+    if is_qcom or qemu or not declarative:
+        root_compat = (
+            cstr(persona['compat_class']) + cstr(persona['product']) + cstr('nami,board')
+            + cstr('xiaomi,sweet') + cstr('google,flame') + cstr('qcom,sm8150') + cstr('AppleARM')
+        )
+    else:
+        extra_compat = dev_tbl.get('compatible') or ()
+        if isinstance(extra_compat, str):
+            extra_compat = (extra_compat,)
+        root_compat = (
+            cstr(persona['compat_class']) + cstr(persona['product']) + cstr('nami,board')
+            + b''.join(cstr(str(x).strip()) for x in extra_compat if str(x).strip())
+            + cstr('AppleARM')
+        )
     root = node('device-tree', [
         ph(),
-        ('compatible', cstr(persona['compat_class']) + cstr(persona['product']) + cstr('nami,board') + cstr('xiaomi,sweet') + cstr('google,flame') + cstr('qcom,sm8150') + cstr('AppleARM')),
+        ('compatible', root_compat),
         ('model', cstr(persona['product'])),
         ('target-type', cstr(persona['target_type'])),
         ('target-sub-type', cstr(persona['target_sub_type'])),

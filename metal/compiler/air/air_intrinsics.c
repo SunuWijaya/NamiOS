@@ -1392,7 +1392,8 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
     * was briefly attributed to somebody else's commit.
     */
    if (strncmp(op, "simd_", 5) && strncmp(op, "quad_", 5) &&
-       strcmp(op, "get_sample_position") && strcmp(op, "is_uniform")) {
+       strcmp(op, "get_sample_position") && strcmp(op, "get_num_samples") &&
+       strcmp(op, "is_uniform")) {
       *handled = false;
       return true;
    }
@@ -1739,29 +1740,40 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
       }
    }
 
-   /* air.get_sample_position(index, 0): the position of one sample within the
-    * pixel, which the hardware's sample pattern decides.
-    *
-    * REFUSED BY NAME, and the reason is half a pixel. NIR has the operation
-    * and the Adreno has the instruction -- nir_load_sample_pos_from_id, which
-    * ir3 emits as RGETPOS -- but that intrinsic's convention is an OFFSET
-    * from the pixel's centre, in [-0.5, 0.5]: ir3's own lowering of
-    * gl_SamplePosition adds (0.5, 0.5) to it and cites the dEQP case that
-    * fixes the difference (ir3_nir_lower_load_barycentric_at_sample.c).
-    * Metal's convention is not stated by anything on this machine -- not by
-    * the metal_graphics header on the device, which only names the function
-    * and its MSL section, and not by any string in the compiler libraries --
-    * and the two readings differ by exactly half a pixel, which is the kind
-    * of wrongness that looks like a slightly soft image rather than like a
-    * bug. 4 of Resident Evil 4's 7 879 modules call it, and the way to settle
-    * it is a measurement on the phone (draw one multisampled pixel, read the
-    * positions back) rather than a choice made here.
-    */
-   if (!strcmp(op, "get_sample_position"))
-      return air_error(c, "intrinsic: air.%s -- NIR's sample position is an offset "
-                          "from the pixel centre and Metal's convention is not "
-                          "attested anywhere on this machine; the two differ by half "
-                          "a pixel, so this is left to a measurement", n->part[0]);
+   /* (GPU-53) air.get_sample_position(index, 0): Metal's get_sample_position() returns
+    * a float2 in [0, 1] x [0, 1] with (0, 0) at top-left and (0.5, 0.5) at pixel center,
+    * matching Vulkan/GLSL gl_SamplePosition. Adreno's RGETPOS (nir_load_sample_pos_from_id)
+    * returns an offset in [-0.5, 0.5] from pixel center, so adding (0.5, 0.5) matches
+    * ir3_nir_lower_load_barycentric_at_sample.c. */
+   if (!strcmp(op, "get_sample_position")) {
+      if (!a0)
+         return air_error(c, "intrinsic: air.%s missing sample index", n->part[0]);
+      nir_def *off = nir_load_sample_pos_from_id(&c->b, 32, nir_u2u32(&c->b, a0));
+      nir_def *half = nir_imm_float(&c->b, 0.5f);
+      nir_def *pos = nir_fadd(&c->b, off, nir_vec2(&c->b, half, half));
+      air_set(c, &in->base, air_val_ssa(c, pos));
+      return true;
+   }
+
+   /* (GPU-53) air.get_num_samples(): derive the active pass's MSAA sample count (1, 2, or 4)
+    * dynamically from A6xx's fixed hardware sample pattern via RGETPOS(0):
+    *   1x: (0.0, 0.0)
+    *   2x: (+0.25, +0.25) or (-0.25, -0.25)  (|x| == |y| != 0)
+    *   4x: (-0.125, -0.375)                  (|x| != |y|) */
+   if (!strcmp(op, "get_num_samples")) {
+      nir_def *p0 = nir_load_sample_pos_from_id(&c->b, 32, nir_imm_int(&c->b, 0));
+      nir_def *ax = nir_fabs(&c->b, nir_channel(&c->b, p0, 0));
+      nir_def *ay = nir_fabs(&c->b, nir_channel(&c->b, p0, 1));
+      nir_def *is1 = nir_iand(&c->b, nir_feq(&c->b, ax, nir_imm_float(&c->b, 0.0f)),
+                                     nir_feq(&c->b, ay, nir_imm_float(&c->b, 0.0f)));
+      nir_def *is2 = nir_feq(&c->b, ax, ay);
+      nir_def *cnt = nir_bcsel(&c->b, is1, nir_imm_int(&c->b, 1),
+                               nir_bcsel(&c->b, is2, nir_imm_int(&c->b, 2), nir_imm_int(&c->b, 4)));
+      unsigned bits = (in->base.type && in->base.type->kind == AIR_TYPE_INT) ? in->base.type->bits : 32;
+      if (bits < 32) cnt = nir_u2uN(&c->b, cnt, bits);
+      air_set(c, &in->base, air_val_ssa(c, cnt));
+      return true;
+   }
 
    *handled = false;
    return true;
@@ -2481,8 +2493,9 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    if (!parse_tex_name(n->part[0], &t))
       return air_error(c, "intrinsic: air.%s (a texture name this cannot take apart)",
                        n->part[0]);
-   if (t.is_buffer)
-      return air_error(c, "intrinsic: air.%s (texture buffers, not yet)", n->part[0]);
+   /* (GPU-53) texture_buffer_1d (MTLTextureTypeTextureBuffer -> A6XX_TEX_BUFFER) supports read, write, and get_width */
+   if (t.is_buffer && strcmp(t.op, "read") && strcmp(t.op, "write") && strcmp(t.op, "get"))
+      return air_error(c, "intrinsic: air.%s (unsupported operation on texture buffer)", n->part[0]);
    /* A comparison belongs to a depth texture and to a sample: Apple's header declares
     * sample_compare and gather_compare on depth2d and depth2d_array and on nothing
     * else, so a name claiming either of the other two shapes is a misparse and not a
@@ -2667,7 +2680,8 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       if (!tex.is_image)
          return air_error(c, "intrinsic: air.%s to a texture the interface says is not "
                              "written", n->part[0]);
-      nir_def *index = image_index_at_level(c, &tex, &t, in, arg, false, true);
+      nir_def *index = t.is_buffer ? nir_imm_int(&c->b, tex.binding)
+                                   : image_index_at_level(c, &tex, &t, in, arg, false, true);
       if (!index)
          return false;
       nir_image_store(&c->b, index,
@@ -2684,10 +2698,10 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    if (!coord)
       return false;
 
-   /* (GPU-50 B43) 1D read_with_sampler passes a scalar i32 offset before lod; 2D/3D pass a vector offset */
+   /* (GPU-50 B43 / GPU-53) 1D/buffer read_with_sampler ends with a trailing i32 flag; an offset precedes it only if another operand follows */
    if (read_with_sampler && in->num_operands > arg &&
        (in->operands[arg]->type->kind == AIR_TYPE_VECTOR ||
-        (t.dim == GLSL_SAMPLER_DIM_1D && in->operands[arg]->type->kind == AIR_TYPE_INT &&
+        ((t.dim == GLSL_SAMPLER_DIM_1D || t.is_buffer) && in->operands[arg]->type->kind == AIR_TYPE_INT &&
          in->num_operands > arg + 1))) {
       const struct air_constant *off = air_value_as_constant(in->operands[arg]);
       bool zero = off && off->ckind == AIR_CONST_NULL;
@@ -2710,6 +2724,8 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       if (t.is_ms) {
          if (!tex_flag(c, in, arg, &extra))
             return false;
+         index = nir_imm_int(&c->b, tex.binding);
+      } else if (t.is_buffer) {
          index = nir_imm_int(&c->b, tex.binding);
       } else {
          /* (the level: a run-time one reads through the level's own slot) */
@@ -2908,14 +2924,20 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    } else {
       /* read: a fetch by integer coordinate, with a level or a sample. Neither
        * has to be a constant -- read_texture_2d_ms is called with a computed
-       * sample index throughout AppleMetalGLRenderer.
+       * sample index throughout AppleMetalGLRenderer. Texture buffers have no
+       * mip level operand; ir3 OPC_ISAML takes lod = 0.
        */
-      if (arg >= in->num_operands)
-         return air_error(c, "intrinsic: air.%s missing level/sample argument", n->part[0]);
-      nir_def *which = air_get_ssa(c, in->operands[arg++]);
-      if (!which)
-         return false;
-      which = nir_u2u32(&c->b, which);
+      nir_def *which;
+      if (t.is_buffer) {
+         which = nir_imm_int(&c->b, 0);
+      } else {
+         if (arg >= in->num_operands)
+            return air_error(c, "intrinsic: air.%s missing level/sample argument", n->part[0]);
+         which = air_get_ssa(c, in->operands[arg++]);
+         if (!which)
+            return false;
+         which = nir_u2u32(&c->b, which);
+      }
       op = t.is_ms ? nir_texop_txf_ms : nir_texop_txf;
       srcs[nsrc++] = (nir_tex_src){
          .src_type = t.is_ms ? nir_tex_src_ms_index : nir_tex_src_lod,

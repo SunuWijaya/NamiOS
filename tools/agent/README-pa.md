@@ -1,4 +1,4 @@
-# pa (tools/agent/pa)
+# pa27 (`tools/agent/pa`)
 
 The phone agent as a direct command. `pa27 help` lists everything, `pa27 help --brief` one line per command, `pa27 help ACTION`
 one action; this file has the details that don't fit there. All scripts of the repo are listed in docs/tools.md.
@@ -38,12 +38,11 @@ one action; this file has the details that don't fit there. All scripts of the r
   once on purpose. `test PROC` arms /var/local/hmetal/trip-test: the next start trips with reason "test".
   Deliberate restarts (`namictl kill NAME`, render, respring) are not counted toward a trip: namictl notes them in
   /var/local/hmetal/intent/ first (backboardd and SpringBoard also intent/_ui, for the processes that go down with them).
-- Installed as ~/bin/pa27 (symlink to tools/agent/pa in ~/ios27-redfin, which stays on main).
 
-## pa session: free-form UI session recorder + slow-moment finder (2026-11-17)
+## pa27 session: free-form UI session recorder + slow-moment finder (2026-11-17)
 
-    pa session NAME [SECS=180] [--chunk 15] [--shots 3] [--pull auto|live|end] [--no-analyse] [--no-lock] [--no-rotate]
-    pa session-stop                                   (or Ctrl-C in the session's terminal)
+    pa27 session NAME [SECS=180] [--chunk 15] [--shots 3] [--pull auto|live|end] [--no-analyse] [--no-lock] [--no-rotate]
+    pa27 session-stop                                   (or Ctrl-C in the session's terminal)
     python3 tools/agent/session-analyse.py DIR [--gap-ms 50] [--resp-ms 100] [--launch-ms 600] [--worst 15]
 
 - Run it in a WSL terminal (it lasts SECS + pull + analysis). Wake the phone yourself
@@ -59,7 +58,7 @@ one action; this file has the details that don't fit there. All scripts of the r
     2026-11-17) lost 0.97-2.02 s per boundary: it counted 1 s sleeps whose process starts added ~70-140 ms each
     under trace load, so it started the next chunk after the previous one had ended ("tries 0" every time). Gaps are
     listed in manifest.json "gaps_ms".
-  Same classes as pa trace (0x21/0xa6, 0x31), -m 8M events, ~9-22 MB/s (hands1: ~20 MB/s while busy). --pull auto = keep everything on the
+  Same classes as pa27 trace (0x21/0xa6, 0x31), -m 8M events, ~9-22 MB/s (hands1: ~20 MB/s while busy). --pull auto = keep everything on the
   phone and pull after the stop when /private/var has room (no ssh copies during the session), else pull + delete each
   chunk while the next records. Pull ~30 MB/s (~60 s for 180 s).
 - Screenshots: every --shots s the `pa27 shot` path (64 bytes of VIG0 registers, fb-shot.py --where, the scanout surface
@@ -69,7 +68,7 @@ one action; this file has the details that don't fit there. All scripts of the r
 - Output logs/sessions/NAME-MMDD-HHMMSS/: chunks/, shots/, klog.txt, manifest.json, chain.log, session.log, then
   report.txt, session.json, report.html (frame-interval timeline per 30 s with finger-down bands, slow moments,
   thumbnails; worst-15 and gesture tables).
-- Analysis: ~1.4 s per 100 MB of trace (180 s session ~25-35 s, ~1 GB RAM). Also works on one pa trace folder
+- Analysis: ~1.4 s per 100 MB of trace (180 s session ~25-35 s, ~1 GB RAM). Also works on one pa27 trace folder
   (writes to its session/ subfolder; --klog FILE for the boot's klog; a klog of another boot is detected and dropped).
 - Reading the report: worst list = frame gaps > 50 ms inside a running animation (or while the finger drags) and
   touch -> first frame > 100 ms from a still screen (a tap with no frame while down counts from the up) and launches
@@ -84,8 +83,8 @@ one action; this file has the details that don't fit there. All scripts of the r
   skipped (that touch's response is measured instead).
 
 ## 2026-11-20: TWRP shell actions (venus agent)
-`pa twrp-sh CMD` (adb shell, timeout TWRP_SH_TIMEOUT s, default 120), `pa twrp-push LOCAL /tmp/...` (push only under
-/tmp/), `pa twrp-get REMOTE LOCAL` (exec-out cat). For read-only diagnostics in a RAM-booted TWRP: never mount
+`pa27 twrp-sh CMD` (adb shell, timeout TWRP_SH_TIMEOUT s, default 120), `pa27 twrp-push LOCAL /tmp/...` (push only under
+/tmp/), `pa27 twrp-get REMOTE LOCAL` (exec-out cat). For read-only diagnostics in a RAM-booted TWRP: never mount
 userdata/metadata, never wipe/format/decrypt, never write a partition. Backups: phone-agent.sh.pre-twrpsh, pa.pre-twrpsh.
 
 `pa27 twrp-hfs info | list PATH... | get PATH...` (FS-07) reads the iOS 16 root (HFS+ on `userdata`) without mounting it:
@@ -100,16 +99,16 @@ replayed: after an unclean shutdown the newest changes may be missing. Reader: `
   PA_MAX_LINES (200) is cut to head 100 + tail 100, lines to 300 chars, and saved in full to logs/pa-out/ACT-*.txt (path
   printed). Pipes and redirects in scripts are never cut (the cap compares pa's stdout with `$PPID`'s stdout).
   PA_FULL=1 turns it off; PA_CAP=1 forces it on. `help`, `session` are exempt. Implementation: tools/agent/pa-cap.py.
-- **pa digest klog|FILE [--last S] [--after RE] [--grep RE] [--lines N] [--max N]** (tools/agent/logdigest.py): any
+- **pa27 digest klog|FILE [--last S] [--after RE] [--grep RE] [--lines N] [--max N]** (tools/agent/logdigest.py): any
   log in ~30 lines: lines that differ only in numbers grouped with counts and time span, important ones first
   (counter-style "failed 0" doesn't count), most repeated, newest one-offs, then the path. [ts] logs are time-sorted
   (the klog ring is dumped wrapped), so "last N" really is the newest.
-- **pa klog** gained --last S, --after RE, --max N, --digest; its tail/grep output is now time-sorted.
-- **pa oslog PROC SECS [--grep RE] [--raw] [--debug]**: bounded (≤60 s) unified log -> logs/oslog/PROC-*.txt, digested.
-- **pa help --brief**: ~28 lines (one per pa command + agent action names). **pa snap --short**: ~8 lines.
+- **pa27 klog** gained --last S, --after RE, --max N, --digest; its tail/grep output is now time-sorted.
+- **pa27 oslog PROC SECS [--grep RE] [--raw] [--debug]**: bounded (≤60 s) unified log -> logs/oslog/PROC-*.txt, digested.
+- **pa27 help --brief**: ~28 lines (one per pa27 command + agent action names). **pa27 snap --short**: ~8 lines.
 
-## 2026-11-26: fastboot crash dumps & managed NETLOG (`pa crashdump`)
-- **`pa crashdump [LABEL] [--twrp] [--stay-twrp]`** (alias `pa crash`): saves a timestamped bundle under
+## 2026-11-26: fastboot crash dumps & managed NETLOG (`pa27 crashdump`)
+- **`pa27 crashdump [LABEL] [--twrp] [--stay-twrp]`** (alias `pa27 crash`): saves a timestamped bundle under
   `logs/crashes/LABEL-YYYYMMDD-HHMMSS/` with `summary.txt`, `meta.json`, `fastboot-vars.txt` (when in fastboot),
   flushed kernel `netlog.txt` + `netlog-stall.txt`, sweetmon `mon-klog.txt` / `mon-now.json` / `mon-metrics.jsonl`,
   `live-tail.txt`, and `boot-readme.txt` / `boot.cmdline` / `temp-overrides.json`. Compares the newest kernel uptime
@@ -117,12 +116,12 @@ replayed: after an unclean shutdown the newest changes may be missing. Reader: `
   - **`--twrp`**: when the phone is in fastboot, RAM-boots TWRP (`twrp-3.7.0_11-0-redfin.img`), pulls and decodes the
     UFS persistent console log (`sweetlog`, last 1025 blocks of `userdata`) and any `/sys/fs/pstore` files **before**
     booting iOS overwrites them, then returns to fastboot (unless `--stay-twrp`).
-  - **`pa crashdump list [N]`** and **`pa crashdump show [NAME|latest]`** browse saved dumps.
+  - **`pa27 crashdump list [N]`** and **`pa27 crashdump show [NAME|latest]`** browse saved dumps.
 - **Automatic capture on fastboot drop**: `phone-agent.sh` `auto_usb()` tracks when iOS is up and automatically saves a
   crash dump (`auto-fastboot-*`) if the phone unexpectedly drops into fastboot (ignoring planned `to-fastboot` and
   `cycle` reboots; set `PA_AUTO_CRASHDUMP_TWRP=1` to include automatic TWRP rescue). `cycle_job()` also saves a crash
   dump if a kernel resets into fastboot during boot.
-- **Managed `netlog-rx.py` (`pa netlog-start|stop|status`)**: `phone-agent.sh` now starts and monitors
+- **Managed `netlog-rx.py` (`pa27 netlog-start|stop|status`)**: `phone-agent.sh` now starts and monitors
   `tools/agent/netlog-rx.py` (UDP 6666, 50 ms kernel NETLOG + polled stall dumps) alongside `sweetmon` and `live`, and
   `netlog-rx.py` now flushes buffered partial lines after 0.5 s of silence or on `SIGUSR1` so final crash lines are not
   held in memory. Backups: `pa.pre-crashdump`, `phone-agent.sh.pre-crashdump`, `netlog-rx.py.pre-crashdump`.

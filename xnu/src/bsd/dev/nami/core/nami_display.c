@@ -88,6 +88,7 @@ nami_disp_strlcat(char *dst, const char *src, size_t size)
 
 static const struct nami_display_ops *NAMI_ATOMIC_QUAL nami_disp_ops;
 static struct nami_display_caps nami_disp_caps_cur;
+static uint64_t NAMI_ATOMIC_QUAL nami_disp_frames_presented;
 
 /* --------------------------------------------------------------------------
  * Pluggable panel driver registry (SYS-26: core/nami_panel.h)
@@ -603,6 +604,8 @@ nami_disp_fmt_mods(uint32_t mask, char *buf, size_t len)
 		{ NAMI_DISP_MOD_QCOM_UBWC, "qcom_ubwc" },
 		{ NAMI_DISP_MOD_ARM_AFBC,  "arm_afbc" },
 		{ NAMI_DISP_MOD_NV_BLOCK,  "nv_block" },
+		{ NAMI_DISP_MOD_ARM_AFRC,  "arm_afrc" },
+		{ NAMI_DISP_MOD_AMD_DCC,   "amd_dcc" },
 	};
 	buf[0] = '\0';
 	for (size_t i = 0; i < sizeof(mod_names) / sizeof(mod_names[0]); i++) {
@@ -886,6 +889,22 @@ nami_display_touch_trace_event(uint64_t irq, uint64_t hid)
 	}
 }
 
+void
+nami_display_notify_frame_presented(void)
+{
+#ifdef KERNEL
+	os_atomic_inc(&nami_disp_frames_presented, relaxed);
+#else
+	__atomic_fetch_add(&nami_disp_frames_presented, 1ULL, __ATOMIC_RELAXED);
+#endif
+}
+
+uint64_t
+nami_display_frame_count(void)
+{
+	return NAMI_ATOMIC_LOAD_ACQ(&nami_disp_frames_presented);
+}
+
 #ifndef KERNEL
 void
 nami_panel_reset_for_test(void)
@@ -901,6 +920,7 @@ nami_display_reset_for_test(void)
 	nami_panel_reset_for_test();
 	NAMI_ATOMIC_STORE_REL(&nami_disp_ops, NULL);
 	NAMI_ATOMIC_STORE_REL(&nami_dpu_cur, NULL);
+	NAMI_ATOMIC_STORE_REL(&nami_disp_frames_presented, 0ULL);
 	memset(&nami_disp_caps_cur, 0, sizeof(nami_disp_caps_cur));
 	memset(&nami_warm_fb_state, 0, sizeof(nami_warm_fb_state));
 	memset(nami_dpu_slots, 0, sizeof(nami_dpu_slots));

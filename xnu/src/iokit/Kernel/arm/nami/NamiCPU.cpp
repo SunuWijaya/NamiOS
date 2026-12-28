@@ -26,6 +26,7 @@
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm64/nami_board.h>
 
 extern "C" void sweet_secondary_entry(void);
 extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
@@ -43,6 +44,7 @@ static uint32_t sweet_cpus_present;
 class NamiCPU : public IOCPU {
 	OSDeclareDefaultStructors(NamiCPU);
 	const OSSymbol *cpuName = NULL;
+	uint64_t mpidr_full = 0;  /* full 64-bit MPIDR (Aff3:Aff2:Aff1:Aff0) from DT reg */
 	uint32_t initialized = 0; /* release/acquire publication from initCPU */
 
 	kern_return_t registerProcessor(void);
@@ -92,25 +94,46 @@ NamiCPU::start(IOService *provider)
 	OSNumber *logical = OSDynamicCast(OSNumber, provider->getProperty("logical-cpu-id"));
 	OSData *reg = OSDynamicCast(OSData, provider->getProperty("reg"));
 
-	/* cpus=N leaves the other cores out of the topology: their nubs do not start. */
-	if (logical == NULL || reg == NULL || reg->getLength() != sizeof(uint32_t) ||
+	/* cpus=N leaves the other cores out of the topology: their nubs do not start.
+	 * Accept both 32-bit and 64-bit DT reg properties (Aff3:Aff2:Aff1:Aff0; SYS-44). */
+	if (logical == NULL || reg == NULL ||
+	    (reg->getLength() != sizeof(uint32_t) && reg->getLength() != sizeof(uint64_t)) ||
 	    logical->unsigned32BitValue() >= topology->num_cpus) {
 		return false;
 	}
+	uint64_t reg_mpidr = 0;
+	if (reg->getLength() == sizeof(uint64_t)) {
+		memcpy(&reg_mpidr, reg->getBytesNoCopy(), sizeof(uint64_t));
+	} else {
+		uint32_t reg32 = 0;
+		memcpy(&reg32, reg->getBytesNoCopy(), sizeof(uint32_t));
+		reg_mpidr = (uint64_t)reg32;
+	}
 	const ml_topology_cpu_t *cpu = &topology->cpus[logical->unsigned32BitValue()];
-	if (*(const uint32_t *)reg->getBytesNoCopy() != cpu->phys_id) {
+	if ((uint32_t)reg_mpidr != cpu->phys_id) {
 		return false;
 	}
-	/* Generic ARMv8 MPIDR validation: ICC_SGI1R_EL1 requires Aff0 < 16. */
-	if ((cpu->phys_id & 0xff) >= 16 ||
+	/* Generic ARMv8/v9 MPIDR validation: ICC_SGI1R_EL1 requires Aff0 < 16. */
+	if ((reg_mpidr & 0xffULL) >= 16 ||
 	    topology->num_cpus > SWEET_SMP_MAX_CPUS) {
-		panic("SWEET CPU: invalid topology cpu=%u mpidr=0x%x count=%u",
-		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);
+		panic("SWEET CPU: invalid topology cpu=%u mpidr=0x%llx count=%u",
+		    cpu->cpu_id, reg_mpidr, topology->num_cpus);
 	}
 	if (!IOCPU::start(provider)) {
 		return false;
 	}
-	cpuName = OSSymbol::withCStringNoCopy("Kryo 485");
+	mpidr_full = reg_mpidr;
+	char name_buf[64];
+	if (nami_board_prop_str("cpu-name", name_buf, sizeof(name_buf)) && name_buf[0] != '\0') {
+		cpuName = OSSymbol::withCString(name_buf);
+	} else {
+		const char *soc = nami_board_soc();
+		if (soc != NULL && soc[0] != '\0') {
+			cpuName = OSSymbol::withCString(soc);
+		} else {
+			cpuName = OSSymbol::withCStringNoCopy("ARM64 CPU");
+		}
+	}
 	if (cpuName == NULL) {
 		return false;
 	}
@@ -118,9 +141,6 @@ NamiCPU::start(IOService *provider)
 	__atomic_store_n(&sweet_cpus[cpu->cpu_id], this, __ATOMIC_RELEASE);
 
 	if (cpu == topology->boot_cpu) {
-		if (cpu->cpu_id != 0 || cpu->phys_id != 0) {
-			panic("SWEET CPU: expected boot MPIDR 0 and logical CPU 0");
-		}
 		kern_return_t result = registerProcessor();
 		if (result != KERN_SUCCESS) {
 			panic("SWEET CPU: boot CPU ml_processor_register failed: %d", result);
@@ -241,8 +261,9 @@ NamiCPU::signalCPU(IOCPU *target)
 	if (logical >= topology->num_cpus) {
 		panic("SWEET CPU: invalid SGI target %u", logical);
 	}
-	/* Use the TARGET affinity, including Aff1, never the sender's MPIDR. */
-	uint64_t mpidr = topology->cpus[logical].phys_id;
+	/* Use the TARGET affinity, including Aff3:Aff2:Aff1:Aff0, never the sender's MPIDR. */
+	NamiCPU *tcpu = __atomic_load_n(&sweet_cpus[logical], __ATOMIC_ACQUIRE);
+	uint64_t mpidr = (tcpu != NULL) ? tcpu->mpidr_full : (uint64_t)topology->cpus[logical].phys_id;
 	unsigned int aff0 = mpidr & 0xff;
 	if (aff0 >= 16) {
 		panic("SWEET CPU: SGI target requires unsupported range selector");
@@ -259,27 +280,29 @@ NamiCPU::signalCPU(IOCPU *target)
 kern_return_t
 NamiCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
 {
-	const ml_topology_cpu_t *cpu = &ml_get_topology_info()->cpus[getCPUNumber()];
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	const ml_topology_cpu_t *cpu = &topology->cpus[getCPUNumber()];
 	/* cpu_start() passes NULL,NULL: the reset vector finds the CPU data by MPIDR. */
-	if (start_paddr != 0 || arg_paddr != 0 || cpu->phys_id == 0) {
+	if (start_paddr != 0 || arg_paddr != 0 || cpu == topology->boot_cpu) {
 		panic("SWEET CPU: cpu=%u unsupported startCPU args", getCPUNumber());
 	}
 	bool is_resume = (__atomic_load_n(&initialized, __ATOMIC_ACQUIRE) != 0);
 	vm_offset_t entry = ml_static_vtop((vm_offset_t)&sweet_secondary_entry);
+	uint64_t target_mpidr = mpidr_full;
 	if (!is_resume) {
-		IOLog("SWEET CPU: cpu=%u CPU_ON target=0x%x entry_pa=0x%llx context=%u\n",
-		    getCPUNumber(), cpu->phys_id, (uint64_t)entry, getCPUNumber());
+		IOLog("SWEET CPU: cpu=%u CPU_ON target=0x%llx entry_pa=0x%llx context=%u\n",
+		    getCPUNumber(), target_mpidr, (uint64_t)entry, getCPUNumber());
 	} else {
 		/* Ensure prior PSCI CPU_OFF completed before issuing CPU_ON. */
-		for (int w = 0; w < 50 && sweet_psci_affinity_info(cpu->phys_id) != 1; w++) {
+		for (int w = 0; w < 50 && sweet_psci_affinity_info(target_mpidr) != 1; w++) {
 			IODelay(1000);
 		}
 	}
 	__builtin_arm_dsb(DSB_SY);
-	int32_t rc = sweet_psci_cpu_on(cpu->phys_id, entry, getCPUNumber());
+	int32_t rc = sweet_psci_cpu_on(target_mpidr, entry, getCPUNumber());
 	for (int retry = 0; rc == -4 && retry < 20; retry++) { /* PSCI_ALREADY_ON */
 		IODelay(1000);
-		rc = sweet_psci_cpu_on(cpu->phys_id, entry, getCPUNumber());
+		rc = sweet_psci_cpu_on(target_mpidr, entry, getCPUNumber());
 	}
 	if (!is_resume) {
 		IOLog("SWEET CPU: cpu=%u PSCI CPU_ON rc=%d\n", getCPUNumber(), rc);

@@ -13,6 +13,7 @@ GitHub Release artifact directory:
   - `namios-licenses-<tag>.tar.gz` (also inside each archive as `licenses/`)
   - `release-manifest.json` + `SHA256SUMS`
 
+Takes only builds whose sources are the same as in HEAD, and refuses otherwise (SYS-49, installer/release_builds.py).
 Strictly enforces `PROPRIETARY_DENY_RE` + `secret-scan.py` (zero proprietary/PII files).
 Never uploads or publishes a GitHub Release on its own.
 
@@ -33,6 +34,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from installer import InstallerError, default_pf27_dir  # noqa: E402
 from installer.oss_pack import pack_oss_release  # noqa: E402
+from installer.release_builds import check_kexts, stage_current_builds  # noqa: E402
 
 
 def _load_builder():
@@ -62,7 +64,12 @@ def main() -> int:
     try:
         with tempfile.TemporaryDirectory(prefix="mk-release-kexts-") as td:
             kdir = args.kexts_dir.expanduser().resolve() if args.kexts_dir else None
-            kpath = args.generic_kernel.expanduser().resolve() if args.generic_kernel else None
+            pf27, kpath = stage_current_builds(
+                REPO_ROOT,
+                args.pf27.expanduser().resolve() if args.pf27 else default_pf27_dir(),
+                Path(td) / "pf27",
+                generic_kernel=args.generic_kernel.expanduser().resolve() if args.generic_kernel else None,
+            )
             if kdir is None and args.build_kexts:
                 kdir = Path(td) / "kexts"
                 bdk = _load_builder()
@@ -72,13 +79,15 @@ def main() -> int:
                     kernel_path=kpath,
                     repo_root=REPO_ROOT,
                 )
+            if kdir is not None:
+                check_kexts(REPO_ROOT, kdir, args.device)
 
             manifest = pack_oss_release(
                 release_dir=args.out.expanduser().resolve(),
                 tag=args.tag,
                 device=args.device,
                 repo_root=REPO_ROOT,
-                pf27_dir=args.pf27.expanduser().resolve() if args.pf27 else default_pf27_dir(),
+                pf27_dir=pf27,
                 generic_kernel=kpath,
                 kexts_dir=kdir,
                 include_host_pacstrip=not args.no_pacstrip,

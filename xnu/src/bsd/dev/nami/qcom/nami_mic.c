@@ -950,7 +950,7 @@ sweet_mic_cmd(uint32_t seconds)
 	if (rec_va == 0) {
 		rec_bytes = 10 * MIC_RATE * 2;
 		if (nami_gpu_pool_alloc(rec_bytes, &rec_pa) != 0 || rec_pa + rec_bytes > 0x100000000ull ||
-		    (rec_va = nami_kpi_io_map_unmappable(rec_pa, rec_bytes, VM_WIMG_WCOMB)) == 0) {
+		    (rec_va = nami_kpi_io_map(rec_pa, rec_bytes, NAMI_IO_MAP_WCOMB)) == 0) {
 			SAY("mic: no memory for the recording\n");
 			rec_va = 0;
 			return -1;

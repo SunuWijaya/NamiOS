@@ -3,11 +3,10 @@
 # STATUS: experimental / unverified on hardware.
 # Kext definitions live in the central `kexts/` registry (SYS-38).
 # Selects shared Qualcomm Snapdragon A6xx IP kexts plus confirmed shared peripherals, omitting:
-#   - NamiPanelS6E3HC2: sunfish uses a 60 Hz s6e3fa9 OLED panel (uses bootloader splash / FDT
-#     simple-fb until a dedicated panel kext is added).
-#   - NamiTouchSecTS: sunfish uses an STMicro FTS touchscreen rather than Samsung SecTS.
+#   - NamiPanelS6E3HC2: sunfish uses a 60 Hz Samsung SOFEF01 OLED panel (uses bootloader splash /
+#     FDT simple-fb until a dedicated NamiPanelSOFEF01 kext is added).
+#   - NamiTouchSecTS: sunfish uses an STMicro FTM5 ("st,fts") touchscreen rather than Samsung SecTS.
 #   - NamiNFCST54J: sunfish uses ST21NFC rather than ST54J.
-#   - NamiRT5514: Pixel 5-specific mic DSP codec.
 
 [pack]
 device = "sunfish"
@@ -29,9 +28,10 @@ kexts = [
   "QcomModemIPA",
   "QcomCameraVenus",
 
-  # Shared board peripheral IC kexts (4; panel, touch, NFC & RT5514 intentionally omitted)
+  # Shared board peripheral IC kexts (5; panel, STMicro FTM5 touch & ST21NFC intentionally omitted)
   "NamiAmpCS35L41",
   "NamiHapticDRV2624",
   "NamiFPC",
   "NamiPMICQcom",
+  "NamiRT5514",
 ]

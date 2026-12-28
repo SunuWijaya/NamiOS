@@ -30,6 +30,8 @@
 #include "nami_startup.h"
 #include "nami_log.h"
 #include "nami_kpi.h"
+#include "nami_fdt.h"
+#include "nami_display.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -38,6 +40,7 @@ extern int hz;
 #else
 #include <errno.h>
 #include <limits.h>
+#include <stdio.h>
 #include <string.h>
 #endif
 
@@ -141,6 +144,639 @@ blk_be32(const uint8_t *p)
 {
 	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
 	       ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static inline void
+blk_put_le32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)v;
+	p[1] = (uint8_t)(v >> 8);
+	p[2] = (uint8_t)(v >> 16);
+	p[3] = (uint8_t)(v >> 24);
+}
+
+static inline void
+blk_put_le64(uint8_t *p, uint64_t v)
+{
+	blk_put_le32(p, (uint32_t)v);
+	blk_put_le32(p + 4, (uint32_t)(v >> 32));
+}
+
+/*
+ * Pure IEEE 802.3 CRC32 (reflected poly 0xEDB88320), matching UEFI GPT and zlib.crc32.
+ * Incremental: pass seed=0 for the first chunk, or the previous return value for subsequent chunks.
+ */
+uint32_t
+nami_blkdev_crc32(uint32_t seed, const void *buf, size_t len)
+{
+	const uint8_t *p = (const uint8_t *)buf;
+	uint32_t crc = ~seed;
+	for (size_t i = 0; i < len; i++) {
+		crc ^= (uint32_t)p[i];
+		for (unsigned bit = 0; bit < 8u; bit++) {
+			uint32_t mask = -(crc & 1u);
+			crc = (crc >> 1) ^ (0xEDB88320u & mask);
+		}
+	}
+	return ~crc;
+}
+
+static void
+gpt_set_reason(struct nami_gpt_slot_status *st, const char *reason)
+{
+	if (st == NULL || reason == NULL) {
+		return;
+	}
+	size_t n = strlen(reason);
+	if (n >= sizeof(st->err_reason)) {
+		n = sizeof(st->err_reason) - 1u;
+	}
+	memcpy(st->err_reason, reason, n);
+	st->err_reason[n] = '\0';
+}
+
+static uint32_t
+gpt_header_crc32(const uint8_t *hdr, uint32_t hdr_size)
+{
+	/* Compute CRC32 over hdr[0..hdr_size-1] with the 4-byte HeaderCRC32 field at +16 zeroed. */
+	static const uint8_t zeros[4] = { 0, 0, 0, 0 };
+	uint32_t crc = nami_blkdev_crc32(0u, hdr, 16u);
+	crc = nami_blkdev_crc32(crc, zeros, 4u);
+	if (hdr_size > 20u) {
+		crc = nami_blkdev_crc32(crc, hdr + 20u, hdr_size - 20u);
+	}
+	return crc;
+}
+
+static bool
+gpt_entry_name_equals(const uint8_t *e, const char *want)
+{
+	uint8_t type_or = 0;
+	for (unsigned b = 0; b < 16u; b++) {
+		type_or |= e[b];
+	}
+	if (type_or == 0) {
+		return false;
+	}
+	char name[37];
+	unsigned c;
+	for (c = 0; c < 36u; c++) {
+		uint16_t ch = (uint16_t)(e[56u + 2u * c] | ((uint16_t)e[57u + 2u * c] << 8));
+		if (ch == 0) {
+			break;
+		}
+		if (ch > 0x7fu) {
+			return false;
+		}
+		name[c] = (char)ch;
+	}
+	name[c] = '\0';
+	return strcmp(name, want) == 0;
+}
+
+bool
+nami_blkdev_bootreason_is_bootloader(const char *fdt_bootargs,
+    char *reason_out, size_t reason_cap)
+{
+	if (reason_out != NULL && reason_cap > 0) {
+		reason_out[0] = '\0';
+	}
+	if (fdt_bootargs == NULL) {
+		return false;
+	}
+	const char *key = "androidboot.bootreason=";
+	size_t key_len = strlen(key);
+	const char *p = fdt_bootargs;
+	const char *found = NULL;
+	while (*p != '\0') {
+		while (*p == ' ' || *p == '\t') {
+			p++;
+		}
+		if (*p == '\0') {
+			break;
+		}
+		const char *tok = p;
+		while (*p != '\0' && *p != ' ' && *p != '\t') {
+			p++;
+		}
+		size_t tok_len = (size_t)(p - tok);
+		if (tok_len > key_len && memcmp(tok, key, key_len) == 0) {
+			found = tok + key_len;
+			size_t vlen = tok_len - key_len;
+			if (reason_out != NULL && reason_cap > 0) {
+				size_t copy = vlen >= reason_cap ? reason_cap - 1u : vlen;
+				memcpy(reason_out, found, copy);
+				reason_out[copy] = '\0';
+			}
+			/* Check comma-separated tokens for "bootloader" or "fastboot". */
+			const char *s = found;
+			const char *end = found + vlen;
+			while (s < end) {
+				const char *c = s;
+				while (c < end && *c != ',') {
+					c++;
+				}
+				size_t slen = (size_t)(c - s);
+				if ((slen == 10u && memcmp(s, "bootloader", 10u) == 0) ||
+				    (slen == 8u && memcmp(s, "fastboot", 8u) == 0)) {
+					return true;
+				}
+				s = (c < end) ? (c + 1) : end;
+			}
+		}
+	}
+	return false;
+}
+
+bool
+nami_blkdev_bootargs_slot_successful(const char *fdt_bootargs, bool *known_out)
+{
+	if (known_out != NULL) {
+		*known_out = false;
+	}
+	if (fdt_bootargs == NULL) {
+		return false;
+	}
+	const char *key = "androidboot.slot_successful=";
+	size_t key_len = strlen(key);
+	const char *p = fdt_bootargs;
+	bool result = false;
+	while (*p != '\0') {
+		while (*p == ' ' || *p == '\t') {
+			p++;
+		}
+		if (*p == '\0') {
+			break;
+		}
+		const char *tok = p;
+		while (*p != '\0' && *p != ' ' && *p != '\t') {
+			p++;
+		}
+		size_t tok_len = (size_t)(p - tok);
+		if (tok_len > key_len && memcmp(tok, key, key_len) == 0) {
+			const char *val = tok + key_len;
+			size_t vlen = tok_len - key_len;
+			if ((vlen == 3u && memcmp(val, "yes", 3u) == 0) ||
+			    (vlen == 1u && val[0] == '1')) {
+				if (known_out != NULL) {
+					*known_out = true;
+				}
+				result = true;
+			} else if ((vlen == 2u && memcmp(val, "no", 2u) == 0) ||
+			    (vlen == 1u && val[0] == '0')) {
+				if (known_out != NULL) {
+					*known_out = true;
+				}
+				result = false;
+			}
+		}
+	}
+	return result;
+}
+
+enum nami_slot_auto_decision
+nami_blkdev_eval_auto_mark(int slot_mark_enabled, bool writable, bool has_write_gpt,
+    const char *fdt_bootargs, char *reason_out, size_t reason_cap)
+{
+	char br[64];
+	bool is_ram = nami_blkdev_bootreason_is_bootloader(fdt_bootargs, br, sizeof(br));
+	if (reason_out != NULL && reason_cap > 0) {
+		size_t n = strlen(br);
+		if (n >= reason_cap) {
+			n = reason_cap - 1u;
+		}
+		memcpy(reason_out, br, n);
+		reason_out[n] = '\0';
+	}
+	if (slot_mark_enabled == 0) {
+		return NAMI_SLOT_AUTO_DISABLED;
+	}
+	if (!writable || !has_write_gpt) {
+		return NAMI_SLOT_AUTO_READONLY;
+	}
+	if (fdt_bootargs == NULL || br[0] == '\0') {
+		return NAMI_SLOT_AUTO_NO_BOOTREASON;
+	}
+	if (is_ram) {
+		return NAMI_SLOT_AUTO_RAM_BOOT;
+	}
+	bool succ_known = false;
+	if (nami_blkdev_bootargs_slot_successful(fdt_bootargs, &succ_known) && succ_known) {
+		return NAMI_SLOT_AUTO_ALREADY_SUCCESSFUL;
+	}
+	return NAMI_SLOT_AUTO_ARM;
+}
+
+int
+nami_blkdev_inspect_boot_slots(const struct nami_blkdev_ops *ops, void *ctx,
+    const struct nami_blkdev_info *info, struct nami_gpt_slot_status *out,
+    void *scratch, size_t scratch_len)
+{
+	if (out != NULL) {
+		memset(out, 0, sizeof(*out));
+	}
+	if (ops == NULL || ops->read_blocks == NULL || info == NULL || out == NULL || scratch == NULL) {
+		gpt_set_reason(out, "invalid arguments");
+		return EINVAL;
+	}
+	uint32_t bs = info->block_size;
+	if (!nami_blkdev_valid_block_size(bs) || info->max_xfer_bytes < bs ||
+	    scratch_len < (size_t)bs * 4u) {
+		gpt_set_reason(out, "invalid block geometry or scratch too small");
+		return EINVAL;
+	}
+	out->block_size = bs;
+
+	uint8_t *pri_hdr = (uint8_t *)scratch;
+	uint8_t *bak_hdr = pri_hdr + bs;
+	uint8_t *blk_a   = bak_hdr + bs;
+	uint8_t *blk_b   = blk_a + bs;
+
+	/* 1. Read and validate Primary GPT Header (LBA 1). */
+	int err = ops->read_blocks(ctx, 1u, 1u, pri_hdr);
+	if (err != 0) {
+		gpt_set_reason(out, "failed reading primary GPT header");
+		return err;
+	}
+	struct nami_gpt_header_info ph;
+	err = nami_blkdev_parse_gpt_header(pri_hdr, bs, &ph);
+	if (err != 0) {
+		gpt_set_reason(out, "invalid primary GPT header");
+		return err;
+	}
+	uint32_t pri_hsz     = blk_le32(pri_hdr + 12);
+	uint32_t pri_hcrc    = blk_le32(pri_hdr + 16);
+	uint64_t pri_my_lba  = blk_le64(pri_hdr + 24);
+	uint64_t pri_alt_lba = blk_le64(pri_hdr + 32);
+	uint32_t pri_ecrc    = blk_le32(pri_hdr + 88);
+
+	out->pri_hdr_lba = pri_my_lba;
+	out->pri_ent_lba = ph.entry_lba;
+	out->bak_hdr_lba = pri_alt_lba;
+	out->nent = ph.nent;
+	out->esz = ph.esz;
+	out->pri_hdr_crc = pri_hcrc;
+	out->ent_crc = pri_ecrc;
+
+	if (pri_my_lba != 1u) {
+		gpt_set_reason(out, "primary header my_lba != 1");
+		return ENXIO;
+	}
+	uint64_t ent_bytes64 = (uint64_t)ph.nent * (uint64_t)ph.esz;
+	uint64_t ent_blocks64 = (ent_bytes64 + bs - 1u) / bs;
+	if (ent_blocks64 == 0 || ent_blocks64 > UINT32_MAX ||
+	    ph.entry_lba + ent_blocks64 > ph.first_usable_lba ||
+	    ph.last_usable_lba < ph.first_usable_lba ||
+	    pri_alt_lba <= ph.last_usable_lba ||
+	    pri_alt_lba <= ent_blocks64 ||
+	    (info->total_blocks != 0 && pri_alt_lba >= info->total_blocks)) {
+		gpt_set_reason(out, "invalid primary GPT LBA layout");
+		return ENXIO;
+	}
+	out->ent_blocks = (uint32_t)ent_blocks64;
+
+	if (gpt_header_crc32(pri_hdr, pri_hsz) != pri_hcrc) {
+		gpt_set_reason(out, "primary GPT header CRC mismatch");
+		return ENXIO;
+	}
+	out->pri_valid = true;
+
+	/* 2. Read and validate Backup GPT Header (LBA pri_alt_lba). */
+	err = ops->read_blocks(ctx, pri_alt_lba, 1u, bak_hdr);
+	if (err != 0) {
+		gpt_set_reason(out, "failed reading backup GPT header");
+		return err;
+	}
+	struct nami_gpt_header_info bh;
+	err = nami_blkdev_parse_gpt_header(bak_hdr, bs, &bh);
+	if (err != 0) {
+		gpt_set_reason(out, "invalid backup GPT header");
+		return err;
+	}
+	uint32_t bak_hsz     = blk_le32(bak_hdr + 12);
+	uint32_t bak_hcrc    = blk_le32(bak_hdr + 16);
+	uint64_t bak_my_lba  = blk_le64(bak_hdr + 24);
+	uint64_t bak_alt_lba = blk_le64(bak_hdr + 32);
+	uint32_t bak_ecrc    = blk_le32(bak_hdr + 88);
+
+	out->bak_hdr_crc = bak_hcrc;
+	out->bak_hdr_ent_lba_raw = bh.entry_lba;
+
+	if (gpt_header_crc32(bak_hdr, bak_hsz) != bak_hcrc) {
+		gpt_set_reason(out, "backup GPT header CRC mismatch");
+		return ENXIO;
+	}
+	if (bak_hsz != pri_hsz || bak_my_lba != pri_alt_lba || bak_alt_lba != 1u ||
+	    bh.first_usable_lba != ph.first_usable_lba ||
+	    bh.last_usable_lba != ph.last_usable_lba ||
+	    bh.nent != ph.nent || bh.esz != ph.esz || bak_ecrc != pri_ecrc ||
+	    memcmp(pri_hdr + 56u, bak_hdr + 56u, 16u) != 0) {
+		gpt_set_reason(out, "primary and backup GPT headers disagree");
+		return ENXIO;
+	}
+
+	/*
+	 * Locate physical backup entry array at (bak_my_lba - ent_blocks).
+	 * Standard UEFI sets bak_hdr.entry_lba == bak_my_lba - ent_blocks.
+	 * Qualcomm ABL (verified on Pixel 5 / SM7250) leaves bak_hdr.entry_lba == 2
+	 * (pri_hdr.entry_lba) while still keeping the backup entry array at
+	 * (bak_my_lba - ent_blocks). Accept only those two exact layouts.
+	 */
+	uint64_t bak_ent_lba = bak_my_lba - ent_blocks64;
+	if (bak_ent_lba <= bh.last_usable_lba || bak_ent_lba >= bak_my_lba) {
+		gpt_set_reason(out, "backup entry array overlaps usable area");
+		return ENXIO;
+	}
+	if (bh.entry_lba != bak_ent_lba && bh.entry_lba != ph.entry_lba) {
+		gpt_set_reason(out, "unexpected backup GPT entry_lba");
+		return ENXIO;
+	}
+	out->bak_ent_lba = bak_ent_lba;
+	out->bak_valid = true;
+
+	/* 3. Stream-compare Primary and Backup entry arrays, verify CRC32, scan boot_a/boot_b. */
+	uint32_t ents_per_blk = bs / ph.esz; /* bs >= 512 pow2, esz == 128 => exact */
+	uint32_t crc = 0u;
+	size_t rem_bytes = (size_t)ent_bytes64;
+	uint32_t ent_idx = 0;
+
+	for (uint32_t b = 0; b < out->ent_blocks; b++) {
+		err = ops->read_blocks(ctx, ph.entry_lba + b, 1u, blk_a);
+		if (err != 0) {
+			gpt_set_reason(out, "failed reading primary GPT entry block");
+			return err;
+		}
+		err = ops->read_blocks(ctx, bak_ent_lba + b, 1u, blk_b);
+		if (err != 0) {
+			gpt_set_reason(out, "failed reading backup GPT entry block");
+			return err;
+		}
+		if (memcmp(blk_a, blk_b, bs) != 0) {
+			gpt_set_reason(out, "primary and backup GPT entry arrays disagree");
+			return ENXIO;
+		}
+		size_t chunk_bytes = MIN(rem_bytes, (size_t)bs);
+		crc = nami_blkdev_crc32(crc, blk_a, chunk_bytes);
+		rem_bytes -= chunk_bytes;
+
+		for (uint32_t j = 0; j < ents_per_blk && ent_idx < ph.nent; j++, ent_idx++) {
+			const uint8_t *e = blk_a + (size_t)j * ph.esz;
+			if (gpt_entry_name_equals(e, "boot_a")) {
+				if (out->has_boot_a) {
+					gpt_set_reason(out, "duplicate boot_a GPT entry");
+					return ENXIO;
+				}
+				out->has_boot_a = true;
+				out->boot_a_idx = ent_idx;
+				out->boot_a_attrs = blk_le64(e + 48u);
+			} else if (gpt_entry_name_equals(e, "boot_b")) {
+				if (out->has_boot_b) {
+					gpt_set_reason(out, "duplicate boot_b GPT entry");
+					return ENXIO;
+				}
+				out->has_boot_b = true;
+				out->boot_b_idx = ent_idx;
+				out->boot_b_attrs = blk_le64(e + 48u);
+			}
+		}
+	}
+
+	if (crc != pri_ecrc) {
+		gpt_set_reason(out, "GPT entry-array CRC mismatch");
+		return ENXIO;
+	}
+	out->tables_match = true;
+
+	bool a_act = out->has_boot_a && ((out->boot_a_attrs & NAMI_GPT_ATTR_ACTIVE) != 0);
+	bool b_act = out->has_boot_b && ((out->boot_b_attrs & NAMI_GPT_ATTR_ACTIVE) != 0);
+	out->active_count = (a_act ? 1u : 0u) + (b_act ? 1u : 0u);
+	if (out->active_count == 1u) {
+		out->active_slot = a_act ? 'a' : 'b';
+	} else {
+		out->active_slot = '\0';
+	}
+	return 0;
+}
+
+static int
+gpt_verify_copy_on_disk(const struct nami_blkdev_ops *ops, void *ctx, uint32_t bs,
+    uint64_t hdr_lba, uint64_t ent_lba, uint32_t nent, uint32_t esz, uint32_t ent_blocks,
+    const uint8_t *want_hdr, uint32_t want_ent_crc, uint8_t *tmp_blk)
+{
+	int err = ops->read_blocks(ctx, hdr_lba, 1u, tmp_blk);
+	if (err != 0) {
+		return err;
+	}
+	if (memcmp(tmp_blk, want_hdr, bs) != 0) {
+		return EIO;
+	}
+	uint32_t hsz = blk_le32(tmp_blk + 12u);
+	if (gpt_header_crc32(tmp_blk, hsz) != blk_le32(tmp_blk + 16u)) {
+		return EIO;
+	}
+	uint32_t crc = 0u;
+	size_t rem_bytes = (size_t)nent * esz;
+	for (uint32_t b = 0; b < ent_blocks; b++) {
+		err = ops->read_blocks(ctx, ent_lba + b, 1u, tmp_blk);
+		if (err != 0) {
+			return err;
+		}
+		size_t chunk = MIN(rem_bytes, (size_t)bs);
+		crc = nami_blkdev_crc32(crc, tmp_blk, chunk);
+		rem_bytes -= chunk;
+	}
+	return (crc == want_ent_crc) ? 0 : EIO;
+}
+
+int
+nami_blkdev_mark_boot_slot_successful(const struct nami_blkdev_ops *ops, void *ctx,
+    const struct nami_blkdev_info *info, bool dry_run,
+    struct nami_gpt_slot_status *out, void *scratch, size_t scratch_len)
+{
+	int err = nami_blkdev_inspect_boot_slots(ops, ctx, info, out, scratch, scratch_len);
+	if (err != 0) {
+		return err;
+	}
+	out->dry_run = dry_run;
+
+	if (!out->has_boot_a && !out->has_boot_b) {
+		gpt_set_reason(out, "neither boot_a nor boot_b found in GPT");
+		return ENOENT;
+	}
+	if (out->active_count == 0) {
+		gpt_set_reason(out, "no active boot slot (bit 50 clear on both)");
+		return ENOENT;
+	}
+	if (out->active_count != 1u) {
+		gpt_set_reason(out, "multiple active boot slots (dual-active refused)");
+		return EINVAL;
+	}
+
+	uint32_t active_idx = (out->active_slot == 'a') ? out->boot_a_idx : out->boot_b_idx;
+	uint64_t old_attrs  = (out->active_slot == 'a') ? out->boot_a_attrs : out->boot_b_attrs;
+	out->old_attrs = old_attrs;
+
+	if ((old_attrs & NAMI_GPT_ATTR_UNBOOTABLE) != 0) {
+		gpt_set_reason(out, "active boot slot has unbootable bit set (refused)");
+		return EPERM;
+	}
+	if ((old_attrs & NAMI_GPT_ATTR_SUCCESSFUL) != 0) {
+		out->already_marked = true;
+		out->new_attrs = old_attrs;
+		out->new_ent_crc = out->ent_crc;
+		out->new_pri_hdr_crc = out->pri_hdr_crc;
+		out->new_bak_hdr_crc = out->bak_hdr_crc;
+		return 0;
+	}
+
+	uint64_t new_attrs = (old_attrs | NAMI_GPT_ATTR_SUCCESSFUL) & ~NAMI_GPT_ATTR_UNBOOTABLE;
+	uint64_t old_tries = (old_attrs & NAMI_GPT_ATTR_TRIES_MASK) >> NAMI_GPT_ATTR_TRIES_SHIFT;
+	if (old_tries < NAMI_GPT_SLOT_MARK_MIN_TRIES) {
+		new_attrs = (new_attrs & ~NAMI_GPT_ATTR_TRIES_MASK) |
+		    ((uint64_t)NAMI_GPT_SLOT_MARK_MIN_TRIES << NAMI_GPT_ATTR_TRIES_SHIFT);
+	}
+	out->new_attrs = new_attrs;
+
+	uint32_t bs = info->block_size;
+	uint8_t *pri_hdr = (uint8_t *)scratch;
+	uint8_t *bak_hdr = pri_hdr + bs;
+	uint8_t *blk_a   = bak_hdr + bs;
+	uint8_t *mod_blk = blk_a + bs;
+
+	uint32_t ents_per_blk = bs / out->esz;
+	uint32_t mod_blk_idx  = active_idx / ents_per_blk;
+	uint32_t mod_ent_off  = (active_idx % ents_per_blk) * out->esz;
+
+	/* Recompute entry-array CRC with ONLY the 8 attribute bytes of active boot_X changed. */
+	uint32_t new_ent_crc = 0u;
+	size_t rem_bytes = (size_t)out->nent * out->esz;
+	for (uint32_t b = 0; b < out->ent_blocks; b++) {
+		err = ops->read_blocks(ctx, out->pri_ent_lba + b, 1u, blk_a);
+		if (err != 0) {
+			gpt_set_reason(out, "failed re-reading entry block for CRC");
+			return err;
+		}
+		if (b == mod_blk_idx) {
+			/* Re-verify the exact old_attrs before patching. */
+			if (blk_le64(blk_a + mod_ent_off + 48u) != old_attrs) {
+				gpt_set_reason(out, "entry attributes changed concurrently");
+				return EIO;
+			}
+			blk_put_le64(blk_a + mod_ent_off + 48u, new_attrs);
+			memcpy(mod_blk, blk_a, bs);
+		}
+		size_t chunk = MIN(rem_bytes, (size_t)bs);
+		new_ent_crc = nami_blkdev_crc32(new_ent_crc, blk_a, chunk);
+		rem_bytes -= chunk;
+	}
+
+	uint32_t hsz = blk_le32(pri_hdr + 12u);
+	blk_put_le32(pri_hdr + 88u, new_ent_crc);
+	uint32_t new_pri_hcrc = gpt_header_crc32(pri_hdr, hsz);
+	blk_put_le32(pri_hdr + 16u, new_pri_hcrc);
+
+	/* Backup header: update ONLY ent_crc and hdr_crc (preserving bak_hdr.ent_lba intact). */
+	blk_put_le32(bak_hdr + 88u, new_ent_crc);
+	uint32_t new_bak_hcrc = gpt_header_crc32(bak_hdr, hsz);
+	blk_put_le32(bak_hdr + 16u, new_bak_hcrc);
+
+	out->new_ent_crc = new_ent_crc;
+	out->new_pri_hdr_crc = new_pri_hcrc;
+	out->new_bak_hdr_crc = new_bak_hcrc;
+
+	if (dry_run) {
+		return 0;
+	}
+	if (ops->write_gpt_block == NULL) {
+		gpt_set_reason(out, "backend does not support narrow GPT block writes");
+		return ENOTSUP;
+	}
+
+	/*
+	 * Copy 1: Update Backup GPT first (entry block -> flush -> read-back verify ->
+	 * backup header -> flush -> read-back & full backup CRC verify).
+	 * Primary GPT remains 100% untouched if anything fails or power is lost here.
+	 */
+	err = ops->write_gpt_block(ctx, out->bak_ent_lba + mod_blk_idx, mod_blk, bs);
+	if (err != 0) {
+		gpt_set_reason(out, "failed writing backup GPT entry block");
+		return err;
+	}
+	if (ops->flush != NULL) {
+		err = ops->flush(ctx);
+		if (err != 0) {
+			gpt_set_reason(out, "failed flushing backup GPT entry block");
+			return err;
+		}
+	}
+	err = ops->read_blocks(ctx, out->bak_ent_lba + mod_blk_idx, 1u, blk_a);
+	if (err != 0 || memcmp(blk_a, mod_blk, bs) != 0) {
+		gpt_set_reason(out, "backup GPT entry block read-back mismatch");
+		return err != 0 ? err : EIO;
+	}
+
+	err = ops->write_gpt_block(ctx, out->bak_hdr_lba, bak_hdr, bs);
+	if (err != 0) {
+		gpt_set_reason(out, "failed writing backup GPT header");
+		return err;
+	}
+	if (ops->flush != NULL) {
+		err = ops->flush(ctx);
+		if (err != 0) {
+			gpt_set_reason(out, "failed flushing backup GPT header");
+			return err;
+		}
+	}
+	err = gpt_verify_copy_on_disk(ops, ctx, bs, out->bak_hdr_lba, out->bak_ent_lba,
+	    out->nent, out->esz, out->ent_blocks, bak_hdr, new_ent_crc, blk_a);
+	if (err != 0) {
+		gpt_set_reason(out, "backup GPT verification failed; primary GPT untouched");
+		return err;
+	}
+	out->wrote_backup = true;
+
+	/*
+	 * Copy 2: Update Primary GPT ONLY after Backup GPT verified cleanly.
+	 * If power is lost during Primary update, Backup GPT is already valid on disk.
+	 */
+	err = ops->write_gpt_block(ctx, out->pri_ent_lba + mod_blk_idx, mod_blk, bs);
+	if (err != 0) {
+		gpt_set_reason(out, "failed writing primary GPT entry block");
+		return err;
+	}
+	if (ops->flush != NULL) {
+		err = ops->flush(ctx);
+		if (err != 0) {
+			gpt_set_reason(out, "failed flushing primary GPT entry block");
+			return err;
+		}
+	}
+	err = ops->read_blocks(ctx, out->pri_ent_lba + mod_blk_idx, 1u, blk_a);
+	if (err != 0 || memcmp(blk_a, mod_blk, bs) != 0) {
+		gpt_set_reason(out, "primary GPT entry block read-back mismatch");
+		return err != 0 ? err : EIO;
+	}
+
+	err = ops->write_gpt_block(ctx, out->pri_hdr_lba, pri_hdr, bs);
+	if (err != 0) {
+		gpt_set_reason(out, "failed writing primary GPT header");
+		return err;
+	}
+	if (ops->flush != NULL) {
+		err = ops->flush(ctx);
+		if (err != 0) {
+			gpt_set_reason(out, "failed flushing primary GPT header");
+			return err;
+		}
+	}
+	err = gpt_verify_copy_on_disk(ops, ctx, bs, out->pri_hdr_lba, out->pri_ent_lba,
+	    out->nent, out->esz, out->ent_blocks, pri_hdr, new_ent_crc, blk_a);
+	if (err != 0) {
+		gpt_set_reason(out, "primary GPT verification failed after write");
+		return err;
+	}
+	out->wrote_primary = true;
+	return 0;
 }
 
 uint64_t
@@ -658,6 +1294,318 @@ sysctl_nami_storage_info SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_nami_storage, OID_AUTO, info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nami_storage_info, "A", "Active NamiOS root block device geometry and status");
+
+/*
+ * KRN-22: Narrow GPT boot-slot inspection & post-boot auto-marking (Step 5).
+ *   nami.storage.slot_mark         (RW int, root-only, default 1; boot-arg nami_slot_mark=0|1):
+ *       0 = OFF (refuse all GPT writes & auto-mark), 1 = enabled (default; auto-marks ONLY
+ *       non-RAM flashed slot boots with androidboot.slot_successful=no, after first frame + delay)
+ *   nami.storage.slot_mark_delay_s (RW int, root-only, default 60; boot-arg nami_slot_mark_delay):
+ *       seconds of stable uptime required after the first presented display frame (5..600)
+ *   nami.storage.slot_info         (RD str): read-only live GPT + FDT bootreason + auto-mark status
+ *   nami.storage.slot_mark_now     (RW int, root-only): 2 = read-only dry-run; 1 = write (requires slot_mark==1)
+ */
+static int nami_storage_slot_mark = 1; /* 1 = enabled (fail-closed on RAM boots); nami_slot_mark=0 disables */
+static uint32_t nami_storage_slot_mark_delay_s = 60u;
+static int nami_slot_auto_chan;
+static char nami_slot_auto_state[96] = "init";
+
+static void
+nami_blkdev_format_slot_info(char *buf, size_t cap, const struct nami_gpt_slot_status *st,
+    int inspect_err, const char *bootreason, bool is_ram_boot)
+{
+	uint64_t a = st->boot_a_attrs, b = st->boot_b_attrs;
+	snprintf(buf, cap,
+	    "mark=%d delay=%us auto=%s err=%d(%s) lun=%u bs=%u nent=%u pri_ok=%d bak_ok=%d match=%d "
+	    "pri_crc=0x%08x bak_crc=0x%08x ent_crc=0x%08x bak_ent=%llu(raw=%llu) "
+	    "active=%c(n=%u) "
+	    "boot_a=%s(0x%04llx:p%llu,a%llu,t%llu,s%llu,u%llu) "
+	    "boot_b=%s(0x%04llx:p%llu,a%llu,t%llu,s%llu,u%llu) "
+	    "bootreason=%s ram_boot=%d frames=%llu",
+	    nami_storage_slot_mark, nami_storage_slot_mark_delay_s, nami_slot_auto_state,
+	    inspect_err,
+	    st->err_reason[0] ? st->err_reason : "ok",
+	    nb.info.lun, st->block_size, st->nent,
+	    st->pri_valid ? 1 : 0, st->bak_valid ? 1 : 0, st->tables_match ? 1 : 0,
+	    st->pri_hdr_crc, st->bak_hdr_crc, st->ent_crc,
+	    (unsigned long long)st->bak_ent_lba, (unsigned long long)st->bak_hdr_ent_lba_raw,
+	    st->active_slot ? st->active_slot : '?', st->active_count,
+	    st->has_boot_a ? "yes" : "no", (unsigned long long)(a >> 48),
+	    (unsigned long long)((a & NAMI_GPT_ATTR_PRIO_MASK) >> NAMI_GPT_ATTR_PRIO_SHIFT),
+	    (unsigned long long)((a & NAMI_GPT_ATTR_ACTIVE) ? 1u : 0u),
+	    (unsigned long long)((a & NAMI_GPT_ATTR_TRIES_MASK) >> NAMI_GPT_ATTR_TRIES_SHIFT),
+	    (unsigned long long)((a & NAMI_GPT_ATTR_SUCCESSFUL) ? 1u : 0u),
+	    (unsigned long long)((a & NAMI_GPT_ATTR_UNBOOTABLE) ? 1u : 0u),
+	    st->has_boot_b ? "yes" : "no", (unsigned long long)(b >> 48),
+	    (unsigned long long)((b & NAMI_GPT_ATTR_PRIO_MASK) >> NAMI_GPT_ATTR_PRIO_SHIFT),
+	    (unsigned long long)((b & NAMI_GPT_ATTR_ACTIVE) ? 1u : 0u),
+	    (unsigned long long)((b & NAMI_GPT_ATTR_TRIES_MASK) >> NAMI_GPT_ATTR_TRIES_SHIFT),
+	    (unsigned long long)((b & NAMI_GPT_ATTR_SUCCESSFUL) ? 1u : 0u),
+	    (unsigned long long)((b & NAMI_GPT_ATTR_UNBOOTABLE) ? 1u : 0u),
+	    (bootreason != NULL && bootreason[0] != '\0') ? bootreason : "unknown",
+	    is_ram_boot ? 1 : 0,
+	    (unsigned long long)nami_display_frame_count());
+}
+
+static const char *
+nami_blkdev_fdt_bootargs(void)
+{
+	if (!nami_fdt_available()) {
+		return NULL;
+	}
+	nami_fdt_node_t chosen = nami_fdt_find_path("/chosen");
+	if (chosen < 0) {
+		return NULL;
+	}
+	return nami_fdt_get_string(chosen, "bootargs");
+}
+
+static bool
+nami_blkdev_query_fdt_bootreason(char *reason_out, size_t reason_cap)
+{
+	return nami_blkdev_bootreason_is_bootloader(nami_blkdev_fdt_bootargs(),
+	    reason_out, reason_cap);
+}
+
+static int
+nami_blkdev_run_slot_op(bool do_mark, bool dry_run, struct nami_gpt_slot_status *st_out)
+{
+	if (!nb.ready || nb.ops == NULL) {
+		memset(st_out, 0, sizeof(*st_out));
+		gpt_set_reason(st_out, "block device not ready");
+		return ENXIO;
+	}
+	size_t scratch_sz = (size_t)nb.info.block_size * 4u;
+	uint8_t *scratch = kalloc_data(scratch_sz, Z_WAITOK);
+	if (scratch == NULL) {
+		memset(st_out, 0, sizeof(*st_out));
+		gpt_set_reason(st_out, "out of memory");
+		return ENOMEM;
+	}
+	lck_mtx_lock(&nami_blkdev_lock);
+	int err;
+	if (do_mark) {
+		err = nami_blkdev_mark_boot_slot_successful(nb.ops, nb.ctx, &nb.info, dry_run,
+		    st_out, scratch, scratch_sz);
+	} else {
+		err = nami_blkdev_inspect_boot_slots(nb.ops, nb.ctx, &nb.info,
+		    st_out, scratch, scratch_sz);
+	}
+	lck_mtx_unlock(&nami_blkdev_lock);
+	kfree_data(scratch, scratch_sz);
+	return err;
+}
+
+static int
+sysctl_nami_storage_slot_mark SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int value = 0, changed = 0;
+	int error = nami_kpi_sysctl_io_number(req, nami_storage_slot_mark, sizeof(value), &value, &changed);
+	if (error || !changed) {
+		return error;
+	}
+	if (proc_suser(req->p) != 0) {
+		return EPERM;
+	}
+	if (value < 0 || value > 1) {
+		return EINVAL;
+	}
+	nami_storage_slot_mark = value;
+	printf("NAMI GPT: nami.storage.slot_mark=%d (%s)\n", value,
+	    value ? "enabled" : "off");
+	return 0;
+}
+SYSCTL_PROC(_nami_storage, OID_AUTO, slot_mark, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_storage_slot_mark, "I",
+    "KRN-22: GPT boot-slot mark enable: 0 off, 1 enabled (default; auto-marks slot boots only)");
+
+static int
+sysctl_nami_storage_slot_mark_delay SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int value = 0, changed = 0;
+	int error = nami_kpi_sysctl_io_number(req, (int)nami_storage_slot_mark_delay_s,
+	    sizeof(value), &value, &changed);
+	if (error || !changed) {
+		return error;
+	}
+	if (proc_suser(req->p) != 0) {
+		return EPERM;
+	}
+	if (value < 5 || value > 600) {
+		return EINVAL;
+	}
+	nami_storage_slot_mark_delay_s = (uint32_t)value;
+	return 0;
+}
+SYSCTL_PROC(_nami_storage, OID_AUTO, slot_mark_delay_s, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_storage_slot_mark_delay, "I",
+    "KRN-22: seconds after first presented display frame before auto-marking boot slot successful");
+
+static int
+sysctl_nami_storage_slot_info SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	struct nami_gpt_slot_status st;
+	int err = nami_blkdev_run_slot_op(false, true, &st);
+	char reason[48];
+	bool is_ram = nami_blkdev_query_fdt_bootreason(reason, sizeof(reason));
+	char s[512];
+	nami_blkdev_format_slot_info(s, sizeof(s), &st, err, reason, is_ram);
+	return SYSCTL_OUT(req, s, strlen(s) + 1u);
+}
+SYSCTL_PROC(_nami_storage, OID_AUTO, slot_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_storage_slot_info, "A",
+    "KRN-22: Read-only GPT boot_a/boot_b inspection, CRCs, and FDT bootreason");
+
+static int
+sysctl_nami_storage_slot_mark_now SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int value = 0, changed = 0;
+	int error = nami_kpi_sysctl_io_number(req, 0, sizeof(value), &value, &changed);
+	if (error || !changed) {
+		return error;
+	}
+	if (proc_suser(req->p) != 0) {
+		return EPERM;
+	}
+	if (value != 1 && value != 2) {
+		return EINVAL;
+	}
+	bool dry_run = (value == 2);
+	if (!dry_run && nami_storage_slot_mark == 0) {
+		printf("NAMI GPT: refusing slot_mark_now=1 while nami.storage.slot_mark=0\n");
+		return EPERM;
+	}
+	struct nami_gpt_slot_status st;
+	int err = nami_blkdev_run_slot_op(true, dry_run, &st);
+	if (err == 0) {
+		printf("NAMI GPT: %s slot boot_%c: attrs 0x%016llx -> 0x%016llx "
+		    "(already=%d bak=%d pri=%d ent_crc=0x%08x pri_crc=0x%08x bak_crc=0x%08x)\n",
+		    dry_run ? "dry-run" : "marked",
+		    st.active_slot ? st.active_slot : '?',
+		    (unsigned long long)st.old_attrs, (unsigned long long)st.new_attrs,
+		    st.already_marked ? 1 : 0, st.wrote_backup ? 1 : 0, st.wrote_primary ? 1 : 0,
+		    st.new_ent_crc, st.new_pri_hdr_crc, st.new_bak_hdr_crc);
+	} else {
+		printf("NAMI GPT: %s FAILED (err=%d: %s)\n",
+		    dry_run ? "dry-run" : "mark", err,
+		    st.err_reason[0] ? st.err_reason : "unknown");
+	}
+	return err;
+}
+SYSCTL_PROC(_nami_storage, OID_AUTO, slot_mark_now, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_storage_slot_mark_now, "I",
+    "KRN-22: write 2 = read-only dry-run; write 1 = mark active boot slot successful (requires slot_mark=1)");
+
+/*
+ * KRN-22 Step 5: One-shot post-boot stability worker.
+ * Marks the active boot slot successful ONLY on real flashed slot boots (never on
+ * fastboot RAM boots or missing FDT bootreason), and ONLY after iOS has presented
+ * at least one display frame and stayed up cleanly for `nami_storage_slot_mark_delay_s`
+ * seconds (default 60 s).
+ */
+static void
+nami_blk_slot_auto_thread(__unused void *arg, __unused wait_result_t wr)
+{
+	thread_set_thread_name(current_thread(), "nami_slot_mark");
+	const char *fdt_ba = nami_blkdev_fdt_bootargs();
+	char reason[64];
+	enum nami_slot_auto_decision dec = nami_blkdev_eval_auto_mark(
+	    nami_storage_slot_mark, nb.part.writable,
+	    nb.ops != NULL && nb.ops->write_gpt_block != NULL,
+	    fdt_ba, reason, sizeof(reason));
+
+	switch (dec) {
+	case NAMI_SLOT_AUTO_DISABLED:
+		strlcpy(nami_slot_auto_state, "skipped:disabled", sizeof(nami_slot_auto_state));
+		printf("NAMI GPT: auto-mark skipped (nami.storage.slot_mark=0)\n");
+		return;
+	case NAMI_SLOT_AUTO_READONLY:
+		strlcpy(nami_slot_auto_state, "skipped:readonly", sizeof(nami_slot_auto_state));
+		printf("NAMI GPT: auto-mark skipped (storage read-only or no GPT writer)\n");
+		return;
+	case NAMI_SLOT_AUTO_NO_BOOTREASON:
+		strlcpy(nami_slot_auto_state, "skipped:no-bootreason", sizeof(nami_slot_auto_state));
+		printf("NAMI GPT: auto-mark skipped (no FDT androidboot.bootreason; fail-closed)\n");
+		return;
+	case NAMI_SLOT_AUTO_RAM_BOOT:
+		snprintf(nami_slot_auto_state, sizeof(nami_slot_auto_state),
+		    "skipped:ram-boot(%s)", reason);
+		printf("NAMI GPT: auto-mark skipped (RAM/bootloader boot: androidboot.bootreason=%s)\n",
+		    reason);
+		return;
+	case NAMI_SLOT_AUTO_ALREADY_SUCCESSFUL:
+		strlcpy(nami_slot_auto_state, "skipped:already-successful", sizeof(nami_slot_auto_state));
+		printf("NAMI GPT: auto-mark skipped (ABL already reported androidboot.slot_successful=yes)\n");
+		return;
+	case NAMI_SLOT_AUTO_ARM:
+		break;
+	}
+
+	snprintf(nami_slot_auto_state, sizeof(nami_slot_auto_state),
+	    "waiting-frame(br=%s)", reason);
+	printf("NAMI GPT: auto-mark armed (bootreason=%s; waiting for first frame + %u s)\n",
+	    reason, nami_storage_slot_mark_delay_s);
+
+	/* Phase 1: wait for first presented iOS display frame. */
+	while (nami_display_frame_count() == 0) {
+		if (nami_storage_slot_mark == 0) {
+			strlcpy(nami_slot_auto_state, "cancelled:disabled", sizeof(nami_slot_auto_state));
+			printf("NAMI GPT: auto-mark cancelled while waiting for first frame (slot_mark=0)\n");
+			return;
+		}
+		(void)tsleep(&nami_slot_auto_chan, PZERO, "namislotf", hz);
+	}
+
+	uint64_t t_frame_ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &t_frame_ns);
+	uint32_t delay_s = nami_storage_slot_mark_delay_s;
+	snprintf(nami_slot_auto_state, sizeof(nami_slot_auto_state),
+	    "waiting-stable(%us)", delay_s);
+	printf("NAMI GPT: first frame seen at %llu.%03llu s (frames=%llu); waiting %u s before marking\n",
+	    (unsigned long long)(t_frame_ns / NSEC_PER_SEC),
+	    (unsigned long long)((t_frame_ns % NSEC_PER_SEC) / NSEC_PER_MSEC),
+	    (unsigned long long)nami_display_frame_count(), delay_s);
+
+	/* Phase 2: wait for stable post-first-frame uptime. */
+	for (;;) {
+		if (nami_storage_slot_mark == 0) {
+			strlcpy(nami_slot_auto_state, "cancelled:disabled", sizeof(nami_slot_auto_state));
+			printf("NAMI GPT: auto-mark cancelled during stability window (slot_mark=0)\n");
+			return;
+		}
+		uint64_t now_ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+		uint64_t need_ns = (uint64_t)nami_storage_slot_mark_delay_s * NSEC_PER_SEC;
+		if (now_ns >= t_frame_ns && (now_ns - t_frame_ns) >= need_ns) {
+			break;
+		}
+		(void)tsleep(&nami_slot_auto_chan, PZERO, "namislots", hz);
+	}
+
+	/* Phase 3: one-shot mark active boot slot successful. */
+	struct nami_gpt_slot_status st;
+	int err = nami_blkdev_run_slot_op(true, false, &st);
+	if (err == 0) {
+		snprintf(nami_slot_auto_state, sizeof(nami_slot_auto_state),
+		    st.already_marked ? "done:already-marked(boot_%c)" : "done:marked(boot_%c)",
+		    st.active_slot ? st.active_slot : '?');
+		printf("NAMI GPT: auto-marked slot boot_%c: attrs 0x%016llx -> 0x%016llx "
+		    "(already=%d bak=%d pri=%d ent_crc=0x%08x pri_crc=0x%08x bak_crc=0x%08x)\n",
+		    st.active_slot ? st.active_slot : '?',
+		    (unsigned long long)st.old_attrs, (unsigned long long)st.new_attrs,
+		    st.already_marked ? 1 : 0, st.wrote_backup ? 1 : 0, st.wrote_primary ? 1 : 0,
+		    st.new_ent_crc, st.new_pri_hdr_crc, st.new_bak_hdr_crc);
+	} else {
+		snprintf(nami_slot_auto_state, sizeof(nami_slot_auto_state),
+		    "failed:err=%d", err);
+		printf("NAMI GPT: auto-mark FAILED (err=%d: %s)\n",
+		    err, st.err_reason[0] ? st.err_reason : "unknown");
+	}
+}
 
 static void
 nami_blkdev_log_guard_violation(uint64_t lba, uint32_t count, enum nami_blkdev_writer who,
@@ -1251,7 +2199,10 @@ nami_blk_log_thread(__unused void *arg, __unused wait_result_t wr)
 				.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
 				.version = 1, .size = SWEET_LOG_SIZE, .total = total, .seq = ++seq,
 			};
-			strlcpy(h.uuid, nami_kpi_kernel_uuid_string(), sizeof(h.uuid));
+			{
+				extern char kernel_uuid_string[];
+				strlcpy(h.uuid, kernel_uuid_string, sizeof(h.uuid));
+			}
 			bzero(io_buf, hdr_blks * bs);
 			memcpy(io_buf, &h, sizeof(h));
 			error = nami_blkdev_write_guarded(base, hdr_blks, io_buf,
@@ -1329,7 +2280,10 @@ nami_blk_crash_flush(const char *reason)
 	h.seq = ++sweet_crash_seq;
 	absolutetime_to_nanoseconds(mach_absolute_time(), &h.uptime_ns);
 	strlcpy(h.reason, reason ? reason : "unknown", sizeof(h.reason));
-	strlcpy(h.uuid, nami_kpi_kernel_uuid_string(), sizeof(h.uuid));
+	{
+		extern char kernel_uuid_string[];
+		strlcpy(h.uuid, kernel_uuid_string, sizeof(h.uuid));
+	}
 	memcpy(sweet_crash_stage, &h, sizeof(h));
 
 	uint64_t lba = nami_blk_crash_lba();
@@ -1573,6 +2527,30 @@ nami_blkdev_attach_root(const char *rd_name)
 		    nami_blkdev_guard, (unsigned long long)nb.part.vol_blocks,
 		    (unsigned long long)nb.part.nblocks,
 		    (unsigned long long)nami_blkdev_tail_blocks(nb.part.block_size));
+
+		{
+			uint32_t sm = 1u;
+			if (PE_parse_boot_argn("nami_slot_mark", &sm, sizeof(sm))) {
+				nami_storage_slot_mark = (sm != 0) ? 1 : 0;
+			}
+			uint32_t delay_arg = 0;
+			if (PE_parse_boot_argn("nami_slot_mark_delay", &delay_arg, sizeof(delay_arg)) &&
+			    delay_arg >= 5u && delay_arg <= 600u) {
+				nami_storage_slot_mark_delay_s = delay_arg;
+			}
+			struct nami_gpt_slot_status st;
+			int serr = nami_blkdev_run_slot_op(false, true, &st);
+			char reason[48];
+			bool is_ram = nami_blkdev_query_fdt_bootreason(reason, sizeof(reason));
+			char info_line[512];
+			nami_blkdev_format_slot_info(info_line, sizeof(info_line), &st, serr, reason, is_ram);
+			printf("NAMI GPT: %s\n", info_line);
+
+			thread_t slot_th;
+			if (kernel_thread_start(nami_blk_slot_auto_thread, NULL, &slot_th) == KERN_SUCCESS) {
+				thread_deallocate(slot_th);
+			}
+		}
 
 		nami_blk_log_start();
 		nami_startup_run();

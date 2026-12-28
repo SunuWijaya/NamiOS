@@ -58,6 +58,8 @@ extern "C" {
 #include <sys/proc.h>
 #include <sys/errno.h>
 #include <kern/clock.h>
+#include <kern/startup.h>
+#include "nami_surface.h"
 #include <pexpert/pexpert.h>
 
 __BEGIN_DECLS
@@ -252,7 +254,24 @@ sweet_surface_ubwc_boot(void)
 uint64_t
 sweet_surface_scan_len(void)
 {
-	return sweet_surface_ubwc_boot() != 0 ? SWEET_SCAN_SLOT_LEN_UBWC : SWEET_SCAN_SLOT_LEN;
+	struct nami_display_caps dcaps;
+	uint64_t base_len = sweet_surface_ubwc_boot() != 0 ? SWEET_SCAN_SLOT_LEN_UBWC : SWEET_SCAN_SLOT_LEN;
+	if (nami_display_caps_get(&dcaps)) {
+		if (dcaps.scanout_slot_len != 0) {
+			return (dcaps.scanout_slot_len + 0x3fffULL) & ~0x3fffULL;
+		}
+		/* Auto-size for high-resolution (e.g. QHD+ 1440x3120) displays + 128 KiB modifier metadata headroom. */
+		uint64_t pw = dcaps.panel_width > dcaps.logical_width ? dcaps.panel_width : dcaps.logical_width;
+		uint64_t ph = dcaps.panel_height > dcaps.logical_height ? dcaps.panel_height : dcaps.logical_height;
+		if (pw > 0 && ph > 0) {
+			uint64_t row = (pw * 4ULL + 255ULL) & ~255ULL;
+			uint64_t need = (row * ((ph + 15ULL) & ~15ULL) + 0x20000ULL + 0x3fffULL) & ~0x3fffULL;
+			if (need > base_len) {
+				return need;
+			}
+		}
+	}
+	return base_len;
 }
 
 /*
@@ -333,34 +352,47 @@ sweet_scan_release(NamiSurface *s)
 }
 
 /*
- * The slot's memory, made on first use: the carve-out (slot 0) or, 0979, the GPU pool: HLOS RAM below 4 GB that XNU
- * does not manage (0xc4000000.., sweet_gpu.c gpool_ranges). r36a asked XNU for contiguous RAM below 4 GB and got
- * none: on redfin XNU's RAM starts at 4 GB (mkadt.py --highmem), and SRC0_ADDR is 32 bits with the MDP's SMMU bank
- * not translating. Pool memory is unmanaged like the carve-out: mapped write-combined, no cache maintenance.
+ * The slot's memory, made on first use: optional bootloader carve-out (slot 0,
+ * advertised via nami_display_caps.scanout_carve_pa) or GPU/DMA pool RAM.
+ * Physical address ceiling (scanout_max_pa) is driven by nami_display_caps so
+ * 32-bit bypass DPUs (e.g. SM7250 MDP) enforce <4 GiB while IOMMU-backed DPUs
+ * (Exynos/Tensor/MediaTek) allow arbitrary 64-bit DMA addresses (SYS-44).
  */
 static bool
 sweet_scan_make_locked(uint32_t n)
 {
-	uint64_t pa = 0;
-	if (n == 0) {
-		if (!nami_soc_pa(NAMI_PA_MDSS_CARVE, &pa)) {
-			IOLog("SWEET SURF: missing mdss_carve board address\n");
-			return false;
+	struct nami_display_caps dcaps;
+	bool has_dcaps = nami_display_caps_get(&dcaps);
+	uint64_t len = sweet_surface_scan_len();
+	uint64_t max_pa = 0;
+	uint64_t carve_pa = 0;
+	if (has_dcaps) {
+		max_pa = dcaps.scanout_max_pa;
+		carve_pa = dcaps.scanout_carve_pa;
+	} else {
+		/* Legacy fallback before DPU registers caps: honor board mdss_carve if present. */
+		if (nami_board_prop_u64("mdss_carve", &carve_pa) && carve_pa != 0) {
+			max_pa = (1ULL << 32);
 		}
 	}
-	if (n != 0) {
+
+	uint64_t pa = 0;
+	bool use_carve = (n == 0 && carve_pa != 0);
+	if (use_carve) {
+		pa = carve_pa;
+	} else {
 		if (sweet_scan_ram_failed) {
 			return false;
 		}
-		pa = 0;
-		if (nami_gpu_pool_alloc(sweet_surface_scan_len(), &pa) != 0 || pa == 0 || pa + sweet_surface_scan_len() > (1ULL << 32)) {
-			IOLog("SWEET SURF: scanout slot %u: no %#llx bytes in the GPU pool below 4 GB (%#llx): no more RAM slots\n", n,
-			    sweet_surface_scan_len(), pa);
-			sweet_scan_ram_failed = true;   /* (a pool block above 4 GB would leak: the ranges are all below) */
+		if (nami_gpu_pool_alloc(len, &pa) != 0 || pa == 0 ||
+		    (max_pa != 0 && pa + len > max_pa)) {
+			IOLog("SWEET SURF: scanout slot %u: no %#llx bytes in GPU pool (pa=%#llx max_pa=%#llx): no more RAM slots\n",
+			    n, len, pa, max_pa);
+			sweet_scan_ram_failed = true;
 			return false;
 		}
 	}
-	sweet_scan_slot[n].md = IOMemoryDescriptor::withPhysicalAddress(pa, sweet_surface_scan_len(), kIODirectionInOut);
+	sweet_scan_slot[n].md = IOMemoryDescriptor::withPhysicalAddress(pa, len, kIODirectionInOut);
 	sweet_scan_slot[n].pa = pa;
 	return sweet_scan_slot[n].md != NULL;
 }
@@ -448,7 +480,12 @@ sweet_scan_claim(NamiSurface *s)
 	    s->elementHeight != 1) {
 		return "not one-plane BGRA";
 	}
-	if (s->offset != 0 || (s->bytesPerRow & 63) != 0 || s->bytesPerRow > 0xffff || s->allocSize > sweet_surface_scan_len()) {
+	struct nami_display_caps dcaps;
+	uint32_t row_align = 64u;
+	if (nami_display_caps_get(&dcaps) && dcaps.scanout_align != 0) {
+		row_align = dcaps.scanout_align;
+	}
+	if (s->offset != 0 || (s->bytesPerRow % row_align) != 0 || s->bytesPerRow > 0xffff || s->allocSize > sweet_surface_scan_len()) {
 		return "offset, rows or size";
 	}
 	proc_selfname(name, sizeof(name));
@@ -1912,6 +1949,7 @@ sweet_surface_set_purgeable(NamiSurface *s, uint32_t newState, uint32_t *oldStat
 			s->pa0 = 0;
 			s->cohWriteFence[0] = 0;
 			s->cohWriteFence[1] = 0;
+			__atomic_store_n(&s->cohDirtyTracked, 0, __ATOMIC_RELEASE);
 			__atomic_store_n(&s->cohClean, 0, __ATOMIC_RELEASE);
 			__atomic_fetch_add(&s->cohDirtyGen, 1, __ATOMIC_ACQ_REL);
 		}
@@ -1996,6 +2034,7 @@ sweet_surface_set_purgeable(NamiSurface *s, uint32_t newState, uint32_t *oldStat
 			s->pa0 = newPa;
 			s->cohWriteFence[0] = 0;
 			s->cohWriteFence[1] = 0;
+			__atomic_store_n(&s->cohDirtyTracked, 0, __ATOMIC_RELEASE);
 			__atomic_store_n(&s->cohClean, 0, __ATOMIC_RELEASE);
 			__atomic_fetch_add(&s->cohDirtyGen, 1, __ATOMIC_ACQ_REL);
 			IOLockUnlock(sweet_surface_lock);
@@ -4081,11 +4120,13 @@ sweet_surface_inuse_set(int mode)
 	return 0;
 }
 
-/* 1258: SweetAccelerator.cpp: the surfaces a v2 submission uses, held before it is queued and until its fence lands */
-void
-sweet_surface_gpu_hold(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes, uint32_t n, uint32_t fence,
-    uint8_t *pend)
+/* 1258 / SYS-43: vendor-neutral multi-queue surface hold backing nami_surface_ops.gpu_hold */
+static void
+nami_surface_gpu_hold_impl(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes,
+    uint32_t n, uint32_t queue_id, uint64_t fence64, uint8_t *pend)
 {
+	uint32_t fence = (fence64 == NAMI_SURF_FENCE_PENDING) ? SWEET_SURF_FENCE_PENDING :
+	    (fence64 == NAMI_SURF_FENCE_CANCEL) ? SWEET_SURF_FENCE_CANCEL : (uint32_t)fence64;
 	int mode = sweet_surface_inuse_mode();
 	if (n == 0) {
 		return;
@@ -4191,7 +4232,7 @@ sweet_surface_gpu_hold(const uint32_t *ids, const uint64_t *pas, const uint8_t *
 				pend[i] = 0;
 			}
 		} else if (fence == SWEET_SURF_FENCE_PENDING) {
-			uint32_t pring = nami_gpu_submit_ring() & 1u;
+			uint32_t pring = queue_id & 1u;
 			uint8_t pbit = (writes != NULL && writes[i]) ? 2 : 1;
 			uint8_t penc = (uint8_t)((pring << 2) | pbit);
 			if (s->gpuHold == 0) {
@@ -4336,6 +4377,285 @@ sweet_surface_gpu_hold(const uint32_t *ids, const uint64_t *pas, const uint8_t *
 	if (added) {
 		IOLockWakeup(sweet_inuse_lock, &sweet_inuse_chan, false);
 	}
+}
+
+/* GPU-51: retain a batch of surfaces under a single sweet_surface_lock acquisition. */
+static uint32_t
+nami_surface_retain_batch_impl(const uint32_t *ids, const uint64_t *pas, uint32_t n, void **handles_out)
+{
+	if (n == 0 || ids == NULL || pas == NULL || handles_out == NULL) {
+		return 0u;
+	}
+	uint32_t matched = 0;
+	IOLockLock(sweet_surface_lock);
+	for (uint32_t i = 0; i < n; i++) {
+		uint32_t id = ids[i];
+		NamiSurface *s = (id != 0 && id < SWEET_SURFACE_MAX_ID) ? sweet_surface_table[id] : NULL;
+		if (s != NULL && s->pa0 == pas[i]) {
+			s->retain();
+			handles_out[i] = (void *)s;
+			matched++;
+		} else {
+			handles_out[i] = NULL;
+		}
+	}
+	IOLockUnlock(sweet_surface_lock);
+	return matched;
+}
+
+static void
+nami_surface_release_batch_impl(void *const *handles, uint32_t n)
+{
+	if (handles == NULL) {
+		return;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		NamiSurface *s = (NamiSurface *)handles[i];
+		if (s != NULL) {
+			s->release();
+		}
+	}
+}
+
+/* GPU-51: single-retain handle version of nami_surface_gpu_hold_impl (zero sweet_surface_lock acquisitions). */
+static void
+nami_surface_gpu_hold_handles_impl(void *const *handles, const uint8_t *writes,
+    uint32_t n, uint32_t queue_id, uint64_t fence64, uint8_t *pend)
+{
+	uint32_t fence = (fence64 == NAMI_SURF_FENCE_PENDING) ? SWEET_SURF_FENCE_PENDING :
+	    (fence64 == NAMI_SURF_FENCE_CANCEL) ? SWEET_SURF_FENCE_CANCEL : (uint32_t)fence64;
+	int mode = sweet_surface_inuse_mode();
+	if (n == 0 || handles == NULL) {
+		return;
+	}
+	if (mode == 0 || (mode & 4) != 0) {
+		if (fence == SWEET_SURF_FENCE_PENDING) {
+			return;
+		}
+		sweet_inuse_ensure_lock();
+		bool wake_pend = false, wake_loop = false;
+		IOLockLock(sweet_inuse_lock);
+		for (uint32_t i = 0; i < n; i++) {
+			bool has_pend = pend != NULL && pend[i] != 0;
+			bool wr = fence != SWEET_SURF_FENCE_CANCEL && (mode & 8) != 0 && writes != NULL && writes[i];
+			if (!has_pend && !wr) {
+				continue;
+			}
+			NamiSurface *s = (NamiSurface *)handles[i];
+			if (s == NULL) {
+				if (has_pend) {
+					pend[i] = 0;
+				}
+				continue;
+			}
+			if (has_pend) {
+				uint8_t raw = pend[i];
+				uint8_t pbit = raw & 3u;
+				uint32_t pring = (raw >> 2) & 1u;
+				pend[i] = 0;
+				if (s->gpuHold != 0) {
+					if (s->gpuPending > 0 && --s->gpuPending == 0) {
+						wake_pend = true;
+					}
+					if (s->gpuPendingRing[pring] > 0) {
+						__atomic_store_n(&s->gpuPendingRing[pring], s->gpuPendingRing[pring] - 1, __ATOMIC_RELEASE);
+					}
+					if (pbit == 2) {
+						if (s->gpuWritePending > 0 && --s->gpuWritePending == 0) {
+							wake_pend = true;
+						}
+						if (s->gpuWritePendingRing[pring] > 0) {
+							uint32_t nw = s->gpuWritePendingRing[pring] - 1;
+							__atomic_store_n(&s->gpuWritePendingRing[pring], nw, __ATOMIC_RELEASE);
+							if (nw == 0) {
+								wake_pend = true;
+							}
+						}
+					}
+					if (s->gpuPending == 0 && sweet_inuse_no_fence(s)) {
+						wake_loop = true;
+					}
+				}
+			}
+			if (wr) {
+				(void)sweet_inuse_note_fence(s->gpuWriteFence, fence);
+			}
+		}
+		IOLockUnlock(sweet_inuse_lock);
+		if (wake_pend) {
+			IOLockWakeup(sweet_inuse_lock, &sweet_inuse_pend_chan, false);
+		}
+		if (wake_loop) {
+			IOLockWakeup(sweet_inuse_lock, &sweet_inuse_chan, false);
+		}
+		return;
+	}
+	if (!__atomic_load_n(&sweet_inuse_thread, __ATOMIC_ACQUIRE)) {
+		sweet_inuse_start();
+		if (!__atomic_load_n(&sweet_inuse_thread, __ATOMIC_ACQUIRE)) {
+			return;
+		}
+	}
+	bool added = false, wake_pend = false;
+	uint64_t now = mach_absolute_time();
+	IOLockLock(sweet_inuse_lock);
+	for (uint32_t i = 0; i < n; i++) {
+		NamiSurface *s = (NamiSurface *)handles[i];
+		if (s == NULL) {
+			if (pend != NULL && fence != SWEET_SURF_FENCE_PENDING) {
+				pend[i] = 0;
+			}
+			continue;
+		}
+		if (fence == SWEET_SURF_FENCE_PENDING) {
+			uint32_t pring = queue_id & 1u;
+			uint8_t pbit = (writes != NULL && writes[i]) ? 2 : 1;
+			uint8_t penc = (uint8_t)((pring << 2) | pbit);
+			if (s->gpuHold == 0) {
+				if (sweet_inuse_n < SWEET_INUSE_MAX) {
+					s->retain(); /* table owns a ref until sweeper drops it */
+					__atomic_store_n(&s->gpuFence[0], 0, __ATOMIC_RELEASE);
+					__atomic_store_n(&s->gpuFence[1], 0, __ATOMIC_RELEASE);
+					s->gpuPending = 1;
+					s->gpuWritePending = (pbit == 2) ? 1 : 0;
+					__atomic_store_n(&s->gpuPendingRing[0], pring == 0 ? 1u : 0u, __ATOMIC_RELEASE);
+					__atomic_store_n(&s->gpuPendingRing[1], pring == 1 ? 1u : 0u, __ATOMIC_RELEASE);
+					__atomic_store_n(&s->gpuWritePendingRing[0], (pbit == 2 && pring == 0) ? 1u : 0u, __ATOMIC_RELEASE);
+					__atomic_store_n(&s->gpuWritePendingRing[1], (pbit == 2 && pring == 1) ? 1u : 0u, __ATOMIC_RELEASE);
+					s->gpuHoldAbs = now;
+					__atomic_store_n(&s->gpuHold, 1, __ATOMIC_RELAXED);
+					uint32_t nn = sweet_inuse_n + 1;
+					sweet_inuse_held[sweet_inuse_n] = s;
+					__atomic_store_n(&sweet_inuse_n, nn, __ATOMIC_RELAXED);
+					added = true;
+					__atomic_fetch_add(&sweet_inuse_st.hold, 1, __ATOMIC_RELAXED);
+					if (nn > sweet_inuse_st.maxHeld) {
+						sweet_inuse_st.maxHeld = nn;
+					}
+					sweet_surface_publish_use(s);
+					if (pend != NULL) {
+						pend[i] = penc;
+					}
+				} else {
+					__atomic_fetch_add(&sweet_inuse_st.holdOverflow, 1, __ATOMIC_RELAXED);
+				}
+			} else {
+				s->gpuPending++;
+				__atomic_store_n(&s->gpuPendingRing[pring], s->gpuPendingRing[pring] + 1, __ATOMIC_RELEASE);
+				if (pbit == 2) {
+					s->gpuWritePending++;
+					__atomic_store_n(&s->gpuWritePendingRing[pring], s->gpuWritePendingRing[pring] + 1, __ATOMIC_RELEASE);
+				}
+				s->gpuHoldAbs = now;
+				if (pend != NULL) {
+					pend[i] = penc;
+				}
+			}
+		} else if (fence == SWEET_SURF_FENCE_CANCEL) {
+			if (pend == NULL || pend[i] != 0) {
+				uint8_t raw = pend != NULL ? pend[i] : 1;
+				uint8_t pbit = raw & 3u;
+				uint32_t pring = (raw >> 2) & 1u;
+				if (pend != NULL) {
+					pend[i] = 0;
+				}
+				if (s->gpuHold != 0) {
+					if (s->gpuPending > 0 && --s->gpuPending == 0) {
+						wake_pend = true;
+					}
+					if (s->gpuPendingRing[pring] > 0) {
+						__atomic_store_n(&s->gpuPendingRing[pring], s->gpuPendingRing[pring] - 1, __ATOMIC_RELEASE);
+					}
+					if (pbit == 2) {
+						if (s->gpuWritePending > 0 && --s->gpuWritePending == 0) {
+							wake_pend = true;
+						}
+						if (s->gpuWritePendingRing[pring] > 0) {
+							uint32_t nw = s->gpuWritePendingRing[pring] - 1;
+							__atomic_store_n(&s->gpuWritePendingRing[pring], nw, __ATOMIC_RELEASE);
+							if (nw == 0) {
+								wake_pend = true;
+							}
+						}
+					}
+					if (s->gpuPending == 0 && sweet_inuse_no_fence(s)) {
+						added = true;
+					}
+					__atomic_fetch_add(&sweet_inuse_st.cancel, 1, __ATOMIC_RELAXED);
+				}
+			}
+		} else {
+			if (pend != NULL && pend[i] != 0) {
+				uint8_t raw = pend[i];
+				uint8_t pbit = raw & 3u;
+				uint32_t pring = (raw >> 2) & 1u;
+				pend[i] = 0;
+				if (s->gpuHold != 0) {
+					if (s->gpuPending > 0 && --s->gpuPending == 0) {
+						wake_pend = true;
+					}
+					if (s->gpuPendingRing[pring] > 0) {
+						__atomic_store_n(&s->gpuPendingRing[pring], s->gpuPendingRing[pring] - 1, __ATOMIC_RELEASE);
+					}
+					if (pbit == 2) {
+						if (s->gpuWritePending > 0 && --s->gpuWritePending == 0) {
+							wake_pend = true;
+						}
+						if (s->gpuWritePendingRing[pring] > 0) {
+							uint32_t nw = s->gpuWritePendingRing[pring] - 1;
+							__atomic_store_n(&s->gpuWritePendingRing[pring], nw, __ATOMIC_RELEASE);
+							if (nw == 0) {
+								wake_pend = true;
+							}
+						}
+					}
+				}
+			}
+			if (s->gpuHold == 0) {
+				if (sweet_inuse_n < SWEET_INUSE_MAX) {
+					s->retain();
+					__atomic_store_n(&s->gpuFence[0], 0, __ATOMIC_RELEASE);
+					__atomic_store_n(&s->gpuFence[1], 0, __ATOMIC_RELEASE);
+					(void)sweet_inuse_note_fence(s->gpuFence, fence);
+					s->gpuHoldAbs = now;
+					__atomic_store_n(&s->gpuHold, 1, __ATOMIC_RELAXED);
+					uint32_t nn = sweet_inuse_n + 1;
+					sweet_inuse_held[sweet_inuse_n] = s;
+					__atomic_store_n(&sweet_inuse_n, nn, __ATOMIC_RELAXED);
+					added = true;
+					__atomic_fetch_add(&sweet_inuse_st.hold, 1, __ATOMIC_RELAXED);
+					if (nn > sweet_inuse_st.maxHeld) {
+						sweet_inuse_st.maxHeld = nn;
+					}
+					sweet_surface_publish_use(s);
+				} else {
+					__atomic_fetch_add(&sweet_inuse_st.holdOverflow, 1, __ATOMIC_RELAXED);
+				}
+			} else if (sweet_inuse_note_fence(s->gpuFence, fence)) {
+				s->gpuHoldAbs = now;
+			}
+			if (writes != NULL && writes[i]) {
+				(void)sweet_inuse_note_fence(s->gpuWriteFence, fence);
+			}
+		}
+	}
+	IOLockUnlock(sweet_inuse_lock);
+	if (wake_pend) {
+		IOLockWakeup(sweet_inuse_lock, &sweet_inuse_pend_chan, false);
+	}
+	if (added) {
+		IOLockWakeup(sweet_inuse_lock, &sweet_inuse_chan, false);
+	}
+}
+
+void
+sweet_surface_gpu_hold(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes, uint32_t n, uint32_t fence,
+    uint8_t *pend)
+{
+	uint32_t qid = (fence == SWEET_SURF_FENCE_PENDING) ? nami_gpu_submit_ring() : ((fence >> 31) & 1u);
+	uint64_t f64 = (fence == SWEET_SURF_FENCE_PENDING) ? NAMI_SURF_FENCE_PENDING :
+	    (fence == SWEET_SURF_FENCE_CANCEL) ? NAMI_SURF_FENCE_CANCEL : (uint64_t)fence;
+	nami_surface_gpu_hold_impl(ids, pas, writes, n, qid, f64, pend);
 }
 
 void
@@ -4702,4 +5022,209 @@ IOSurfaceRootUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 in
 	*targetP = this;
 	return &sweet_surface_traps[index];
 }
+
+/* ==========================================================================
+ * SYS-43: Vendor-neutral nami_surface_ops registration (core/nami_surface.h)
+ * ========================================================================== */
+
+extern "C" {
+int  nami_surface_cpu_acquire_impl(uint32_t id, struct nami_surface_cpu_view *out);
+void nami_surface_cpu_lock_impl(void *handle, bool read_only);
+void nami_surface_cpu_unlock_impl(void *handle, bool read_only);
+void nami_surface_cpu_release_impl(void *handle);
+}
+
+static void *
+nami_surf_retain_by_id_cb(uint32_t id)
+{
+	return (void *)sweet_surface_copy(id);
+}
+
+static uintptr_t
+nami_surf_kernel_address_cb(void *surf)
+{
+	NamiSurface *s = (NamiSurface *)surf;
+	return s != NULL ? s->kernelAddress() : 0;
+}
+
+static void *
+nami_surf_pin_memory_cb(void *surf)
+{
+	return (void *)sweet_surface_pin_memory((NamiSurface *)surf);
+}
+
+static void
+nami_surf_unpin_memory_cb(void *surf, void *md)
+{
+	sweet_surface_unpin_memory((NamiSurface *)surf, (IOMemoryDescriptor *)md);
+}
+
+static void *
+nami_surf_create_physical_cb(uint64_t phys, uint32_t width, uint32_t height,
+    uint32_t bytes_per_row, uint32_t pixel_format)
+{
+	return (void *)sweet_surface_create_physical(phys, width, height, bytes_per_row, pixel_format);
+}
+
+static uint32_t
+nami_surf_port_in_task_cb(void *surf, void *task)
+{
+	return (uint32_t)sweet_surface_port_in_task((NamiSurface *)surf, (task_t)task);
+}
+
+static void
+nami_surf_publish_use_cb(void *surf)
+{
+	sweet_surface_publish_use((NamiSurface *)surf);
+}
+
+static void *
+nami_surf_scan_copy_cb(uint32_t slot, uint64_t *pa_out)
+{
+	return (void *)sweet_surface_scan_copy(slot, pa_out);
+}
+
+static void *
+nami_surf_scan_md_cb(uint32_t slot, uint64_t *pa_out)
+{
+	return (void *)sweet_surface_scan_md(slot, pa_out);
+}
+
+static void *
+nami_surf_scan_find_pa_cb(uint64_t pa)
+{
+	return (void *)sweet_surface_scan_find_pa(pa);
+}
+
+static bool
+nami_surf_get_mod_layout_cb(void *surf, struct nami_surface_mod_layout *out)
+{
+	NamiSurface *s = (NamiSurface *)surf;
+	if (s == NULL || out == NULL) {
+		return false;
+	}
+	bzero(out, sizeof(*out));
+	if (s->ubwcReady) {
+		out->modifier     = NAMI_DISP_MOD_QCOM_UBWC;
+		out->version      = SWEET_UBWC_VERSION;
+		out->meta_offset  = s->ubwcMeta;
+		out->meta_pitch   = s->ubwcMetaPitch;
+		out->meta_size    = s->ubwcMetaSize;
+		out->data_offset  = s->ubwcData;
+		out->data_pitch   = s->ubwcDataPitch;
+		out->vendor_param = SWEET_UBWC_HBB;
+		out->ready        = s->ubwcReady;
+		out->active       = __atomic_load_n(&s->ubwcLive, __ATOMIC_ACQUIRE);
+		return true;
+	}
+	out->modifier   = NAMI_DISP_MOD_LINEAR;
+	out->data_pitch = s->bytesPerRow;
+	out->ready      = 1;
+	out->active     = 1;
+	return true;
+}
+
+static bool
+nami_surf_activate_mod_cb(void *surf, uint32_t modifier)
+{
+	NamiSurface *s = (NamiSurface *)surf;
+	if (s == NULL) {
+		return false;
+	}
+	if (modifier == NAMI_DISP_MOD_QCOM_UBWC && s->ubwcReady) {
+		uint8_t prev = __atomic_exchange_n(&s->ubwcLive, 1, __ATOMIC_ACQ_REL);
+		return prev == 0;
+	}
+	return false;
+}
+
+static uint32_t
+nami_surf_get_param_cb(uint32_t key)
+{
+	switch (key) {
+	case NAMI_SURF_PARAM_KEEP_ROW:
+		return sweet_surface_keep_row();
+	case NAMI_SURF_PARAM_PAD_ROWS:
+		return sweet_surface_pad();
+	case NAMI_SURF_PARAM_PAD_GREW:
+		return sweet_surfpad_grew;
+	case NAMI_SURF_PARAM_ALIGN_LIMITS:
+		(void)sweet_surface_limits_mask();
+		return sweet_surfalign_limits;
+	case NAMI_SURF_PARAM_LIMITS_MASK:
+		return sweet_surface_limits_mask();
+	default:
+		return 0u;
+	}
+}
+
+static int
+nami_surf_set_param_cb(uint32_t key, uint32_t val)
+{
+	switch (key) {
+	case NAMI_SURF_PARAM_KEEP_ROW:
+		if (val > 2u) { return EINVAL; }
+		sweet_surfkeep = val;
+		return 0;
+	case NAMI_SURF_PARAM_PAD_ROWS:
+		if (val > 1u) { return EINVAL; }
+		sweet_surfpad = val;
+		return 0;
+	case NAMI_SURF_PARAM_ALIGN_LIMITS:
+		if (val > 1u && (val & (val - 1u)) != 0u) { return EINVAL; }
+		sweet_surfalign_limits = val;
+		return 0;
+	default:
+		return EINVAL;
+	}
+}
+
+static const struct nami_surface_ops nami_surface_backend_ops = {
+	NAMI_OPS_INIT(NAMI_SURFACE_OPS_ABI_VERSION, struct nami_surface_ops),
+	.retain_by_id    = nami_surf_retain_by_id_cb,
+	.find_id_by_pa   = sweet_surface_find_pa,
+	.kernel_address  = nami_surf_kernel_address_cb,
+	.pin_memory      = nami_surf_pin_memory_cb,
+	.unpin_memory    = nami_surf_unpin_memory_cb,
+	.create_physical = nami_surf_create_physical_cb,
+	.port_in_task    = nami_surf_port_in_task_cb,
+	.publish_use     = nami_surf_publish_use_cb,
+	.scan_mode       = sweet_surface_scan_mode,
+	.scan_mod_boot   = sweet_surface_ubwc_boot,
+	.scan_reserve    = sweet_surface_scan_reserve,
+	.scan_copy       = nami_surf_scan_copy_cb,
+	.scan_md         = nami_surf_scan_md_cb,
+	.scan_find_pa    = nami_surf_scan_find_pa_cb,
+	.get_mod_layout  = nami_surf_get_mod_layout_cb,
+	.activate_mod    = nami_surf_activate_mod_cb,
+	.inuse_mode      = sweet_surface_inuse_mode,
+	.inuse_set       = sweet_surface_inuse_set,
+	.coh_mode        = sweet_surf_coh_get,
+	.gpu_hold        = nami_surface_gpu_hold_impl,
+	.gpu_kick        = sweet_surface_gpu_kick,
+	.coh_before      = nami_surface_coh_before_impl,
+	.coh_after       = nami_surface_coh_after_impl,
+	.xqueue_wait     = nami_surface_xqueue_wait_impl,
+	.import_stat     = sweet_surface_import_stat,
+	.submit_stat     = sweet_surface_submit_stat,
+	.cpu_acquire     = nami_surface_cpu_acquire_impl,
+	.cpu_lock        = nami_surface_cpu_lock_impl,
+	.cpu_unlock      = nami_surface_cpu_unlock_impl,
+	.cpu_release     = nami_surface_cpu_release_impl,
+	.get_param       = nami_surf_get_param_cb,
+	.set_param       = nami_surf_set_param_cb,
+	.retain_batch        = nami_surface_retain_batch_impl,
+	.release_batch       = nami_surface_release_batch_impl,
+	.gpu_hold_handles    = nami_surface_gpu_hold_handles_impl,
+	.coh_before_handles  = nami_surface_coh_before_handles_impl,
+	.coh_after_handles   = nami_surface_coh_after_handles_impl,
+	.xqueue_wait_handles = nami_surface_xqueue_wait_handles_impl,
+};
+
+static void
+nami_surface_register_backend(void)
+{
+	(void)nami_surface_register(&nami_surface_backend_ops);
+}
+STARTUP(LOCKS, STARTUP_RANK_LAST, nami_surface_register_backend);
 #endif /* SWEET */

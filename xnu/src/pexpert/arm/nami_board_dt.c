@@ -68,6 +68,7 @@ static bool nami_dt_batt_valid = false;
 
 static struct nami_cpu_topo nami_dt_cpu_topo;
 static uint64_t nami_dt_isar1;
+static uint64_t nami_dt_isar2;
 static bool nami_dt_hw_pac = false;
 static bool nami_dt_force_nopac = false;
 static bool nami_dt_nopac_compat = true;
@@ -152,6 +153,46 @@ nami_buf_append_token(char *buf, size_t cap, bool *trunc, const char *tok)
 	}
 	memcpy(buf + cur, tok, tlen);
 	buf[cur + tlen] = '\0';
+}
+
+static bool
+nami_is_digit(char c)
+{
+	return c >= '0' && c <= '9';
+}
+
+static char
+nami_tolower(char c)
+{
+	return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+static bool
+nami_starts_with_ci(const char *s, const char *pfx)
+{
+	while (*pfx != '\0') {
+		if (nami_tolower(*s++) != nami_tolower(*pfx++)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
+nami_board_is_qcom_soc(const char *soc)
+{
+	if (soc == NULL || soc[0] == '\0') {
+		return false;
+	}
+	return nami_starts_with_ci(soc, "qcom") ||
+	       (nami_starts_with_ci(soc, "sm") && nami_is_digit(soc[2])) ||
+	       (nami_starts_with_ci(soc, "sc") && nami_is_digit(soc[2])) ||
+	       (nami_starts_with_ci(soc, "sdm") && nami_is_digit(soc[3])) ||
+	       (nami_starts_with_ci(soc, "msm") && nami_is_digit(soc[3])) ||
+	       (nami_starts_with_ci(soc, "apq") && nami_is_digit(soc[3])) ||
+	       (nami_starts_with_ci(soc, "mdm") && nami_is_digit(soc[3])) ||
+	       (nami_starts_with_ci(soc, "qcs") && nami_is_digit(soc[3])) ||
+	       (nami_starts_with_ci(soc, "qcm") && nami_is_digit(soc[3]));
 }
 
 static void
@@ -284,9 +325,11 @@ nami_board_init_dt(void)
 		nami_boot_dram_size = ba->memSize;
 	}
 
-	/* Probe ARMv8.3+ hardware PAC once at early boot (SYS-21). */
+	/* Probe ARMv8.3+ / ARMv8.6+ / ARMv9 hardware PAC once at early boot (SYS-21, SYS-44).
+	 * S3_0_C0_C6_2 is ID_AA64ISAR2_EL1 (RES0 on pre-v8.6 silicon, carries APA3/GPA3 QARMA3 PAC). */
 	nami_dt_isar1 = __builtin_arm_rsr64("ID_AA64ISAR1_EL1");
-	nami_dt_hw_pac = nami_pac_isar1_has_pac(nami_dt_isar1);
+	nami_dt_isar2 = __builtin_arm_rsr64("S3_0_C0_C6_2");
+	nami_dt_hw_pac = nami_pac_has_pac(nami_dt_isar1, nami_dt_isar2);
 	{
 		uint32_t force_nopac = 0;
 		(void)PE_parse_boot_argn("nami.sec.force_nopac", &force_nopac, sizeof(force_nopac));
@@ -402,7 +445,8 @@ nami_board_init_dt(void)
 		nami_append_missing("soc");
 		had_missing = true;
 	}
-	if (nami_dt_defaults[0] == '\0') {
+	bool is_qcom = nami_board_is_qcom_soc(nami_dt_soc);
+	if (nami_dt_defaults[0] == '\0' && is_qcom) {
 		nami_append_missing("default-boot-args");
 		had_missing = true;
 	}
@@ -439,7 +483,7 @@ nami_board_init_dt(void)
 			nami_dt_pa[i] = fdt_val;
 			nami_dt_pa_valid[i] = true;
 			fdt_count++;
-		} else {
+		} else if (is_qcom) {
 			nami_append_missing(name);
 			had_missing = true;
 		}
@@ -477,7 +521,7 @@ nami_board_init_dt(void)
 			nami_dt_irq[i] = fdt_val;
 			nami_dt_irq_valid[i] = true;
 			fdt_count++;
-		} else {
+		} else if (is_qcom) {
 			nami_append_missing(name);
 			had_missing = true;
 		}
@@ -521,7 +565,7 @@ nami_board_init_dt(void)
 			nami_dt_stream_mask[i] = fmask;
 			nami_dt_stream_valid[i] = true;
 			fdt_count++;
-		} else {
+		} else if (is_qcom) {
 			nami_append_missing(name);
 			had_missing = true;
 		}
@@ -656,6 +700,12 @@ nami_board_cpu_cluster_type(uint64_t mpidr, uint32_t cpu_id)
 	return nami_cpu_topo_lookup_xnu_type(&nami_dt_cpu_topo, mpidr, cpu_id);
 }
 
+int
+nami_board_cpu_tier_index(uint64_t mpidr, uint32_t cpu_id)
+{
+	return nami_cpu_topo_lookup_tier_index(&nami_dt_cpu_topo, mpidr, cpu_id);
+}
+
 bool
 nami_sec_hw_pac(void)
 {
@@ -668,10 +718,132 @@ nami_sec_nopac_compat(void)
 	return nami_dt_nopac_compat;
 }
 
+static bool
+nami_board_lookup_entry(DTEntry *out)
+{
+	DTEntry entry = NULL;
+	if (!nami_dt_initialized || out == NULL) {
+		return false;
+	}
+	if (SecureDTLookupEntry(NULL, "/chosen/nami-board", &entry) != kSuccess || entry == NULL) {
+		return false;
+	}
+	*out = entry;
+	return true;
+}
+
+bool
+nami_board_prop_u64(const char *key, uint64_t *out)
+{
+	DTEntry entry = NULL;
+	void const *prop = NULL;
+	unsigned int size = 0;
+
+	if (key == NULL || key[0] == '\0' || !nami_board_lookup_entry(&entry)) {
+		return false;
+	}
+	if (SecureDTGetProperty(entry, key, &prop, &size) != kSuccess || prop == NULL) {
+		return false;
+	}
+	uint64_t val = 0;
+	if (size == sizeof(uint64_t)) {
+		memcpy(&val, prop, sizeof(val));
+	} else if (size == sizeof(uint32_t)) {
+		uint32_t v32 = 0;
+		memcpy(&v32, prop, sizeof(v32));
+		val = v32;
+	} else {
+		return false;
+	}
+	if (out != NULL) {
+		*out = val;
+	}
+	return true;
+}
+
+bool
+nami_board_prop_u32(const char *key, uint32_t *out)
+{
+	DTEntry entry = NULL;
+	void const *prop = NULL;
+	unsigned int size = 0;
+
+	if (key == NULL || key[0] == '\0' || !nami_board_lookup_entry(&entry)) {
+		return false;
+	}
+	if (SecureDTGetProperty(entry, key, &prop, &size) != kSuccess ||
+	    prop == NULL || size != sizeof(uint32_t)) {
+		return false;
+	}
+	if (out != NULL) {
+		memcpy(out, prop, sizeof(*out));
+	}
+	return true;
+}
+
+bool
+nami_board_prop_u32_pair(const char *key, uint32_t *a, uint32_t *b)
+{
+	DTEntry entry = NULL;
+	void const *prop = NULL;
+	unsigned int size = 0;
+
+	if (key == NULL || key[0] == '\0' || !nami_board_lookup_entry(&entry)) {
+		return false;
+	}
+	if (SecureDTGetProperty(entry, key, &prop, &size) != kSuccess ||
+	    prop == NULL || size != 2 * sizeof(uint32_t)) {
+		return false;
+	}
+	uint32_t pair[2];
+	memcpy(pair, prop, sizeof(pair));
+	if (a != NULL) {
+		*a = pair[0];
+	}
+	if (b != NULL) {
+		*b = pair[1];
+	}
+	return true;
+}
+
+bool
+nami_board_prop_str(const char *key, char *buf, size_t cap)
+{
+	DTEntry entry = NULL;
+	void const *prop = NULL;
+	unsigned int size = 0;
+
+	if (key == NULL || key[0] == '\0' || buf == NULL || cap == 0 ||
+	    !nami_board_lookup_entry(&entry)) {
+		return false;
+	}
+	if (SecureDTGetProperty(entry, key, &prop, &size) != kSuccess ||
+	    prop == NULL || size == 0) {
+		return false;
+	}
+	size_t n = size;
+	const char *s = (const char *)prop;
+	while (n > 0 && s[n - 1] == '\0') {
+		n--;
+	}
+	if (n >= cap) {
+		n = cap - 1;
+	}
+	memcpy(buf, s, n);
+	buf[n] = '\0';
+	return true;
+}
+
 uint64_t
 nami_sec_isar1(void)
 {
 	return nami_dt_isar1;
+}
+
+uint64_t
+nami_sec_isar2(void)
+{
+	return nami_dt_isar2;
 }
 
 const char *

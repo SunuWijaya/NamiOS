@@ -1319,6 +1319,17 @@ ml_parse_cpu_topology(void)
 		 */
 #if HAS_CLUSTER
 		uint32_t phys_cluster_id = MPIDR_CLUSTER_ID(cpu->phys_id);
+#elif defined(ARM64_BOARD_CONFIG_NAMI) && (MAX_CPU_CLUSTERS > 2)
+		uint32_t phys_cluster_id = (cpu->cluster_type == CLUSTER_TYPE_P);
+		if (sweet_amp_on && !sweet_ampp_present) {
+			int tier = nami_board_cpu_tier_index(cpu->phys_id, cpu->cpu_id);
+			if (tier >= 0) {
+				phys_cluster_id = (uint32_t)tier;
+				if (phys_cluster_id > MAX_CPU_CLUSTER_PHY_ID) {
+					phys_cluster_id = MAX_CPU_CLUSTER_PHY_ID;
+				}
+			}
+		}
 #else
 		uint32_t phys_cluster_id = (cpu->cluster_type == CLUSTER_TYPE_P);
 #endif

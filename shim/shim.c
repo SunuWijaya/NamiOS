@@ -264,12 +264,14 @@ void secondary_main(uint64_t idx)
 
 static void log_cpu(uintptr_t dtb)
 {
+	uint64_t mmfr0 = rsr("id_aa64mmfr0_el1");
 	log_printf("cpu: el %lu midr %lx mpidr %lx\n", rsr("currentel") >> 2, rsr("midr_el1"),
 		   rsr("mpidr_el1"));
-	log_printf("cpu: mmfr0 %lx mmfr1 %lx mmfr2 %lx\n", rsr("id_aa64mmfr0_el1"),
+	log_printf("cpu: mmfr0 %lx (tgran16=%lu parange=%lu) mmfr1 %lx mmfr2 %lx\n",
+		   mmfr0, (mmfr0 >> 20) & 0xfUL, mmfr0 & 0xfUL,
 		   rsr("id_aa64mmfr1_el1"), rsr("id_aa64mmfr2_el1"));
-	log_printf("cpu: pfr0 %lx isar0 %lx isar1 %lx\n", rsr("id_aa64pfr0_el1"),
-		   rsr("id_aa64isar0_el1"), rsr("id_aa64isar1_el1"));
+	log_printf("cpu: pfr0 %lx isar0 %lx isar1 %lx isar2 %lx\n", rsr("id_aa64pfr0_el1"),
+		   rsr("id_aa64isar0_el1"), rsr("id_aa64isar1_el1"), rsr("s3_0_c0_c6_2"));
 	log_printf("cpu: sctlr at entry %lx\n", sctlr_enter);
 	log_printf("cpu: sctlr %lx ctr %lx cntfrq %lu vbar %lx\n", rsr("sctlr_el1"),
 		   rsr("ctr_el0"), rsr("cntfrq_el0"), rsr("vbar_el1"));

@@ -114,7 +114,32 @@ static NSString *const kSource = @""
 "  uint3 grid [[threads_per_grid]], uint index [[thread_index_in_threadgroup]]) {\n"
 "  threadgroup uint b[64]; uint i = g.x + grid.x * (g.y + grid.y * g.z), n = size.x * size.y * size.z; uint2 s = 0;\n"
 "  a[index] = i + 1; b[n - 1 - index] = 3 * i; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"  for (uint k = 0; k < n; k++) { s.x += a[k]; s.y += b[k]; } o[i] = s; }\n";
+"  for (uint k = 0; k < n; k++) { s.x += a[k]; s.y += b[k]; } o[i] = s; }\n"
+/* (GPU-53) BC1-BC7, new formats, texture_buffer, 2d_ms_array, MSAA/PrimID/stencil-ref fragment wiring */
+"fragment float4 ftexc(V v [[stage_in]], texture2d<float> t [[texture(0)]]) { constexpr sampler s(filter::nearest); return t.sample(s, float2(0.5)); }\n"
+"fragment float4 ftexs(V v [[stage_in]], texture2d<float> t [[texture(0)]]) { constexpr sampler s(filter::nearest); return float4(t.sample(s, float2(0.5)).rg * 0.5 + 0.5, 0, 1); }\n"
+"fragment uint4 fu10() { return uint4(1000, 500, 250, 3); }\n"
+"fragment float4 fu10r(V v [[stage_in]], texture2d<uint> t [[texture(0)]]) { uint4 u = t.read(uint2(v.p.xy)); return float4(u.r / 1023.0, u.g / 1023.0, u.b / 1023.0, u.a / 3.0); }\n"
+"kernel void kcopy(const device uint *src [[buffer(0)]], device uint *dst [[buffer(1)]], uint i [[thread_position_in_grid]]) { dst[i] = src[i] ^ 0x5a5a5a5au; }\n"
+"kernel void ktexbuf(texture_buffer<float, access::read> src [[texture(0)]], texture_buffer<float, access::write> dst [[texture(1)]], device uint *meta [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+"  uint w = src.get_width(); if (i == 0) meta[0] = w; if (i < w) { float4 v = src.read(i); dst.write(v + float4(1, 2, 3, 4), i); } }\n"
+"fragment float4 fmsarr(V v [[stage_in]], texture2d_ms_array<float, access::read> t [[texture(0)]], constant uint &sl [[buffer(0)]]) {\n"
+"  float4 acc = 0; for (uint s = 0; s < 4; s++) acc += t.read(uint2(v.p.xy), sl, s); return acc * 0.25; }\n"
+"vertex float4 v2tri(uint i [[vertex_id]]) {\n"
+"  const float2 p[6] = { {-1,-1}, {0,-1}, {-1,1}, {0,-1}, {1,-1}, {1,1} }; return float4(p[i], 0.5, 1); }\n"
+"fragment float4 fprimid(uint pid [[primitive_id]]) { return pid == 0 ? float4(1, 0, 0, 1) : float4(0, 1, 0, 1); }\n"
+"struct SmOut { float4 c [[color(0)]]; uint mask [[sample_mask]]; };\n"
+"fragment SmOut fsmout() { SmOut o; o.c = float4(1, 1, 1, 1); o.mask = 0x5u; return o; }\n"
+"fragment float4 fsmin(uint sm [[sample_mask]]) { return float4((sm & 15) / 15.0, 1, 0, 1); }\n"
+"fragment float4 fsampinfo(float4 p [[position]], uint sid [[sample_id]], device float4 *out [[buffer(0)]]) {\n"
+"  if (uint(p.x) == 32 && uint(p.y) == 32) { float2 sp = get_sample_position(sid); out[sid] = float4(sp.x, sp.y, float(get_num_samples()), float(sid)); }\n"
+"  return float4(float(sid) / 4.0, float(get_num_samples()) / 4.0, 0, 1); }\n"
+"struct VMs { float4 p [[position]]; float2 uv_c; float2 uv_s; };\n"
+"vertex VMs vms(uint i [[vertex_id]]) { float2 k = float2(i & 1, (i >> 1) & 1); VMs o; o.p = float4(k * 2 - 1, 0.5, 1); o.uv_c = k; o.uv_s = k; return o; }\n"
+"struct FMs { float4 p [[position]]; float2 uv_c [[centroid_perspective]]; float2 uv_s [[sample_perspective]]; };\n"
+"fragment float4 fmsbary(FMs in [[stage_in]]) { return float4(in.uv_c.x, in.uv_s.y, 0.5, 1); }\n"
+"struct StOut { float4 c [[color(0)]]; uint s [[stencil]]; };\n"
+"fragment StOut fstencilw(float4 p [[position]]) { StOut o; o.c = float4(0, 0, 1, 1); o.s = (uint(p.x) < 32) ? 0x5au : 0x22u; return o; }\n";
 
 static void result(const char *name, BOOL ok, NSString *fmt, ...) NS_FORMAT_FUNCTION(3, 4);
 static void result(const char *name, BOOL ok, NSString *fmt, ...)
@@ -1948,6 +1973,518 @@ static void t_p010(void)
 	CFRelease(surface);
 }
 
+/* (GPU-53) Capability parity getters, 64 B linear/IOSurface alignment getters, and newBufferWithIOSurface: round-trip. */
+static void t_gpu53caps(void)
+{
+	typedef BOOL (*BoolMsg)(id, SEL);
+	typedef NSUInteger (*UIntMsg)(id, SEL);
+	int (^getB)(const char *) = ^int(const char *name) {
+		SEL s = sel_registerName(name);
+		return [dev respondsToSelector:s] ? (int)((BoolMsg)objc_msgSend)(dev, s) : -1;
+	};
+	NSUInteger (^getU)(const char *) = ^NSUInteger(const char *name) {
+		SEL s = sel_registerName(name);
+		return [dev respondsToSelector:s] ? ((UIntMsg)objc_msgSend)(dev, s) : (NSUInteger)-1;
+	};
+	BOOL ok = YES;
+	ok &= (getU("gpuCoreCount") == 2);
+	ok &= (getB("supportsBCTextureCompression") == 1 && getB("isBCTextureCompressionSupported") == 1);
+	ok &= (getB("supportsTexture2DMultisampleArray") == 1);
+	ok &= (getB("supportsBufferWithIOSurface") == 1);
+	ok &= (getB("supports32BitFloatFiltering") == 1 && getB("supportsSIMDReduction") == 1 && getB("supportsSIMDShufflesAndBroadcast") == 1);
+	ok &= (getB("supportsQuadShufflesAndBroadcast") == 1 && getB("supportsQuadGroup") == 1 && getB("supportsSIMDGroup") == 1);
+	ok &= (getB("supportsSIMDShuffleAndFill") == 0); /* gated off until GPU-55 */
+	/* supportsProgrammableBlending stays at _MTLDevice Apple2 baseline (1 for framebuffer fetch) without raising maxFramebufferStorageBits (GPU-52) */
+	ok &= (getB("supportsProgrammableBlending") == 1);
+	ok &= (getB("supportsArrayOfTextures") == 1 && getB("supportsWritableArrayOfTextures") == 1);
+	ok &= (getB("supportsReadWriteTextureArguments") == 1 && getB("supportsReadWriteTextureArgumentsTier2") == 1);
+	ok &= (getU("readWriteTextureSupport") == MTLReadWriteTextureTier2);
+	ok &= (getB("supportsMemorylessRenderTargets") == 1);
+	ok &= (getU("linearTextureAlignmentBytes") == 64 && getU("deviceLinearTextureAlignmentBytes") == 64 &&
+	       getU("deviceLinearReadOnlyTextureAlignmentBytes") == 64 && getU("iosurfaceTextureAlignmentBytes") == 64 &&
+	       getU("iosurfaceReadOnlyTextureAlignmentBytes") == 64 && getU("linearTextureArrayAlignmentBytes") == 64 &&
+	       getU("linearTextureArrayAlignmentSlice") == 4096 && getU("minBufferNoCopyAlignmentBytes") == 4096 &&
+	       getU("minConstantBufferAlignmentBytes") == 64);
+
+	/* newBufferWithIOSurface: round-trip through a compute kernel reading the IOSurface buffer */
+	BOOL surfOk = NO;
+	IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+		(id)kIOSurfaceWidth: @64, (id)kIOSurfaceHeight: @16, (id)kIOSurfaceBytesPerElement: @4,
+		(id)kIOSurfaceBytesPerRow: @256, (id)kIOSurfaceAllocSize: @4096,
+	});
+	if (surface) {
+		IOSurfaceLock(surface, 0, NULL);
+		uint32_t *p = (uint32_t *)IOSurfaceGetBaseAddress(surface);
+		for (uint32_t i = 0; i < 64; i++) p[i] = 0x11220000u + i;
+		IOSurfaceUnlock(surface, 0, NULL);
+		SEL newSurfBuf = sel_registerName("newBufferWithIOSurface:");
+		id<MTLBuffer> sb = [dev respondsToSelector:newSurfBuf]
+			? ((id<MTLBuffer> (*)(id, SEL, IOSurfaceRef))objc_msgSend)(dev, newSurfBuf, surface)
+			: nil;
+		id<MTLBuffer> out = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+		NSError *ce = nil;
+		id<MTLComputePipelineState> cp = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"kcopy"] error:&ce];
+		if (sb && out && cp) {
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+			[enc setComputePipelineState:cp];
+			[enc setBuffer:sb offset:0 atIndex:0];
+			[enc setBuffer:out offset:0 atIndex:1];
+			[enc dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+			[enc endEncoding];
+			NSString *err = finish(cb);
+			const uint32_t *g = (const uint32_t *)out.contents;
+			surfOk = !err && g[0] == (0x11220000u ^ 0x5a5a5a5au) && g[63] == (0x1122003fu ^ 0x5a5a5a5au);
+		}
+		CFRelease(surface);
+	}
+	ok &= surfOk;
+	result("gpu53caps", ok, @"cores=%lu bc=%d msarr=%d iosurfBuf=%d(rt=%d) align=%lu/%lu progBlend=%d simdFill=%d",
+	       (unsigned long)getU("gpuCoreCount"), getB("supportsBCTextureCompression"), getB("supportsTexture2DMultisampleArray"),
+	       getB("supportsBufferWithIOSurface"), surfOk, (unsigned long)getU("iosurfaceTextureAlignmentBytes"),
+	       (unsigned long)getU("deviceLinearReadOnlyTextureAlignmentBytes"), getB("supportsProgrammableBlending"),
+	       getB("supportsSIMDShuffleAndFill"));
+}
+
+/* (GPU-53) BC1-BC7 hardware sampling verification on Adreno 620 silicon (all 14 formats). */
+static void t_bc(void)
+{
+	id<MTLRenderPipelineState> ps = pipeline(@"vquad", @"ftexc", MTLPixelFormatInvalid, nil);
+	id<MTLRenderPipelineState> psSnorm = pipeline(@"vquad", @"ftexs", MTLPixelFormatInvalid, nil);
+
+	uint32_t (^sampleOne)(MTLPixelFormat, const uint8_t *, NSUInteger, BOOL, NSString **) =
+	    ^uint32_t(MTLPixelFormat fmt, const uint8_t *blk, NSUInteger blkBytes, BOOL snorm, NSString **errOut) {
+		id<MTLTexture> src = texture(fmt, 4, 4, MTLTextureUsageShaderRead, nil);
+		if (!src) { *errOut = @"no src"; return 0; }
+		[src replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:blk bytesPerRow:blkBytes];
+		id<MTLTexture> t = target();
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+		[e setFragmentTexture:src atIndex:0];
+		draw(e, snorm ? psSnorm : ps, kFull);
+		[e endEncoding];
+		*errOut = finish(cb);
+		return pixel(t, 20, 20, 0);
+	};
+	BOOL (^near)(uint32_t, uint8_t, uint8_t, uint8_t, uint8_t, int) =
+	    ^BOOL(uint32_t got, uint8_t wr, uint8_t wg, uint8_t wb, uint8_t wa, int tol) {
+		int r = got & 0xff, g = (got >> 8) & 0xff, b = (got >> 16) & 0xff, a = (got >> 24) & 0xff;
+		return abs(r - wr) <= tol && abs(g - wg) <= tol && abs(b - wb) <= tol && abs(a - wa) <= tol;
+	};
+
+	/* BC1 mid-gray c0=0x8410 (~132,130,132 linear; ~59,57,59 sRGB) + pure red c0=0xF800 */
+	const uint8_t bc1Red[8] = { 0x00, 0xf8, 0x00, 0x00, 0, 0, 0, 0 };
+	const uint8_t bc1Gray[8] = { 0x10, 0x84, 0x00, 0x00, 0, 0, 0, 0 };
+	/* BC2: 4-bit alpha = 0x8 (136/255), green c0=0x07E0 */
+	const uint8_t bc2Grn[16] = { 0x88,0x88,0x88,0x88,0x88,0x88,0x88,0x88, 0xe0,0x07,0x00,0x00, 0,0,0,0 };
+	const uint8_t bc2Gray[16] = { 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff, 0x10,0x84,0x00,0x00, 0,0,0,0 };
+	/* BC3: interpolated alpha a0=128, a1=0, idx=0 -> alpha=128, blue c0=0x001F */
+	const uint8_t bc3Blu[16] = { 0x80,0x00,0,0,0,0,0,0, 0x1f,0x00,0x00,0x00, 0,0,0,0 };
+	const uint8_t bc3Gray[16] = { 0xff,0x00,0,0,0,0,0,0, 0x10,0x84,0x00,0x00, 0,0,0,0 };
+	/* BC4: R=200 (unorm), R=-64 (snorm -> 0.5 + 0.5*(-64/127) ~= 0.248 -> 63) */
+	const uint8_t bc4U[8] = { 200, 0, 0, 0, 0, 0, 0, 0 };
+	const uint8_t bc4S[8] = { (uint8_t)(int8_t)-64, 0, 0, 0, 0, 0, 0, 0 };
+	/* BC5: R=200, G=100 (unorm); R=+64, G=-64 (snorm -> R~=192, G~=63) */
+	const uint8_t bc5U[16] = { 200,0,0,0,0,0,0,0, 100,0,0,0,0,0,0,0 };
+	const uint8_t bc5S[16] = { 64,0,0,0,0,0,0,0, (uint8_t)(int8_t)-64,0,0,0,0,0,0,0 };
+	/* BC6H Mode 3 (bits[4:0]=0x03): rw=10-bit @5, gw=10-bit @15, bw=10-bit @25, all indices=0.
+	 * Unsigned: ((x<<6)+32)*31>>6 -> half: rw=0x1e0 -> 0x3a2f (0.7729 -> 197), gw=0x180 -> 0x2e8f (0.1025 -> 26), bw=0 -> 0.
+	 * Signed:   ((x<<6)+32)*31>>5 -> half: rw=0x0f0 -> 0x3a3f (0.7808 -> 199), gw=0x0d0 -> 0x327f (0.2030 -> 52), bw=0 -> 0. */
+	uint64_t bc6ULo = 0x03ull | (0x1e0ull << 5) | (0x180ull << 15) | (0x000ull << 25);
+	uint8_t bc6UBlk[16] = { 0 };
+	memcpy(bc6UBlk, &bc6ULo, 8);
+	uint64_t bc6SLo = 0x03ull | (0x0f0ull << 5) | (0x0d0ull << 15) | (0x000ull << 25);
+	uint8_t bc6SBlk[16] = { 0 };
+	memcpy(bc6SBlk, &bc6SLo, 8);
+	/* BC7 Mode 6 (bits[6:0]=0x40): R0=0x7f(7), G0=0x40(21), B0=0x00(35), A0=0x7f(49), P0=1(63), indices=0 -> (255, 129, 1, 255) linear, (255, 56, 0, 255) sRGB */
+	uint64_t bc7Lo = 0x40ull | (0x7full << 7) | (0x40ull << 21) | (0x00ull << 35) | (0x7full << 49) | (1ull << 63);
+	uint8_t bc7Blk[16] = { 0 };
+	memcpy(bc7Blk, &bc7Lo, 8);
+
+	struct { const char *n; MTLPixelFormat f; const uint8_t *b; NSUInteger sz; BOOL sn; uint8_t r, g, b2, a; int tol; } cases[] = {
+		{ "BC1",      (MTLPixelFormat)130, bc1Red,  8,  NO, 255, 0,   0,   255, 2 },
+		{ "BC1_sRGB", (MTLPixelFormat)131, bc1Gray, 8,  NO, 59,  57,  59,  255, 4 },
+		{ "BC2",      (MTLPixelFormat)132, bc2Grn,  16, NO, 0,   255, 0,   136, 4 },
+		{ "BC2_sRGB", (MTLPixelFormat)133, bc2Gray, 16, NO, 59,  57,  59,  255, 4 },
+		{ "BC3",      (MTLPixelFormat)134, bc3Blu,  16, NO, 0,   0,   255, 128, 4 },
+		{ "BC3_sRGB", (MTLPixelFormat)135, bc3Gray, 16, NO, 59,  57,  59,  255, 4 },
+		{ "BC4_U",    (MTLPixelFormat)140, bc4U,    8,  NO, 200, 0,   0,   255, 2 },
+		{ "BC4_S",    (MTLPixelFormat)141, bc4S,    8,  YES,63,  128, 0,   255, 4 },
+		{ "BC5_U",    (MTLPixelFormat)142, bc5U,    16, NO, 200, 100, 0,   255, 2 },
+		{ "BC5_S",    (MTLPixelFormat)143, bc5S,    16, YES,192, 63,  0,   255, 4 },
+		{ "BC6H_UF",  (MTLPixelFormat)151, bc6UBlk, 16, NO, 197, 26,  0,   255, 4 },
+		{ "BC6H_SF",  (MTLPixelFormat)150, bc6SBlk, 16, NO, 199, 52,  0,   255, 4 },
+		{ "BC7",      (MTLPixelFormat)152, bc7Blk,  16, NO, 255, 129, 1,   255, 2 },
+		{ "BC7_sRGB", (MTLPixelFormat)153, bc7Blk,  16, NO, 255, 56,  0,   255, 4 },
+	};
+	int bad = 0;
+	NSMutableString *msg = [NSMutableString string];
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		NSString *err = nil;
+		uint32_t g = sampleOne(cases[i].f, cases[i].b, cases[i].sz, cases[i].sn, &err);
+		BOOL ok = !err && near(g, cases[i].r, cases[i].g, cases[i].b2, cases[i].a, cases[i].tol);
+		if (!ok) {
+			bad++;
+			[msg appendFormat:@"%s=%08x(want %02x%02x%02x%02x,%@) ", cases[i].n, g, cases[i].a, cases[i].b2, cases[i].g, cases[i].r, err ?: @"ok"];
+		}
+	}
+	result("bc1-7", bad == 0, @"14 formats, %d bad %@", bad, msg);
+}
+
+/* (GPU-53) RGB9E5Float, RGB10A2Uint, R8Unorm_sRGB, RG8Unorm_sRGB, ABGR4Unorm, A1BGR5Unorm on Adreno 620. */
+static void t_newfmts(void)
+{
+	id<MTLRenderPipelineState> psSample = pipeline(@"vquad", @"ftexc", MTLPixelFormatInvalid, nil);
+	BOOL ok = YES;
+	NSMutableString *msg = [NSMutableString string];
+
+	/* 1. RGB9E5Float (93): exp=15, R=511 (~1.0), G=256 (0.5), B=128 (0.25) */
+	{
+		id<MTLTexture> src = texture(MTLPixelFormatRGB9E5Float, 8, 8, MTLTextureUsageShaderRead, nil);
+		uint32_t px[64];
+		uint32_t v = (15u << 27) | (128u << 18) | (256u << 9) | 511u;
+		for (int i = 0; i < 64; i++) px[i] = v;
+		[src replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 withBytes:px bytesPerRow:32];
+		id<MTLTexture> t = target();
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+		[e setFragmentTexture:src atIndex:0];
+		draw(e, psSample, kFull);
+		[e endEncoding];
+		NSString *err = finish(cb);
+		uint32_t g = pixel(t, 20, 20, 0);
+		BOOL p = !err && abs((int)(g & 0xff) - 255) <= 2 && abs((int)((g >> 8) & 0xff) - 128) <= 2 && abs((int)((g >> 16) & 0xff) - 64) <= 2;
+		ok &= p;
+		[msg appendFormat:@"e5=%08x(%d) ", g, p];
+	}
+
+	/* 2. RGB10A2Uint (91): render uint4(1000,500,250,3) then read back via texture2d<uint> */
+	{
+		id<MTLTexture> rt = texture(MTLPixelFormatRGB10A2Uint, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, nil);
+		id<MTLRenderPipelineState> pw = pipeline(@"vquad", @"fu10", MTLPixelFormatInvalid, ^(MTLRenderPipelineDescriptor *d) {
+			d.colorAttachments[0].pixelFormat = MTLPixelFormatRGB10A2Uint;
+		});
+		id<MTLRenderPipelineState> pr = pipeline(@"vquad", @"fu10r", MTLPixelFormatInvalid, nil);
+		id<MTLTexture> t = target();
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e1 = [cb renderCommandEncoderWithDescriptor:pass(rt, nil)];
+		draw(e1, pw, kFull);
+		[e1 endEncoding];
+		id<MTLRenderCommandEncoder> e2 = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+		[e2 setFragmentTexture:rt atIndex:0];
+		draw(e2, pr, kFull);
+		[e2 endEncoding];
+		NSString *err = finish(cb);
+		uint32_t g = pixel(t, 20, 20, 0);
+		/* 1000/1023=249, 500/1023=125, 250/1023=62, 3/3=255 */
+		BOOL p = !err && abs((int)(g & 0xff) - 249) <= 2 && abs((int)((g >> 8) & 0xff) - 125) <= 2 &&
+		         abs((int)((g >> 16) & 0xff) - 62) <= 2 && abs((int)((g >> 24) & 0xff) - 255) <= 2;
+		ok &= p;
+		[msg appendFormat:@"u10=%08x(%d) ", g, p];
+	}
+
+	/* 3. R8Unorm_sRGB (11) & RG8Unorm_sRGB (31): upload sRGB 188 (~0.50 linear), sample into linear RGBA8 */
+	{
+		id<MTLTexture> r8 = texture(MTLPixelFormatR8Unorm_sRGB, 8, 8, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, nil);
+		id<MTLTexture> rg8 = texture(MTLPixelFormatRG8Unorm_sRGB, 8, 8, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, nil);
+		uint8_t b1[64], b2[128];
+		memset(b1, 188, sizeof(b1));
+		for (int i = 0; i < 64; i++) { b2[2 * i] = 188; b2[2 * i + 1] = 128; }
+		[r8 replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 withBytes:b1 bytesPerRow:8];
+		[rg8 replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 withBytes:b2 bytesPerRow:16];
+		id<MTLTexture> t1 = target(), t2 = target();
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e1 = [cb renderCommandEncoderWithDescriptor:pass(t1, nil)];
+		[e1 setFragmentTexture:r8 atIndex:0]; draw(e1, psSample, kFull); [e1 endEncoding];
+		id<MTLRenderCommandEncoder> e2 = [cb renderCommandEncoderWithDescriptor:pass(t2, nil)];
+		[e2 setFragmentTexture:rg8 atIndex:0]; draw(e2, psSample, kFull); [e2 endEncoding];
+		NSString *err = finish(cb);
+		uint32_t g1 = pixel(t1, 20, 20, 0), g2 = pixel(t2, 20, 20, 0);
+		/* sRGB 188 -> linear 128; sRGB 128 -> linear 55 */
+		BOOL p = !err && abs((int)(g1 & 0xff) - 128) <= 3 && abs((int)(g2 & 0xff) - 128) <= 3 && abs((int)((g2 >> 8) & 0xff) - 55) <= 3;
+		ok &= p;
+		[msg appendFormat:@"r8s=%08x rg8s=%08x(%d) ", g1, g2, p];
+	}
+
+	/* 4. ABGR4Unorm (42) & A1BGR5Unorm (41): render float4(1.0, 0.5, 0.0, 1.0) into each, read raw 16-bit AND sample back */
+	{
+		MTLPixelFormat fmts[2] = { MTLPixelFormatABGR4Unorm, MTLPixelFormatA1BGR5Unorm };
+		const char *names[2] = { "abgr4", "a1bgr5" };
+		for (int k = 0; k < 2; k++) {
+			MTLPixelFormat fmt = fmts[k];
+			id<MTLTexture> rt = texture(fmt, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, nil);
+			id<MTLRenderPipelineState> pw = pipeline(@"vquad", @"flat", MTLPixelFormatInvalid, ^(MTLRenderPipelineDescriptor *d) {
+				d.colorAttachments[0].pixelFormat = fmt;
+			});
+			id<MTLTexture> t = target();
+			struct U u = kFull;
+			u.color[0] = 1.0f; u.color[1] = 0.5f; u.color[2] = 0.0f; u.color[3] = 1.0f;
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			id<MTLRenderCommandEncoder> e1 = [cb renderCommandEncoderWithDescriptor:pass(rt, nil)];
+			draw(e1, pw, u); [e1 endEncoding];
+			id<MTLRenderCommandEncoder> e2 = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+			[e2 setFragmentTexture:rt atIndex:0]; draw(e2, psSample, kFull); [e2 endEncoding];
+			NSString *err = finish(cb);
+			uint32_t g = pixel(t, 20, 20, 0);
+			uint16_t raw = 0;
+			[rt getBytes:&raw bytesPerRow:128 fromRegion:MTLRegionMake2D(20, 20, 1, 1) mipmapLevel:0];
+			/* ABGR4: A[3:0]=f, B[7:4]=0, G[11:8]=7..8, R[15:12]=f -> ~0xf80f; A1BGR5: A[0]=1, B[5:1]=0, G[10:6]=15..16, R[15:11]=31 -> ~0xfbe1/0xfc01 */
+			BOOL p = !err && abs((int)(g & 0xff) - 255) <= 10 && abs((int)((g >> 8) & 0xff) - 128) <= 12 &&
+			         (int)((g >> 16) & 0xff) <= 10 && abs((int)((g >> 24) & 0xff) - 255) <= 10;
+			ok &= p;
+			[msg appendFormat:@"%s=%08x(raw=%04x,%d) ", names[k], g, raw, p];
+		}
+	}
+	result("newfmts", ok, @"%@", msg);
+}
+
+/* (GPU-53) MTLTextureTypeTextureBuffer read + write + get_width on Adreno 620. */
+static void t_texbuf(void)
+{
+	const NSUInteger N = 256;
+	id<MTLBuffer> bSrc = [dev newBufferWithLength:N * 16 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> bDst = [dev newBufferWithLength:N * 16 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> bMeta = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+	float *in = (float *)bSrc.contents;
+	for (NSUInteger i = 0; i < N; i++) {
+		in[4 * i + 0] = (float)i;
+		in[4 * i + 1] = (float)i * 2.0f;
+		in[4 * i + 2] = 0.5f;
+		in[4 * i + 3] = 1.0f;
+	}
+	MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+	td.textureType = MTLTextureTypeTextureBuffer;
+	td.pixelFormat = MTLPixelFormatRGBA32Float;
+	td.width = N;
+	td.height = 1;
+	td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+	id<MTLTexture> tSrc = [bSrc newTextureWithDescriptor:td offset:0 bytesPerRow:N * 16];
+	id<MTLTexture> tDst = [bDst newTextureWithDescriptor:td offset:0 bytesPerRow:N * 16];
+	NSError *ce = nil;
+	id<MTLComputePipelineState> cp = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ktexbuf"] error:&ce];
+	BOOL ok = (tSrc != nil && tDst != nil && cp != nil);
+	NSString *err = nil;
+	if (ok) {
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+		[enc setComputePipelineState:cp];
+		[enc setTexture:tSrc atIndex:0];
+		[enc setTexture:tDst atIndex:1];
+		[enc setBuffer:bMeta offset:0 atIndex:0];
+		[enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+		[enc endEncoding];
+		err = finish(cb);
+		const float *out = (const float *)bDst.contents;
+		uint32_t w = *(const uint32_t *)bMeta.contents;
+		ok = !err && w == N && fabsf(out[0] - 1.0f) < 1e-3f && fabsf(out[4 * 17 + 0] - 18.0f) < 1e-3f &&
+		     fabsf(out[4 * 17 + 1] - 36.0f) < 1e-3f && fabsf(out[4 * 255 + 3] - 5.0f) < 1e-3f;
+		result("texbuf", ok, @"width=%u out[17]=(%.1f,%.1f,%.1f,%.1f) %@", w, out[4*17], out[4*17+1], out[4*17+2], out[4*17+3], err ?: @"ok");
+	} else {
+		result("texbuf", NO, @"create failed (tSrc=%d tDst=%d cp=%d err=%@)", tSrc != nil, tDst != nil, cp != nil, ce.localizedDescription);
+	}
+}
+
+/* (GPU-53) MTLTextureType2DMultisampleArray: render into 3 slices (4x MSAA), sample via texture2d_ms_array.read. */
+static void t_msarray(void)
+{
+	id<MTLTexture> msArr = texture(MTLPixelFormatRGBA8Unorm, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, ^(MTLTextureDescriptor *d) {
+		d.textureType = MTLTextureType2DMultisampleArray;
+		d.sampleCount = 4;
+		d.arrayLength = 3;
+		d.storageMode = MTLStorageModePrivate;
+	});
+	id<MTLRenderPipelineState> pw = pipeline(@"vquad", @"flat", MTLPixelFormatInvalid, ^(MTLRenderPipelineDescriptor *p) {
+		p.rasterSampleCount = 4;
+	});
+	id<MTLRenderPipelineState> pr = pipeline(@"vquad", @"fmsarr", MTLPixelFormatInvalid, nil);
+	BOOL ok = (msArr != nil && pw != nil && pr != nil);
+	uint32_t got[3] = { 0, 0, 0 };
+	NSString *err = nil;
+	if (ok) {
+		const float cols[3][4] = { {1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1} };
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		for (uint32_t sl = 0; sl < 3; sl++) {
+			MTLRenderPassDescriptor *rp = pass(msArr, nil);
+			rp.colorAttachments[0].slice = sl;
+			struct U u = kFull;
+			memcpy(u.color, cols[sl], sizeof(u.color));
+			id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+			draw(e, pw, u);
+			[e endEncoding];
+		}
+		id<MTLTexture> out[3] = { target(), target(), target() };
+		for (uint32_t sl = 0; sl < 3; sl++) {
+			id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(out[sl], nil)];
+			[e setFragmentTexture:msArr atIndex:0];
+			[e setFragmentBytes:&sl length:sizeof(sl) atIndex:0];
+			draw(e, pr, kFull);
+			[e endEncoding];
+		}
+		err = finish(cb);
+		for (uint32_t sl = 0; sl < 3; sl++) got[sl] = pixel(out[sl], 20, 20, 0);
+		ok = !err && got[0] == 0xff0000ff && got[1] == 0xff00ff00 && got[2] == 0xffff0000;
+	}
+	result("msarray", ok, @"s0=%08x s1=%08x s2=%08x %@", got[0], got[1], got[2], err ?: @"ok");
+}
+
+/* (GPU-53) Fragment MSAA / PrimID / Stencil-ref wiring: [[primitive_id]], [[sample_id]] + get_sample_position +
+ * get_num_samples (1x/2x/4x), [[sample_mask]] out & in, centroid/sample barycentrics, [[stencil]] output. */
+static void t_msaa_frag(void)
+{
+	BOOL ok = YES;
+	NSMutableString *msg = [NSMutableString string];
+
+	/* 1. [[primitive_id]]: 2 triangles (left=prim 0 red, right=prim 1 green) */
+	{
+		id<MTLTexture> t = target();
+		id<MTLRenderPipelineState> p = pipeline(@"v2tri", @"fprimid", MTLPixelFormatInvalid, nil);
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+		[e setRenderPipelineState:p];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+		[e endEncoding];
+		NSString *err = finish(cb);
+		uint32_t p0 = pixel(t, 10, 50, 0), p1 = pixel(t, 50, 50, 0);
+		BOOL good = !err && p0 == 0xff0000ff && p1 == 0xff00ff00;
+		ok &= good;
+		[msg appendFormat:@"primid=(%08x,%08x,%d) ", p0, p1, good];
+	}
+
+	/* 2. [[sample_id]] + get_sample_position + get_num_samples across 1x, 2x, 4x passes */
+	{
+		NSUInteger counts[3] = { 1, 2, 4 };
+		for (int ci = 0; ci < 3; ci++) {
+			NSUInteger n = counts[ci];
+			id<MTLTexture> rt = (n == 1) ? target() : texture(MTLPixelFormatRGBA8Unorm, 64, 64, MTLTextureUsageRenderTarget, ^(MTLTextureDescriptor *d) {
+				d.textureType = MTLTextureType2DMultisample;
+				d.sampleCount = n;
+				d.storageMode = MTLStorageModePrivate;
+			});
+			id<MTLTexture> res = (n > 1) ? target() : nil;
+			id<MTLBuffer> buf = [dev newBufferWithLength:4 * 16 options:MTLResourceStorageModeShared];
+			memset(buf.contents, 0, 64);
+			id<MTLRenderPipelineState> p = pipeline(@"vquad", @"fsampinfo", MTLPixelFormatInvalid, ^(MTLRenderPipelineDescriptor *d) {
+				d.rasterSampleCount = n;
+			});
+			MTLRenderPassDescriptor *rp = pass(rt, nil);
+			if (n > 1) {
+				rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+				rp.colorAttachments[0].resolveTexture = res;
+			}
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+			[e setFragmentBuffer:buf offset:0 atIndex:0];
+			draw(e, p, kFull);
+			[e endEncoding];
+			NSString *err = finish(cb);
+			const float *f = (const float *)buf.contents;
+			BOOL good = !err && p != nil;
+			for (NSUInteger s = 0; s < n; s++) {
+				good &= (fabsf(f[4 * s + 2] - (float)n) < 0.01f) && (fabsf(f[4 * s + 3] - (float)s) < 0.01f);
+				good &= (f[4 * s + 0] >= 0.0f && f[4 * s + 0] <= 1.0f && f[4 * s + 1] >= 0.0f && f[4 * s + 1] <= 1.0f);
+			}
+			ok &= good;
+			[msg appendFormat:@"ms%lux(n=%.0f p0=%.2f,%.2f ok=%d) ", (unsigned long)n, f[2], f[0], f[1], good];
+		}
+	}
+
+	/* 3. [[sample_mask]] out (0x5 -> 2/4 samples -> ~128 gray) + [[sample_mask]] in (0xf -> R=255) */
+	{
+		id<MTLTexture> ms = samples(MTLPixelFormatRGBA8Unorm), res = target(), resIn = target();
+		id<MTLRenderPipelineState> pOut = pipeline(@"vquad", @"fsmout", MTLPixelFormatInvalid, ^(MTLRenderPipelineDescriptor *d) { d.rasterSampleCount = 4; });
+		id<MTLRenderPipelineState> pIn = pipeline(@"vquad", @"fsmin", MTLPixelFormatInvalid, ^(MTLRenderPipelineDescriptor *d) { d.rasterSampleCount = 4; });
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		MTLRenderPassDescriptor *rp1 = pass(ms, nil);
+		rp1.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+		rp1.colorAttachments[0].resolveTexture = res;
+		id<MTLRenderCommandEncoder> e1 = [cb renderCommandEncoderWithDescriptor:rp1];
+		draw(e1, pOut, kFull); [e1 endEncoding];
+		MTLRenderPassDescriptor *rp2 = pass(ms, nil);
+		rp2.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+		rp2.colorAttachments[0].resolveTexture = resIn;
+		id<MTLRenderCommandEncoder> e2 = [cb renderCommandEncoderWithDescriptor:rp2];
+		draw(e2, pIn, kFull); [e2 endEncoding];
+		NSString *err = finish(cb);
+		uint32_t gOut = pixel(res, 16, 48, 0), gIn = pixel(resIn, 16, 48, 0), gDiag = pixel(resIn, 32, 32, 0);
+		BOOL good = !err && abs((int)(gOut & 0xff) - 128) <= 8 && (gIn & 0xff) >= 250 && abs((int)(gDiag & 0xff) - 128) <= 8;
+		ok &= good;
+		[msg appendFormat:@"smask=(%08x,%08x,diag=%08x,%d) ", gOut, gIn, gDiag, good];
+	}
+
+	/* 4. [[centroid_perspective]] + [[sample_perspective]] barycentrics in 4x MSAA */
+	{
+		id<MTLTexture> ms = samples(MTLPixelFormatRGBA8Unorm), res = target();
+		id<MTLRenderPipelineState> p = pipeline(@"vms", @"fmsbary", MTLPixelFormatInvalid, ^(MTLRenderPipelineDescriptor *d) { d.rasterSampleCount = 4; });
+		MTLRenderPassDescriptor *rp = pass(ms, nil);
+		rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+		rp.colorAttachments[0].resolveTexture = res;
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+		[e setRenderPipelineState:p];
+		[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+		[e endEncoding];
+		NSString *err = finish(cb);
+		uint32_t g = pixel(res, 32, 32, 0);
+		BOOL good = !err && abs((int)(g & 0xff) - 128) <= 8 && abs((int)((g >> 8) & 0xff) - 128) <= 8;
+		ok &= good;
+		[msg appendFormat:@"bary=%08x(%d) ", g, good];
+	}
+
+	/* 5. [[stencil]] output from fragment shader: left writes 0x5a, right writes 0x22; pass 2 tests Equal(0x5a) -> left green, right black */
+	{
+		id<MTLTexture> st = texture(MTLPixelFormatStencil8, 64, 64, MTLTextureUsageRenderTarget, nil);
+		id<MTLTexture> t1 = target(), t2 = target();
+		id<MTLRenderPipelineState> pw = pipeline(@"vquad", @"fstencilw", MTLPixelFormatInvalid, ^(MTLRenderPipelineDescriptor *d) {
+			d.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
+		});
+		id<MTLRenderPipelineState> pt = pipeline(@"vquad", @"flat", MTLPixelFormatInvalid, ^(MTLRenderPipelineDescriptor *d) {
+			d.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
+		});
+		MTLDepthStencilDescriptor *ds1 = [MTLDepthStencilDescriptor new];
+		ds1.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionAlways;
+		ds1.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+		ds1.backFaceStencil = ds1.frontFaceStencil;
+		id<MTLDepthStencilState> sWrite = [dev newDepthStencilStateWithDescriptor:ds1];
+
+		MTLDepthStencilDescriptor *ds2 = [MTLDepthStencilDescriptor new];
+		ds2.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionEqual;
+		ds2.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationKeep;
+		ds2.backFaceStencil = ds2.frontFaceStencil;
+		id<MTLDepthStencilState> sTest = [dev newDepthStencilStateWithDescriptor:ds2];
+
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		MTLRenderPassDescriptor *rp1 = pass(t1, nil);
+		rp1.stencilAttachment.texture = st;
+		rp1.stencilAttachment.loadAction = MTLLoadActionClear;
+		rp1.stencilAttachment.clearStencil = 0;
+		rp1.stencilAttachment.storeAction = MTLStoreActionStore;
+		id<MTLRenderCommandEncoder> e1 = [cb renderCommandEncoderWithDescriptor:rp1];
+		[e1 setDepthStencilState:sWrite];
+		[e1 setStencilReferenceValue:0x11]; /* shader [[stencil]] must override this! */
+		draw(e1, pw, kFull);
+		[e1 endEncoding];
+
+		MTLRenderPassDescriptor *rp2 = pass(t2, nil);
+		rp2.stencilAttachment.texture = st;
+		rp2.stencilAttachment.loadAction = MTLLoadActionLoad;
+		rp2.stencilAttachment.storeAction = MTLStoreActionDontCare;
+		struct U u = kFull;
+		u.color[0] = 0; u.color[1] = 1; u.color[2] = 0; u.color[3] = 1;
+		id<MTLRenderCommandEncoder> e2 = [cb renderCommandEncoderWithDescriptor:rp2];
+		[e2 setDepthStencilState:sTest];
+		[e2 setStencilReferenceValue:0x5a];
+		draw(e2, pt, u);
+		[e2 endEncoding];
+		NSString *err = finish(cb);
+		uint32_t left = pixel(t2, 10, 32, 0), right = pixel(t2, 50, 32, 0);
+		BOOL good = !err && left == 0xff00ff00 && right == 0xff000000;
+		ok &= good;
+		[msg appendFormat:@"stref=(%08x,%08x,%d)", left, right, good];
+	}
+
+	result("msaa_frag", ok, @"%@", msg);
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
@@ -1958,6 +2495,7 @@ int main(int argc, char **argv)
 			{ "indirect", t_indirect }, { "reflection", t_reflection }, { "scene", t_scene }, { "omni", t_omni },
 			{ "events", t_events }, { "nocopy", t_nocopy }, { "batch", t_batch },
 			{ "flatvary", t_flatvary }, { "deriv", t_deriv }, { "lodquery", t_lodquery }, { "lrz", t_lrz }, { "cull", t_cull }, { "bits", t_bits }, { "p010", t_p010 },
+			{ "gpu53caps", t_gpu53caps }, { "bc", t_bc }, { "newfmts", t_newfmts }, { "texbuf", t_texbuf }, { "msarray", t_msarray }, { "msaa_frag", t_msaa_frag },
 		};
 		setenv("HAKIOS_METAL_ALL", "1", 1);   /* the plug-in shows itself to the processes it lists alone */
 		NSString *path = @(getenv("HM3D_BUNDLE") ?: "/System/Library/Extensions/NamiMetal.bundle");

@@ -45,8 +45,7 @@
 #include <pexpert/pexpert.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
-extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
-extern void sweet_spi_mask(uint32_t intid, bool masked);
+/* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
 void sweet_geniuart_init(void);
 int sweet_geniuart_cmd(unsigned what);
 int sweet_btuart_open_k(void);
@@ -409,7 +408,7 @@ gu_isr(__unused void *arg)
 		SE_WR(M_IRQ_EN, SE_RD(M_IRQ_EN) & ~M_TX_WM_IRQ);        /* level: the writer re-arms it */
 	}
 	if (!m && !s && !dt && !dr && !got && ++gu.spurious > 100000) {
-		sweet_spi_mask(gu_intid, true);                         /* storm with nothing to show: polling only */
+		nami_kpi_irq_set_mask(gu_intid, true);                         /* storm with nothing to show: polling only */
 		gu.irq_attached = false;
 	}
 	lck_spin_unlock(&gu_spin);
@@ -532,13 +531,13 @@ gu_irq_on(bool on)
 		if (gu_intid == 0 && !nami_soc_irq(NAMI_IRQ_BT_UART, &gu_intid)) {
 			printf("SWEET BTUART: missing bt_uart board IRQ: polling only\n");
 		} else {
-			gu.irq_attached = sweet_spi_attach(gu_intid, false, gu_isr, NULL);
+			gu.irq_attached = (nami_kpi_irq_attach(gu_intid, NAMI_IRQ_LEVEL_HIGH, gu_isr, NULL) == 0);
 			if (!gu.irq_attached) {
 				printf("SWEET BTUART: INTID %u not attached: polling only\n", gu_intid);
 			}
 		}
 	} else if (gu.irq_attached) {
-		sweet_spi_mask(gu_intid, !on);
+		nami_kpi_irq_set_mask(gu_intid, !on);
 	}
 }
 

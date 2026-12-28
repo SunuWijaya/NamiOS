@@ -234,16 +234,8 @@ enum {
 };
 
 extern "C" {
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-#include "nami_sleep.h"
-extern volatile int sweet_display_off;
-int sweet_syssleep_mode_get(void);
-static volatile uint64_t sweet_syssleep_demand_dl;
-void sweet_wake_stage(int stage);
-extern volatile int sweet_sleep_on_ac;
-extern volatile uint64_t sweet_sleep_on_ac_end;
-uint64_t ml_get_hwclock(void);
-void sweet_pm_ac_eval(void);
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+#include "NamiRootDomain.h"
 #endif
 IOReturn OSKextSystemSleepOrWake( UInt32 );
 }
@@ -3225,22 +3217,18 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
 		}
 #endif
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-		nami_sleep_before_sleep();      /* PWR-22: notify drivers (e.g. Wi-Fi) before sleep */
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+		nami_pm_before_sleep();
 #endif
 		getPlatform()->sleepKernel();
 
 		// The CPU(s) are off at this point,
 		// Code will resume execution here upon wake.
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-		nami_sleep_after_wake();
-		sweet_syssleep_demand_dl = 0;
-		sweet_wake_stage(0);
-		if (nami_wake_keys_consume_rd_wake()) {
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+		if (nami_pm_after_wake_begin()) {
 			reportUserInput();
 		}
-		nami_power_external_refresh();  /* PWR-20: its poll stood still while we slept */
-		sweet_pm_ac_eval();
+		nami_pm_after_wake_end();
 #endif
 
 		clock_get_uptime(&gIOLastWakeAbsTime);
@@ -7837,8 +7825,8 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
 			err = kPMConfigPreventSystemSleep;
 			break;
 		}
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-		if (sweet_syssleep_mode_get() == 0) {
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+		if (nami_pm_sleep_disabled()) {
 			err = kPMConfigPreventSystemSleep;
 			break;
 		}
@@ -7862,21 +7850,10 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
 		// Conditions below prevent system sleep but does not prevent
 		// dark wake, and must be called from gated context.
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-		if (nami_power_external() < 0 && !sweet_sleep_on_ac) {
-			err = kPMChildPreventSystemSleep;       /* PWR-20: not read yet: as if a cable were there */
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+		if (nami_pm_prevent_idle_sleep()) {
+			err = kPMChildPreventSystemSleep;
 			break;
-		}
-		/*
-		 * PWR-14: never enter idle AP system sleep while the display is ON. Explicit
-		 * demand sleep via kern.sweet_syssleep_now=1 sets sweet_syssleep_demand_dl.
-		 */
-		if (!sweet_display_off) {
-			uint64_t ddl = sweet_syssleep_demand_dl;
-			if (ddl == 0 || mach_absolute_time() >= ddl) {
-				err = kPMChildPreventSystemSleep;
-				break;
-			}
 		}
 #endif
 
@@ -9054,16 +9031,10 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
 		}
 	}
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-	/*
-	 * PWR-22: the display or kern.sweet_syssleep changed (this XNU has no use for the message itself). A display lit in
-	 * dark wake (after a modem or alarm wake, or kept awake by the cable) makes it a full wake: in dark wake
-	 * evaluatePolicy() drops everything but its own stimuli, so iOS ran on in dark wake and the next display off never
-	 * led to sleep. With the display off: look at sleep again.
-	 */
+#if defined(ARM64_BOARD_CONFIG_NAMI)
 	if (msg & kIOPMAllowSleep) {
-		if (!sweet_display_off) {
-			reportUserInput();      /* does nothing in full wake */
+		if (nami_pm_display_is_on()) {
+			reportUserInput();
 		} else {
 			evaluatePolicy( systemDarkWake ? kStimulusDarkWakeEvaluate : kStimulusAllowSystemSleepChanged );
 		}
@@ -13587,126 +13558,4 @@ IOPMrootDomain::sleepWakeDebugSaveFile(const char *name, char *buf, int len)
 }
 
 #endif /* defined(__i386__) || defined(__x86_64__) */
-
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-extern "C" void sweet_pm_notify_syssleep_changed(void);
-extern "C" void
-sweet_pm_notify_syssleep_changed(void)
-{
-	IOPMrootDomain *rd = IOService::getPMRootDomain();
-	if (rd != NULL) {
-		rd->receivePowerNotification(kIOPMAllowSleep);
-	}
-}
-
-/*
- * PWR-14: SweetFramebuffer notifies IOPMrootDomain on display power transitions so turning
- * the screen ON exits DesiredPowerState=2 cleanly and turning it OFF allows idle sleep.
- */
-extern "C" void sweet_pm_notify_display_changed(bool off);
-extern "C" void
-sweet_pm_notify_display_changed(bool off)
-{
-	IOPMrootDomain *rd = IOService::getPMRootDomain();
-	if (rd == NULL) {
-		return;
-	}
-	if (!off) {
-		rd->requestUserActive(rd, "SweetFramebuffer display on");
-	}
-	if (sweet_syssleep_mode_get() != 0) {
-		rd->receivePowerNotification(kIOPMAllowSleep);
-	}
-}
-
-/*
- * PWR-20: no AP system sleep while a cable supplies power. The kernel driver assertion any driver would take:
- * its idle bit cancels a sleep under way and keeps the idle timer from starting one, its CPU bit also stops the
- * dark-wake and demand paths. Low battery and thermal emergencies still win, as for every assertion.
- * kern.sweet_sleep_on_ac=N drops it for N seconds, so sleep can be tested on the cable; 1 drops it until reset.
- */
-static LCK_GRP_DECLARE(sweet_ac_grp, "sweet_ac_awake");
-static LCK_MTX_DECLARE(sweet_ac_mtx, &sweet_ac_grp);
-static IOPMDriverAssertionID sweet_ac_assertion;
-static bool sweet_ac_held;
-
-static thread_call_t sweet_ac_timer;
-
-static void
-sweet_pm_ac_timer(__unused thread_call_param_t a, __unused thread_call_param_t b)
-{
-	sweet_pm_ac_eval();
-}
-
-extern "C" void
-sweet_pm_ac_eval(void)
-{
-	IOPMrootDomain *rd = IOService::getPMRootDomain();
-	if (rd == NULL) {
-		return;
-	}
-	lck_mtx_lock(&sweet_ac_mtx);
-	uint64_t now = ml_get_hwclock(), end = sweet_sleep_on_ac_end;
-	if (end != 0 && now >= end) {
-		sweet_sleep_on_ac_end = 0;
-		sweet_sleep_on_ac = 0;
-	} else if (end != 0) {
-		if (sweet_ac_timer == NULL) {
-			sweet_ac_timer = thread_call_allocate_with_options(sweet_pm_ac_timer, NULL,
-			    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
-		}
-		thread_call_enter_delayed(sweet_ac_timer, mach_absolute_time() + (end - now));
-	}
-	int ext = nami_power_external();
-	bool want = ext != 0 && !sweet_sleep_on_ac;
-	const IOPMDriverAssertionType bits = kIOPMDriverAssertionCPUBit | kIOPMDriverAssertionPreventSystemIdleSleepBit;
-	if (want && sweet_ac_assertion == kIOPMUndefinedDriverAssertionID) {
-		sweet_ac_assertion = rd->createPMAssertion(bits, kIOPMDriverAssertionLevelOn, rd, "SWEET external power");
-		sweet_ac_held = sweet_ac_assertion != kIOPMUndefinedDriverAssertionID;
-	} else if (want != sweet_ac_held && rd->setPMAssertionLevel(sweet_ac_assertion,
-	    want ? kIOPMDriverAssertionLevelOn : kIOPMDriverAssertionLevelOff) == kIOReturnSuccess) {
-		sweet_ac_held = want;
-	}
-	static int logged = -1;
-	if (logged != sweet_ac_held) {
-		logged = sweet_ac_held;
-		IOLog("SWEET SYSSLEEP: external power %d, sleep_on_ac %d: system sleep %s\n", ext, sweet_sleep_on_ac,
-		    sweet_ac_held ? "held off" : "allowed");
-	}
-	lck_mtx_unlock(&sweet_ac_mtx);
-}
-
-extern "C" void sweet_pm_notify_external_changed(int external);
-extern "C" void
-sweet_pm_notify_external_changed(int external __unused)
-{
-	sweet_pm_ac_eval();
-}
-
-extern "C" int sweet_pm_request_sleep(void);
-extern "C" int
-sweet_pm_request_sleep(void)
-{
-	if (sweet_syssleep_mode_get() == 0) {
-		return EPERM;
-	}
-	IOPMrootDomain *rd = IOService::getPMRootDomain();
-	if (rd == NULL) {
-		return ENXIO;
-	}
-	if (sweet_ac_held) {
-		IOLog("SWEET SYSSLEEP: demand sleep refused on external power (kern.sweet_sleep_on_ac=1 allows it)\n");
-		return EBUSY;
-	}
-	uint64_t grace = 0;
-	nanoseconds_to_absolutetime(60ULL * NSEC_PER_SEC, &grace);
-	sweet_syssleep_demand_dl = mach_absolute_time() + grace;
-	IOReturn ret = rd->sleepSystem();
-	if (ret != kIOReturnSuccess) {
-		sweet_syssleep_demand_dl = 0;
-	}
-	IOLog("SWEET SYSSLEEP: demand sleepSystem() -> 0x%x\n", ret);
-	return (ret == kIOReturnSuccess) ? 0 : EBUSY;
-}
-#endif /* ARM64_BOARD_CONFIG_SWEET */
 

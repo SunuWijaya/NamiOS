@@ -600,3 +600,39 @@ TEST(a_queue_dropped_inside_its_own_completion_does_not_abort) {
     std::unique_lock<std::mutex> g(m);
     CHECK(cv.wait_for(g, std::chrono::seconds(5), [&] { return ran; }));
 }
+
+// (GPU-51 Perf #7 & #9) Verify recycled slabs are not zeroed on takeSlab(zero=false) yet work cleanly,
+// and GPU timestamps are gated off in auto mode until requested via gpuTimes() or setWantGpuStamps().
+TEST(gpu51_gated_stamps_and_dirty_slab_recycle) {
+    if (getenv("HM_GPU_STAMPS") != nullptr) return;
+    Rig r;
+    // 1. Pre-populate a 256 KiB slab filled with 0xAA garbage and recycle it into the queue's slab pool.
+    std::string why;
+    auto dirty = r.queue->takeSlab(256 * 1024, &why, false);
+    CHECK(dirty != nullptr);
+    memset(dirty->contents(), 0xaa, dirty->length());
+    r.queue->giveBuffer(std::move(dirty));
+
+    // 2. Normal CB without gpuTimes() / setWantGpuStamps(): must NOT emit CP_REG_TO_MEM GPU stamps.
+    auto a = buffer(r, 4096), b = buffer(r, 4096);
+    memset(a->contents(), 0x5a, 4096);
+    auto cb1 = r.queue->commandBuffer();
+    CHECK(cb1->copy(*a, 0, *b, 0, 4096));
+    cb1->commit();
+    cb1->waitUntilCompleted();
+    CHECK(cb1->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(cb1->gpuStampedNanoseconds(), 0ll);
+    CHECK_EQ(static_cast<const uint8_t*>(b->contents())[0], uint8_t(0x5a));
+    CHECK_EQ(static_cast<const uint8_t*>(b->contents())[4095], uint8_t(0x5a));
+
+    // 3. Explicit setWantGpuStamps(true) enables stamps for that CB.
+    auto cb2 = r.queue->commandBuffer();
+    cb2->setWantGpuStamps(true);
+    CHECK(cb2->copy(*a, 0, *b, 0, 4096));
+    cb2->commit();
+    cb2->waitUntilCompleted();
+    CHECK(cb2->status() == CommandBuffer::kCompleted);
+    int64_t s = 0, e = 0;
+    CHECK(cb2->gpuTimes(&s, &e));
+    CHECK(e > s);
+}

@@ -14,7 +14,8 @@
 
 /*
  * int64_t sweet_syssleep_psci_suspend(uint32_t state, uint64_t entry_pa,
- *                                     uint64_t context_id, uint64_t *ctx_buf);
+ *                                     uint64_t context_id, uint64_t *ctx_buf,
+ *                                     bool use_hvc);
  * Returns 1 if CPU powered down and resumed via sweet_syssleep_psci_resume_entry,
  * 0 if PSCI returned without power-down, or <0 on PSCI error.
  */
@@ -42,7 +43,12 @@ LEXT(sweet_syssleep_psci_suspend)
 	mov		x1, x9
 	mov		x2, x10
 	mov		x3, x11
+	cbnz	w4, 1f
 	smc		#0
+	b		2f
+1:
+	hvc		#0
+2:
 	sxtw	x0, w0
 	ret
 

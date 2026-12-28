@@ -13,27 +13,27 @@
 #include <pexpert/pexpert.h>
 #include "nami_gpu_internal.h"
 #include "nami_kpi.h"
+#include "nami_surface.h"
 
 /*
  * redfin 1258: kern.sweet_surfkeep 0|1 (default 0 = as before; boot-arg sweetsurfkeep=1): surfaces from a recorded key
- * set (<= 9 keys, explicit IOSurfaceBytesPerRow) keep their row, no 0159/0940 rounding (iokit/Kernel/arm/SweetSurface.cpp,
+ * set (<= 9 keys, explicit IOSurfaceBytesPerRow) keep their row, no 0159/0940 rounding (iokit/Kernel/arm/nami/NamiSurface.cpp,
  * sweet_surface_layout). Takes effect for surfaces created after the change.
  */
-extern uint32_t sweet_surfkeep;
-extern uint32_t sweet_surface_keep_row(void);
 static int
 sysctl_sweet_surfkeep SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = nami_kpi_sysctl_io_number(req, (int)sweet_surface_keep_row(), sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)nami_surface_get_param(NAMI_SURF_PARAM_KEEP_ROW),
+	    sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
 	if (value < 0 || value > 2) {      /* 1096: 2 = CA archive-decode surfaces only (default) */
 		return EINVAL;
 	}
-	sweet_surfkeep = (uint32_t)value;
+	(void)nami_surface_set_param(NAMI_SURF_PARAM_KEEP_ROW, (uint32_t)value);
 	printf("SWEET SURF: surfkeep %d (%s; new surfaces)\n", value, value == 2 ? "1096: archive-decode surfaces keep their row" :
 	    value == 1 ? "1258: recorded key sets keep their row" : "every row 64-aligned");
 	return 0;
@@ -41,49 +41,53 @@ sysctl_sweet_surfkeep SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_nami_display, OID_AUTO, surfkeep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_surfkeep, "I", "SWEET SURF: explicit rows kept: 0 none, 1 <= 9 keys (1258), 2 CA archive decode only (1096, default)");
 
-/* redfin 1096: kern.sweet_surfpad (iokit/Kernel/arm/SweetSurface.cpp sweet_surface_pad): allocations cover whole 4-row groups */
-extern uint32_t sweet_surfpad, sweet_surfpad_grew;
-extern uint32_t sweet_surface_pad(void);
+/* redfin 1096: kern.sweet_surfpad (iokit/Kernel/arm/nami/NamiSurface.cpp): allocations cover whole 4-row groups */
 static int
 sysctl_sweet_surfpad SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = nami_kpi_sysctl_io_number(req, (int)sweet_surface_pad(), sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, (int)nami_surface_get_param(NAMI_SURF_PARAM_PAD_ROWS),
+	    sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
 	if (value < 0 || value > 1) {
 		return EINVAL;
 	}
-	sweet_surfpad = (uint32_t)value;
+	(void)nami_surface_set_param(NAMI_SURF_PARAM_PAD_ROWS, (uint32_t)value);
 	printf("SWEET SURF: surfpad %d (1096: allocations padded to 4-row groups; new surfaces)\n", value);
 	return 0;
 }
+static int
+sysctl_sweet_surfpad_grew SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t v = nami_surface_get_param(NAMI_SURF_PARAM_PAD_GREW);
+	return SYSCTL_OUT(req, &v, sizeof(v));
+}
 SYSCTL_PROC(_nami_display, OID_AUTO, surfpad, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_surfpad, "I", "SWEET SURF: pad allocations to whole 4-row groups for GMEM 16x4 blits (1096, default 1)");
-SYSCTL_UINT(_nami_display, OID_AUTO, surfpad_grew, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_surfpad_grew, 0,
-    "SWEET SURF: surfaces whose allocation grew by kern.sweet_surfpad (1096)");
+SYSCTL_PROC(_nami_display, OID_AUTO, surfpad_grew, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_sweet_surfpad_grew, "IU", "SWEET SURF: surfaces whose allocation grew by kern.sweet_surfpad (1096)");
 
 /* redfin 1096: kern.sweet_surfalign_limits: the alignment masks of IOSurfaceRootUserClient selector 13 */
-extern uint32_t sweet_surfalign_limits;
-extern uint32_t sweet_surface_limits_mask(void);
 static int
 sysctl_sweet_surfalign_limits SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	(void)sweet_surface_limits_mask();     /* reads the boot-arg once */
-	int error = nami_kpi_sysctl_io_number(req, (int)sweet_surfalign_limits, sizeof(value), &value, &changed);
+	uint32_t cur = nami_surface_get_param(NAMI_SURF_PARAM_ALIGN_LIMITS);
+	int error = nami_kpi_sysctl_io_number(req, (int)cur, sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
 	if (value < 0 || value > 65536 || (value > 1 && (value & (value - 1)) != 0)) {
 		return EINVAL;
 	}
-	sweet_surfalign_limits = (uint32_t)value;
+	(void)nami_surface_set_param(NAMI_SURF_PARAM_ALIGN_LIMITS, (uint32_t)value);
 	printf("SWEET SURF: surfalign_limits %d: selector 13 answers row mask %u (1096; processes that start IOSurface now)\n",
-	    value, sweet_surface_limits_mask());
+	    value, nami_surface_get_param(NAMI_SURF_PARAM_LIMITS_MASK));
 	return 0;
 }
 SYSCTL_PROC(_nami_display, OID_AUTO, surfalign_limits, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
@@ -358,18 +362,16 @@ SYSCTL_PROC(_nami_display, OID_AUTO, fps, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOC
  * the display's holds and the GPU jobs that use it (until their fence lands). +2 a 5 s klog line "SWEET SURF INUSE:
  * 5s: ...", +4 no GPU holds, +8 IOSurfaceLock waits for the GPU. SweetSurface.cpp sweet_surface_inuse_set.
  */
-extern int sweet_surface_inuse_mode(void);
-extern int sweet_surface_inuse_set(int mode);
 static int
 sysctl_sweet_surf_inuse SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
-	int error = nami_kpi_sysctl_io_number(req, sweet_surface_inuse_mode(), sizeof(value), &value, &changed);
+	int error = nami_kpi_sysctl_io_number(req, nami_surface_inuse_mode(), sizeof(value), &value, &changed);
 	if (error || !changed) {
 		return error;
 	}
-	return sweet_surface_inuse_set(value);
+	return nami_surface_inuse_set(value);
 }
 SYSCTL_PROC(_nami_display, OID_AUTO, surf_inuse, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_surf_inuse, "I", "SWEET SURF: IOSurface use counts (0 slots only, 1 all + GPU holds, +2 log, +4 no GPU, +8 lock waits)");

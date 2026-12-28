@@ -1,189 +1,181 @@
-# Porting NamiOS to Your Device
+# Porting NamiOS to your phone
 
-NamiOS is built so **one board-agnostic ARM64 boot shim** (`shim/out/Image`) and **one device-agnostic XNU kernel**
-(`MACHINE_CONFIG=NAMI`) can boot across ARM64 Android devices using live Linux FDT discovery and a declarative
-`devices/<codename>/device.toml` pack — without forking XNU or hardcoding per-phone addresses.
+One boot shim and one kernel serve every phone. What differs is data: a folder `devices/<codename>/` with a `device.toml` and a
+list of kexts. Hardware addresses are read from the Linux device tree (FDT) that your phone's bootloader passes on at boot, so a
+port usually starts with no kernel changes at all.
 
 > [!WARNING]
-> **Always start with RAM-only `fastboot boot`.** Never overwrite your phone's `boot` slot before a RAM-booted image is
-> stable, and **never** flash `abl`, `xbl`, `tz`, `modem`, `vendor_boot`, or bootloader partitions.
+> **Start from RAM with `fastboot boot`, which writes nothing.** Do not overwrite your phone's `boot` partition before a RAM boot is
+> stable. **Never** flash `abl`, `xbl`, `tz`, `modem`, `vendor_boot` or other bootloader partitions, and never relock the
+> bootloader: that can brick the phone for good.
 
 ---
 
-## 1. What works out of the box vs. what a port needs
+## 1. What to expect
 
-| Porting Tier | Example Devices | Works Immediately | What You Add / Verify |
-|---|---|---|---|
-| **Tier 1 — Same SoC (SM7250 / `lito`)** | Pixel 4a 5G (`bramble`), Pixel 5a 5G (`barbet`) | Generic shim, generic kernel, FDT discovery, Adreno 620 (`NamiMetal` + kernel), IPA 4.7, WCN399x Wi-Fi/BT, ADSP, UFS | Live `/sys/firmware/fdt` check, 6 GB `[memory]` layout, 60 Hz panel DCS driver (`periph/nami_panel_*.c`), battery profile, device firmware |
-| **Tier 2 — Sibling Snapdragon A6xx** | Pixel 4a (`sunfish`, SM7150/A618), Pixel 4 (`flame`, SM8150/A640), SM8250 phones | Generic shim, generic kernel, FDT discovery (122+ SoC keys), `nami_a6xx_catalog.h` structural entries, DWC3 USB, WCN399x/ADSP | Boot header v1–v4 params (v1: gzip kernel + appended `SHIM_DTB`), `NamiMetal` `ChipInfo` row in `metal/include/hakios-metal/a6xx_compute.hpp`, IPA SRAM row in `qcom/sweet_ipa.c`, panel driver, camera sensors |
-| **Tier 3 — Other ARM64 SoCs** | Exynos, MediaTek, Tensor, QEMU `virt` | Generic shim (`simple-framebuffer` + `cntfrq_el0` + PSCI), `NAMI_NO_DRIVERS=1` base kernel (proven booting to BSD root-wait in ~2.2 s on QEMU `virt`) | Vendor FDT resolver (`__DATA_CONST,__nami_fdt`) + pluggable drivers behind `core/nami_*.h` (storage, display/panel, GPU, touch, connectivity) — see [Building, Creating, and Releasing Kexts](building-and-releasing-kexts.md) |
+**Only the Pixel 5 has booted NamiOS.** The other packs build and pass all checks on a PC, but nobody has started them on a
+phone yet.
 
-### Device packs currently in `devices/`
+| Your phone | What is there | What you add |
+|---|---|---|
+| **Snapdragon 765G** (SM7250): Pixel 4a 5G `bramble`, Pixel 5a `barbet` | Pack, plus the Pixel 5's drivers for GPU, modem, Wi-Fi, audio and storage | Panel driver (`sofef01`, 60 Hz), STMicro FTM5 touch driver, firmware from your phone; for `barbet` also a TAS2562 amplifier driver |
+| **Snapdragon 730G / 855** (SM7150, SM8150): Pixel 4a `sunfish`, Pixel 4 `flame` | Pack, plus table entries for GPU (Adreno 618 / 640, kernel and Metal), IPA 4.2 / 4.1, pins and serial buses | As above; `flame` needs a `nt37280` panel, CS40L25A haptics and CS35L36 amplifiers |
+| **Another Snapdragon with Adreno 6xx** (for example SM8250) | Generator for a starter pack, kernel entries for Adreno 618, 619, 620, 640 and 650 | Pin and clock overrides or tables, a Metal `ChipInfo` row, an IPA row, chips on your board |
+| **Exynos, Tensor, MediaTek** | Shim and base kernel ready for them: boot header v4, entry at EL2, up to 16 CPUs in 4 clusters, GICv3/v4, ARMv9. **Tested in QEMU only** | Kexts for storage, buses, display, and everything else. There is no Metal driver for Mali or Xclipse, no PCIe, and no driver for their modems |
 
-| Pack | Device | SoC / GPU | Status | Bootfish |
-|---|---|---|---|---|
-| [`devices/redfin/`](../devices/redfin/) | Google Pixel 5 | SM7250 / Adreno 620 | **Reference (verified)** | `redfin` (`><(((o>`, red fins) |
-| [`devices/bramble/`](../devices/bramble/) | Google Pixel 4a (5G) | SM7250 / Adreno 620 | Experimental starter (FDT-first) | `bramble` (`}=((:o>`, violet/emerald) |
-| [`devices/barbet/`](../devices/barbet/) | Google Pixel 5a (5G) | SM7250 / Adreno 620 | Experimental starter (FDT-first) | `barbet` (`>{(((o>`, emerald/coral) |
-| [`devices/sunfish/`](../devices/sunfish/) | Google Pixel 4a | SM7150 / Adreno 618 | Experimental starter (FDT-first) | `sunfish` (`><((*O>`, golden-amber) |
-| [`devices/flame/`](../devices/flame/) | Google Pixel 4 | SM8150 / Adreno 640 | Experimental starter (FDT-first) | `flame` (`>>(((o>`, vermilion/amber) |
-| [`devices/munch/`](../devices/munch/) | Xiaomi POCO F4 / Redmi K40S | SM8250-AC / Adreno 650 | Experimental starter (FDT-first, header v1; host-only, FDT handoff unvalidated) | `default` (`><(((o>`, wave-blue) |
-| *(any unlisted phone)* | Generic ARM64 | Any | Automatic fallback | `default` (`><(((o>`, wave-blue) |
+### Packs in `devices/`
+
+| Pack | Phone | Chip / GPU | Boot header | Screen | Kexts | Status |
+|---|---|---|---|---|---:|---|
+| [`redfin`](../devices/redfin/) | Pixel 5 | SM7250 / Adreno 620 | v3 | 1080×2340, 90 Hz | 17 | **Reference, verified** |
+| [`bramble`](../devices/bramble/) | Pixel 4a 5G | SM7250 / Adreno 620 | v3 | 1080×2340, 60 Hz | 15 | Experimental, never booted |
+| [`barbet`](../devices/barbet/) | Pixel 5a | SM7250 / Adreno 620 | v3 | 1080×2400, 60 Hz | 14 | Experimental, never booted |
+| [`sunfish`](../devices/sunfish/) | Pixel 4a | SM7150 / Adreno 618 | v2 | 1080×2340, 60 Hz | 14 | Experimental, never booted |
+| [`flame`](../devices/flame/) | Pixel 4 | SM8150 / Adreno 640 | v2 | 1080×2280, 90 Hz | 10 | Experimental, never booted |
+| [`munch`](../devices/munch/) | POCO F4 / Redmi K40S | SM8250-AC / Adreno 650 | v1 | 1080×2400, 120 Hz | 9 | Experimental: first XNU payload reaches BSD root mount (RAM boot, kernel log captured); rootfs and drivers next |
+
+If your phone has a pack, do step 1 and go on with step 3.
 
 ---
 
-## 2. Step-by-step porting workflow
+## 2. Step by step
 
-### Step 1 — Pull your device's live Linux FDT
+You need Linux or WSL2, `adb`, `fastboot`, `dtc`, an unlocked bootloader, and root or a TWRP image for your phone.
 
-Boot your phone into Android (with `adb` + root) or TWRP recovery, and pull `/sys/firmware/fdt` (the exact live FDT
-that the bootloader hands to Linux/NamiOS). Keep the raw DTB out of git because it contains your phone's serial number.
+### Step 1: read your phone's device tree
 
-If starting from an existing starter pack (e.g. `bramble`, `barbet`, `sunfish`, `flame`):
-
-```bash
-./devices/<codename>/pull-soc.sh --emit-toml
-```
-
-Or directly from a pulled `/tmp/fdt.dtb`:
+Start Android (with root) or TWRP, connect USB, and copy the device tree the bootloader made:
 
 ```bash
-python3 -I tools/soc-args.py /tmp/fdt.dtb --emit-toml
+adb exec-out "su -c 'cat /sys/firmware/fdt'" > /tmp/<codename>.dtb    # Android with root
+adb pull /sys/firmware/fdt /tmp/<codename>.dtb                        # TWRP
 ```
 
-Inspect `/memory` and `/reserved-memory` in your DTB (`dtc -I dtb -O dts /tmp/fdt.dtb`) to verify:
-- Contiguous RAM above 4 GiB (for `[memory]` `high_phys_base`, `high_mem_size`, `panic_log_pa`)
-- Splash framebuffer (`cont_splash_region` or `simple-framebuffer`) base & size (`[display]`)
-- Boot image header version (`1`, `2`, `3`, or `4`), `boot` partition size, and where the DTB comes from:
-  `boot.img` carries it (`v2`), `vendor_boot` supplies it (`v3`/`v4`), or header `v1` has no DTB fields and
-  needs the raw DTB appended with `SHIM_DTB` (see Step 5).
+> **This file contains your phone's serial number.** Keep it out of git and do not attach it to an issue.
 
-### Step 2 — Create `devices/<codename>/device.toml`
+If your phone already has a pack, compare the two: `./devices/<codename>/pull-soc.sh --check`.
 
-Copy [`devices/bramble/device.toml`](../devices/bramble/device.toml) (for an FDT-first starter pack) or
-[`devices/redfin/device.toml`](../devices/redfin/device.toml) (for a full pack) to `devices/<codename>/device.toml`
-and fill in:
+### Step 2: make a pack
 
-- **`[device]`**: `codename`, `model`, `vendor`, `status = "experimental"`, `soc`, `gpu`, `gpu_chip_id`, `cpus`,
-  `amp`, `amp_first_p` (or explicit `cpu_clusters = ["E", ..., "M", ..., "P"]` for 3-tier SoCs), `vtimer_intid`.
-- **`[memory]`**: `high_phys_base`, `high_mem_size`, `panic_log_pa`, `splash_fb_size` matching your phone's RAM size
-  (e.g. 6 GB vs 8 GB vs 12 GB — never blindly copy Pixel 5's 8 GB `0x27f000000` onto a 6 GB phone!).
-- **`[display]`**: `panel`, `width`, `height`, `stride`, `refresh_hz`, `max_nits`, `gamut`, plus optional `early_fb_pa`
-  / `early_fb_size`.
-- **`[ios]` & `[features]` & `[buttons]`**: declarative iOS persona (`d421ap` or `d49ap`), hardware flags (`touchid`,
-  `camera_rear`, `camera_front`, `flash`, `haptics`), and physical button geometry in micrometers.
-- **`[boot]`**: `fish` (optional — defaults to `codename`, or falls back to `"default"`), `header_version`,
-  `partition_size`, `os_version`, `os_patch_level`, `minimal_cmdline`, and `[boot.defaults]`.
-- **`[soc]`**: set `fdt_first = true` while bringing up a new board so `tools/mkadt.py` relies on live FDT discovery
-  (`core/nami_fdt`) rather than requiring all 85+ `[soc.addrs]` upfront; add verified `[soc.addrs]` / `board_only_addrs`
-  as you bring up each subsystem.
+```bash
+python3 tools/fdt-to-device.py /tmp/<codename>.dtb --codename <codename> --write --check-adt
+```
 
-### Step 2b — Create `devices/<codename>/kexts.toml`
+This writes `devices/<codename>/` with four files: `device.toml`, `kexts.toml`, `device.conf` (a status table) and `pull-soc.sh`. It knows
+the Snapdragon SDM845, SM7150, SM7250, SM8150, SM8250, SM8350, SM8450 and SM8550. Add `--vendor`, `--model`, `--header-version` or
+`--partition-size` where it guesses wrong. For any other chip, start from its output and fill in the rest by hand.
 
-Add a thin selection manifest naming only the kexts from the central [`kexts/`](../kexts/README.md) registry that match
-your phone's SoC and board ICs (see [`devices/sunfish/kexts.toml`](../devices/sunfish/kexts.toml) or
-[`devices/flame/kexts.toml`](../devices/flame/kexts.toml) for examples). Omit panel or peripheral ICs that differ from
-Pixel 5 so FDT / `simple-framebuffer` or a future `kexts/periph/<type>/<Name>/` kext can plug in cleanly.
+**Check these values yourself.** Mistakes here cause most early failures:
 
-Verify your pack and kext selection parse cleanly, satisfy dependency closure, and build a valid ADT:
+| In `device.toml` | What to check |
+|---|---|
+| `[memory]` | `high_phys_base`, `high_mem_size` and `panic_log_pa` fit **your** RAM size and stay clear of `/reserved-memory`. Look with `dtc -I dtb -O dts /tmp/<codename>.dtb`. Never copy the Pixel 5's 8 GB values to a 6 GB phone |
+| `[device]` | `cpus`, and the fast cores: `amp_first_p`, or for three kinds of core `cpu_clusters = ["E", "E", "E", "E", "M", "M", "M", "P"]` |
+| `[display]` | `width`, `height`, `stride`, `refresh_hz`, `panel` |
+| `[boot]` | `header_version` (2, 3 or 4) and `partition_size` of your `boot` partition |
+| `[soc]` | `fdt_first = true` while you bring the phone up. Then only add addresses that the device tree does not have |
+| `[features]` | Off for hardware your phone does not have, for example `touchid = false` |
+
+Values in `device.toml` always win over the live device tree.
+
+On a Snapdragon without built-in pin or clock tables (they exist for SM7250, SM7150 and SM8150), set `tlmm_pin_tiles` and
+`geni_clk_override` under `[soc]`. The formats are next to their parsers, `tlmm_parse_override_str()` in `qcom/nami_tlmm.c` and
+`geni_try_board_clk_override()` in `qcom/nami_geni.c`.
+
+Then look through `kexts.toml`. Leave out kexts for chips your phone does not have; without a panel kext the
+screen keeps running in the mode the bootloader left it in. [kexts/README.md](../kexts/README.md) lists all kexts and their dependencies.
+
+### Step 3: check on the PC
 
 ```bash
 python3 tools/build-device-kexts.py --all-devices --check-sync
-NAMI_DEVICE=<codename> python3 -c "from installer.catalog import ACTIVE_DEVICE; print(ACTIVE_DEVICE.codename, ACTIVE_DEVICE.model, ACTIVE_DEVICE.status)"
-python3 tools/mkadt.py /tmp/<codename>.adt --device <codename> --highmem --dump | head -40
+python3 tools/mkadt.py /tmp/<codename>.adt --device <codename> --highmem
+./installer/ios27-installer --device <codename> check --bringup
+python3 tools/qemu-smoke.py
 ```
 
-### Step 3 — *(Optional)* Give your device its own bootfish
+The last one starts the base kernel without any driver in QEMU and takes a few seconds once that kernel is built. To come closer to
+your phone, add `--cpus 8`, `--cpu max` (ARMv9) or `--el2` (bootloaders that enter at EL2).
 
-Every device not yet listed in [`xnu/src/bsd/dev/nami/core/nami_bootfish_art.h`](../xnu/src/bsd/dev/nami/core/nami_bootfish_art.h)
-automatically gets the **default wave-blue NamiOS fish** scaled cleanly to its framebuffer. To give your model its own
-little fish:
+### Step 4: first start, from RAM
 
-1. Add one `struct nami_bootfish_spec` entry (no pointer fields — keeps zero `R_AARCH64_ABS64` relocations in the shim)
-   to `nami_bootfish_catalog[]` in `nami_bootfish_art.h` with your `id`, lowercase FDT `match` strings, ASCII cells,
-   palette, and 4-frame `dy` wave.
-2. Set `fish = "<id>"` under `[boot]` in `devices/<codename>/device.toml`.
-3. Render and verify all frames on your PC:
+`--bringup` makes a small boot image without any Apple or vendor file. It shows the kernel's log on the screen and starts a USB
+console. It cannot start iOS.
+
+```bash
+./installer/ios27-installer --device <codename> build --bringup --output /tmp/bringup
+./installer/ios27-installer --device <codename> flash --mode ram-boot --output /tmp/bringup
+```
+
+- With boot header v2 (`sunfish`, `flame`), add `--dtb /tmp/<codename>.dtb` to `build`.
+- Add `--kexts DIR` for your drivers. Try the first start without them, then with `QcomSoC` alone.
+- The kernel comes from your own build or from a `namios-oss-*.tar.gz` release in the inputs folder.
+
+### Step 5: when it stops
+
+Go to fastboot mode **before the next start**, because each start overwrites the last one's log, and run:
+
+```bash
+./installer/ios27-installer --device <codename> report --recovery <your-twrp>.img --screen "what the screen showed"
+```
+
+You get one file that says how far the boot came, with private data removed ([details](../installer/README.md#when-a-boot-fails)). If it
+finds no log, the shim could not use your phone's storage. Build a shim that never writes and keeps its log on the screen:
+
+```bash
+NAMI_DEVICE=<codename> SHIM_CFLAGS="-DSHIM_NO_UFS_WRITE -DSHIM_HOLDLOG" bash shim/build.sh "" /tmp/probe.img
+```
+
+### Step 6: bring up the hardware, in this order
+
+| | Part | How to see that it works |
+|---:|---|---|
+| 1 | Device tree, CPUs, USB network | `sysctl nami.board.source nami.board.missing nami.board.fdt_counts nami.sched.cpu_topology nami.sec.hw_pac` |
+| 2 | Kexts | `sysctl nami.board.kexts` lists them |
+| 3 | Storage (`core/nami_blkdev.h`) | The root disk appears. `qcom/nami_ufs.c` covers Qualcomm UFS |
+| 4 | Display and panel (`core/nami_display.h`, `core/nami_panel.h`) | The bootloader's picture first, then your panel kext for refresh rate, brightness and sleep |
+| 5 | Touch and buttons | Touches arrive in iOS |
+| 6 | GPU: `qcom/nami_a6xx_catalog.h` in the kernel, `metal/include/hakios-metal/a6xx_compute.hpp` for Metal | The Home Screen draws through Metal |
+| 7 | Wi-Fi, Bluetooth, audio, modem (`qcom/nami_ipa.c` has a row per IPA version), haptics, sensors | From the iOS app that uses it |
+| 8 | Camera and video | Preview, photo and playback in iOS |
+
+For a chip without a driver, write a kext behind the matching `core/nami_*.h` interface:
+[building-and-releasing-kexts.md](building-and-releasing-kexts.md). Write it against `core/nami_bus.h`, and it works on every SoC that
+has a bus driver. [tools.md](tools.md) lists the scripts and on-phone programs that help you look inside.
+
+A driver that starts is not the same as a feature that works. Note both separately in `device.conf`.
+
+### Step 7: build the full image
+
+This needs your iOS IPSW and firmware from your phone ([list](../installer/README.md#what-you-need-to-bring)):
+
+```bash
+./installer/ios27-installer --device <codename> check --inputs ~/namios-inputs
+./installer/ios27-installer --device <codename> build --inputs ~/namios-inputs --output ~/namios-out
+```
+
+Test it with `flash --mode ram-boot` before you install anything.
+
+### Step 8: send it upstream
+
+Open a pull request as soon as the pack builds, even if little works. An experimental pack helps the next person, and it stays in
+step with the kernel.
+
+- Keep phone facts in `devices/<codename>/`. No `#ifdef` for a phone in `core/`, `shim/` or `installer/`.
+- Put chip support where others can use it: a kext in `kexts/`, a row in a table.
+- Set `status = "experimental"` and say honestly what was tested and how.
+- Never commit device trees, firmware or Apple files.
+
+[CONTRIBUTING.md](../CONTRIBUTING.md) has the full checklist, also for work done with AI agents.
+
+---
+
+## Optional: your own bootfish
+
+Phones without their own fish get the wave-blue one. To add yours, put an entry in `nami_bootfish_catalog[]` in
+[`nami_bootfish_art.h`](../xnu/src/bsd/dev/nami/core/nami_bootfish_art.h) (no pointer fields: the shim cannot relocate them), set
+`fish = "<id>"` under `[boot]`, and draw all frames on the PC:
 
 ```bash
 mkdir -p /tmp/bf && cc -O2 -Wall -Wextra -o /tmp/bf-test tools/tests/bootfish-render.c && /tmp/bf-test /tmp/bf
 ```
-
-### Step 4 — Verify generic kernel health on QEMU before touching hardware
-
-```bash
-python3 tools/layer-audit.py --check
-python3 tools/check-nami-abi.py --check
-python3 tools/xnu-diff-audit.py --check
-python3 tools/qemu-smoke.py
-```
-
-`tools/qemu-smoke.py` boots a `NAMI_NO_DRIVERS=1` (`0/52` hardware drivers) kernel + generic `shim/out/Image` on
-`qemu-system-aarch64 -M virt,gic-version=3` to BSD root-wait in ~2.2 s with 0 panics.
-
-### Step 5 — First RAM-only boot on the target phone
-
-1. Build the generic boot shim and wrap it for your device:
-   ```bash
-   NAMI_DEVICE=<codename> bash shim/build.sh /tmp/<codename>.payload /tmp/<codename>-boot.img
-   ```
-   Header v1 devices (such as `munch`) are supported with `kernel_compression = "gzip"` in `[boot]` and an
-   appended raw DTB:
-   ```bash
-   NAMI_DEVICE=<codename> SHIM_DTB=/tmp/<codename>.dtb bash shim/build.sh /tmp/<codename>.payload /tmp/<codename>-boot.img
-   ```
-   `shim/build.sh` validates the DTB header (magic `d00dfeed`, totalsize, offsets) and stages the appended
-   kernel+DTB stream in a temp directory removed on exit, so no raw DTB is written under `shim/out/`.
-2. Boot from RAM only (never flashes storage):
-   ```bash
-   fastboot boot /tmp/<codename>-boot.img
-   ```
-3. Start minimal (`-v` on cmdline so the shim renders its log to the framebuffer, or capture `SWEETSHL` + `NAMIFDT`
-   once USB Ethernet `ue0` comes up).
-4. When it stops, restarts or stays black, ask the phone why. Go to fastboot mode and run this before the next boot:
-   ```bash
-   NAMI_DEVICE=<codename> ./installer/ios27-installer report --recovery <your-twrp>.img
-   ```
-   The file it writes says how far the boot got, with private data removed
-   ([what it reads](../installer/README.md#when-a-boot-fails)). If no log was found, the shim could not use the storage:
-   build it with `SHIM_CFLAGS="-DSHIM_NO_UFS_WRITE -DSHIM_HOLDLOG"`, which keeps its log on the screen, page by page.
-5. Bring up subsystems in order:
-   1. **Early boot & console / USB Ethernet (`ue0`)**: verify `nami.fdt.present=1`, `nami.board.source`, CPU topology
-      (`nami.sched.cpu_topology`), and `nami.sec.hw_pac`.
-   2. **Block storage (`core/nami_blkdev.h`)**: UFS (`qcom/sweet_ufs.c`) works on Qualcomm UFS hosts via FDT; other
-      storage controllers register via `nami_blkdev_register()`.
-   3. **Display & panel (`core/nami_display.h` + `core/nami_panel.h`)**: linear splash scanout works first; add a small
-      `periph/nami_panel_<name>.c` for native refresh rate, brightness, and sleep/wake blanking.
-   4. **Touch & buttons (`SweetHID`)**, then **GPU (`qcom/nami_a6xx_catalog.h` + `metal/` `ChipInfo`)**, then
-      **Wi-Fi, Bluetooth, audio, cellular (IPA), haptics, sensors, camera (`core/nami_camera.h`), and video (`core/nami_video.h`)**.
-
-> **Something doesn't come up?** [tools.md](tools.md) lists the diagnostic scripts and on-phone programs by purpose: log and trace
-> readers, register and memory peeks, screenshots, benchmarks.
-
-### Step 6 — Package with the local installer
-
-Once RAM-boot is working, the installer reads `devices/<codename>/device.toml` (including the TWRP device guard and
-output filenames) when you set `NAMI_DEVICE=<codename>`:
-
-```bash
-NAMI_DEVICE=<codename> ./installer/ios27-installer check --inputs ~/namios-inputs
-NAMI_DEVICE=<codename> ./installer/ios27-installer build --inputs ~/namios-inputs --output ~/namios-out
-```
-
-See [`installer/README.md`](../installer/README.md) for required user-supplied inputs (IPSW + device firmware).
-
-### Step 7 — Upstream your device pack (don't fork and forget!)
-
-Once your device pack builds cleanly (even as an `experimental` starter pack or partial bring-up), **open an upstream
-PR** instead of keeping a diverging fork:
-
-- Keep all board facts in `devices/<codename>/device.toml` (`[device]`, `[memory]`, `[display]`, `[ios]`, `[boot]`,
-  `[soc]`) and your kext selection in `devices/<codename>/kexts.toml` — never add per-device `#ifdef`s to `core/`,
-  `shim/`, or `installer/`, and never duplicate kext source lists out of `kexts/`.
-- If you added a new panel driver, IPA version row, Adreno `ChipInfo` row, or peripheral backend, put it behind the
-  appropriate `core/nami_*.h` interface so every other device using the same chip benefits automatically.
-- Mark your device pack's `status` and verification level honestly (`host-only` / `verified (driver)` /
-  `verified (userland)` / `human-verified`), run all pre-PR audits, and never commit raw DTBs or proprietary firmware.
-
-See **[CONTRIBUTING.md](../CONTRIBUTING.md)** for the full upstream PR checklist (including instructions for AI-assisted
-porting sessions).

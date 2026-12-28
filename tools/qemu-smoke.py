@@ -190,6 +190,8 @@ def run_qemu(
     verbose: bool,
     extra_expect: list[str] | None = None,
     forbid_patterns: list[str] | None = None,
+    el2: bool = False,
+    cpu_model: str = "cortex-a76",
 ) -> tuple[bool, list[str], str, float, str | None]:
     milestones = build_milestones(cpus, extra_expect=extra_expect)
     forbid_res = [re.compile(p) for p in (forbid_patterns or [])]
@@ -197,10 +199,11 @@ def run_qemu(
     panic_line: str | None = None
     lines: list[str] = []
 
+    machine = "virt,gic-version=3,virtualization=on" if el2 else "virt,gic-version=3"
     cmd = [
         qemu_bin,
-        "-M", "virt,gic-version=3",
-        "-cpu", "cortex-a76",
+        "-M", machine,
+        "-cpu", cpu_model,
         "-smp", str(cpus),
         "-m", str(memory_mb),
         "-display", "none",
@@ -296,7 +299,9 @@ def main() -> int:
     ap.add_argument("--build", action="store_true", help="build NAMI_NO_DRIVERS=1 kernel before booting")
     ap.add_argument("--rebuild-shim", action="store_true", help="rebuild shim/out/Image before booting")
     ap.add_argument("--allow-drivers", action="store_true", help="skip 0-driver symbol check on kernel")
-    ap.add_argument("--cpus", type=int, default=4, help="number of SMP vCPUs (default: 4)")
+    ap.add_argument("--cpus", type=int, default=4, help="number of SMP vCPUs (1..16, default: 4)")
+    ap.add_argument("--cpu", default="cortex-a76", help="QEMU -cpu model (default: cortex-a76; e.g. max for ARMv9)")
+    ap.add_argument("--el2", action="store_true", help="enable QEMU virtualization=on so shim enters at EL2")
     ap.add_argument("--memory-mb", type=int, default=2048, help="QEMU RAM in MiB (default: 2048)")
     ap.add_argument("--timeout", type=float, default=25.0, help="boot timeout in seconds (default: 25)")
     ap.add_argument("--settle", type=float, default=1.5, help="post-milestone settle window in seconds (default: 1.5)")
@@ -316,8 +321,8 @@ def main() -> int:
         print("ERROR: qemu-system-aarch64 not found (install qemu-system-arm)", file=sys.stderr)
         return 2
 
-    if args.cpus < 1 or args.cpus > 8:
-        print(f"ERROR: --cpus must be 1..8 (got {args.cpus})", file=sys.stderr)
+    if args.cpus < 1 or args.cpus > 16:
+        print(f"ERROR: --cpus must be 1..16 (got {args.cpus})", file=sys.stderr)
         return 2
 
     cmdline = args.cmdline or f"debug=0x8 serial=3 -v keepsyms=1 cpus={args.cpus}"
@@ -410,6 +415,8 @@ def main() -> int:
             verbose=args.verbose,
             extra_expect=args.expect,
             forbid_patterns=args.forbid,
+            el2=args.el2,
+            cpu_model=args.cpu,
         )
 
     if args.log:

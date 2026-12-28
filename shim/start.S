@@ -1,13 +1,14 @@
 /*
- * flame boot shim entry: arm64 Linux Image header so Qualcomm ABL treats
- * us like a kernel. ABL enters at EL1, MMU/D-cache off, x0 = DTB pointer.
+ * Generic ARM64 NamiOS boot shim entry: arm64 Linux Image header so Android
+ * bootloaders (ABL, U-Boot, Samsung S-Boot, MediaTek LK) treat us like a
+ * Linux kernel. Supports both EL1 and EL2 entry, MMU/D-cache off, x0 = DTB.
  */
 	.section .text.head, "ax"
 	.globl _head
 _head:
 	b	_start			/* code0 */
 	.long	0			/* code1 */
-	.quad	0x80000			/* text_offset: Google's ABL wants Linux's 0x80000 */
+	.quad	0x80000			/* text_offset: ABL/Linux standard 0x80000 */
 	.quad	_end			/* image_size (linked at 0) */
 	.quad	0xa			/* flags: LE, 4K pages, place anywhere */
 	.quad	0			/* res2 */
@@ -16,11 +17,57 @@ _head:
 	.ascii	"ARM\x64"		/* magic */
 	.long	0			/* res5 (PE offset) */
 
+/*
+ * Drop cleanly from EL2 to EL1h when the bootloader enters at EL2 (e.g. Pixel
+ * Tensor, Exynos, MediaTek, or QEMU virtualization=on). Matches XNU start.s:
+ * HCR_EL2.RW=1, CNTHCTL_EL2=3, CNTVOFF_EL2=0, ICC_SRE_EL2 (when GICv3+ present),
+ * CPTR_EL2=0, clean ARMv8/v9 SCTLR_EL1 (MMU/C/I/BTI/MTE off), CPACR_EL1 FPEN=3
+ * (SVE disabled), and eret to EL1h. Preserves x0 and x19; clobbers x1.
+ */
+.macro drop_el2_to_el1 el1_label
+	mrs	x1, CurrentEL
+	cmp	x1, #0x8
+	b.ne	\el1_label
+	mov	x1, #(1 << 31)		/* HCR_EL2.RW = 1 (AArch64 EL1), no stage-2 */
+	msr	hcr_el2, x1
+	msr	vttbr_el2, xzr
+	msr	cptr_el2, xzr		/* no FP/SIMD/trace traps; SVE trapped until enabled */
+	msr	mdcr_el2, xzr
+	mov	x1, #3			/* EL1PCTEN | EL1PCEN */
+	msr	cnthctl_el2, x1
+	msr	cntvoff_el2, xzr
+	/* Enable GICv3/v4 system-register access at EL1 if GIC CPU interface exists. */
+	mrs	x1, id_aa64pfr0_el1
+	ubfx	x1, x1, #24, #4		/* GIC field [27:24] */
+	cbz	x1, 90f
+	mrs	x1, s3_4_c12_c9_5	/* ICC_SRE_EL2 */
+	orr	x1, x1, #1		/* SRE (bit 0) */
+	orr	x1, x1, #8		/* Enable (bit 3) */
+	msr	s3_4_c12_c9_5, x1
+	isb
+90:
+	/* Known ARMv8/v9 SCTLR_EL1 RES1 bits (0x30d00800), M/C/I/BTI/MTE off. */
+	movz	x1, #0x0800
+	movk	x1, #0x30d0, lsl #16
+	msr	sctlr_el1, x1
+	mov	x1, #(3 << 20)		/* CPACR_EL1.FPEN=0b11, ZEN=0b00 (SVE off) */
+	msr	cpacr_el1, x1
+	isb
+	adrp	x1, \el1_label
+	add	x1, x1, :lo12:\el1_label
+	msr	elr_el2, x1
+	mov	x1, #0x3c5		/* DAIF masked, AArch64 EL1h */
+	msr	spsr_el2, x1
+	eret
+\el1_label:
+.endm
+
 	.text
 	.globl _start
 _start:
 	msr	daifset, #0xf
-	mov	x19, x0			/* DTB pointer from ABL */
+	mov	x19, x0			/* DTB pointer from bootloader */
+	drop_el2_to_el1 _start_el1
 	msr	spsel, #1
 	adrp	x1, _stack_top
 	add	x1, x1, :lo12:_stack_top
@@ -33,7 +80,7 @@ _start:
 	ic	iallu
 	dsb	sy
 	isb
-	mrs	x20, sctlr_el1		/* as ABL left it, for XNU */
+	mrs	x20, sctlr_el1		/* as bootloader/EL2-drop left it, for XNU */
 	orr	x1, x20, #(1 << 12)
 	msr	sctlr_el1, x1
 	isb
@@ -53,10 +100,11 @@ _start:
 3:	wfe
 	b	3b
 
-/* PSCI CPU_ON target. x0 = context id = cpu index (1..7). */
+/* PSCI CPU_ON target. x0 = context id = cpu index (1..15). */
 	.globl secondary_entry
 secondary_entry:
 	msr	daifset, #0xf
+	drop_el2_to_el1 _secondary_el1
 	msr	spsel, #1
 	adrp	x1, _sec_stacks
 	add	x1, x1, :lo12:_sec_stacks

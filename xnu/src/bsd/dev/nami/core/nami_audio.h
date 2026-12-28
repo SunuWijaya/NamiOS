@@ -49,7 +49,10 @@ struct nami_amp_ops {
 	void (*select)(uint32_t mask);
 	bool (*dsp_active)(void);
 	int  (*set_dsp)(int on);
+	/* Legacy optional Qualcomm SPMI PMIC GPIO hook (deprecated for non-Qualcomm boards; NULL if unused). */
 	int  (*pmic_gpio)(unsigned sid, unsigned peripheral, int high);
+	/* Vendor-neutral optional amplifier GPIO control hook (SYS-44). */
+	int  (*gpio_set)(uint32_t gpio_id, int high);
 };
 
 void     nami_audio_register_speaker_io(void (*fn)(bool active));
@@ -74,6 +77,7 @@ void     nami_amp_select(uint32_t mask);
 bool     nami_amp_dsp_active(void);
 int      nami_amp_set_dsp(int on);
 int      nami_amp_pmic_gpio(unsigned sid, unsigned peripheral, int high);
+int      nami_amp_gpio_set(uint32_t gpio_id, int high);
 
 #ifdef __cplusplus
 }

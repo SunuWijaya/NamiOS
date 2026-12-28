@@ -660,27 +660,39 @@ def cmd_slot_check(a):
     try:
         slot = fb_var(fb, 'current-slot') or 'a'
         unb = fb_var(fb, f'slot-unbootable:{slot}')
+        succ = fb_var(fb, f'slot-successful:{slot}')
         retry = fb_var(fb, f'slot-retry-count:{slot}')
     except subprocess.TimeoutExpired:
         print('slot-check: fastboot did not answer (phone not in fastboot?)')
         return
     b = load(BOOTED)
-    # HK-05 hardware fix: ABL decrements slot-retry-count during `fastboot boot` too; when retry==1 before boot,
-    # ABL hits 0 and drops right back to fastboot! Proactively reset `--set-active` when retry <= 2 or unbootable.
-    low_retry = retry is not None and retry.isdigit() and int(retry) <= 2
-    if unb == 'yes' or low_retry:
+    # KRN-22 (Option A):
+    # - With --reset (after flash-boot): unconditionally run --set-active=<slot> so the newly
+    #   flashed build clears slot-successful and starts with full tries (must prove itself).
+    # - On normal checks (before RAM boot): if slot-successful==yes and slot-unbootable!=yes,
+    #   ABL does NOT decrement slot-retry-count on RAM boots, so preserve the earned mark!
+    # - Otherwise (unmarked or unbootable), keep HK-05 guard: reset when retry <= 2 or unbootable.
+    force_reset = bool(getattr(a, 'reset', False))
+    already_succ = (unb != 'yes') and (succ == 'yes')
+    low_retry = (not already_succ) and retry is not None and retry.isdigit() and int(retry) <= 2
+    if force_reset or unb == 'yes' or low_retry:
         r = subprocess.run([fb, f'--set-active={slot}'], capture_output=True, text=True, timeout=30)
         ok = r.returncode == 0
-        why = f'marked unbootable (retry {retry})' if unb == 'yes' else f'low retry count ({retry} <= 2)'
+        if force_reset:
+            why = f'flash reset requested (was successful={succ}, retry={retry})'
+        elif unb == 'yes':
+            why = f'marked unbootable (retry {retry})'
+        else:
+            why = f'low retry count ({retry} <= 2, successful={succ})'
         journal('slot-reset', args=slot, rc=r.returncode,
                 detail=f'{a.when}: slot {slot} had {why}; fastboot --set-active={slot} '
                        + ('done' if ok else 'FAILED: ' + (r.stderr or r.stdout).strip()[:160]))
-        print(f'slot {slot} had {why} -> --set-active={slot}: {"ok" if ok else "FAILED"}')
+        print(f'slot {slot} {why} -> --set-active={slot}: {"ok" if ok else "FAILED"}')
     elif unb is None:
         print(f'slot-check: no slot-unbootable answer for slot {slot} (fastboot not reachable?)')
         return
     elif a.verbose:
-        print(f'slot {slot} bootable (retry count {retry})')
+        print(f'slot {slot} bootable (successful={succ}, retry count {retry})')
     if b.get('slot_check') == 'pending':
         b['slot_check'] = f'done {iso()} ({unb})'
         save(BOOTED, b)
@@ -818,6 +830,7 @@ def main():
     p.add_argument('--uuid'); p.add_argument('--boottime'); p.add_argument('--quiet', action='store_true')
     p.set_defaults(f=cmd_observe)
     p = sp.add_parser('slot-check'); p.add_argument('--when', default='check'); p.add_argument('--verbose', action='store_true')
+    p.add_argument('--reset', action='store_true', help='KRN-22 Option A: unconditionally --set-active to clear successful and reset tries after flashing')
     p.set_defaults(f=cmd_slot_check)
     p = sp.add_parser('image'); p.set_defaults(f=cmd_image)
     p = sp.add_parser('status'); p.add_argument('--uuid'); p.add_argument('--boottime'); p.set_defaults(f=cmd_status)

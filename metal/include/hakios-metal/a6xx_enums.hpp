@@ -69,20 +69,24 @@ enum a6xx_tile_mode : uint32_t {
 // pixel formats: the sRGB ones are the UNORM format plus TEX_CONST_0_SRGB, BGRA8 is 8_8_8_8_UNORM with SWAP WXYZ.
 enum a6xx_format : uint32_t {
     FMT6_A8_UNORM = 2,             // a6xx.xml.h:63   A8Unorm: the TP returns (0, 0, 0, a) and the RB writes alpha (fd6_format_table.c:53 _TC)
-    FMT6_8_UNORM = 3,              // a6xx.xml.h:64   R8Unorm
-    FMT6_5_5_5_1_UNORM = 10,       // a6xx.xml.h:69   BGR5A1Unorm with SWAP = WXYZ (fd6_format_table.c:111 _TC(B5G5R5A1_UNORM))
+    FMT6_8_UNORM = 3,              // a6xx.xml.h:64   R8Unorm, R8Unorm_sRGB
+    FMT6_4_4_4_4_UNORM = 8,        // a6xx.xml.h:68   ABGR4Unorm with SWAP = XYZW (fd6_format_table.c:119 _TC(A4B4G4R4_UNORM))
+    FMT6_5_5_5_1_UNORM = 10,       // a6xx.xml.h:69   BGR5A1Unorm (WXYZ) and A1BGR5Unorm RB (XYZW) (fd6_format_table.c:111,114)
+    FMT6_1_5_5_5_UNORM = 12,       // a6xx.xml.h:70   A1BGR5Unorm linear TP with SWAP = WXYZ (fd6_format_table.c:409,432)
     FMT6_5_6_5_UNORM = 14,         // a6xx.xml.h:71   B5G6R5Unorm with SWAP = WXYZ (fd6_format_table.c:108 _TC(B5G6R5_UNORM))
     FMT6_8_UINT = 5,               // a6xx.xml.h:66   a stencil plane (S8_UINT: fd6_format_table.c, the 2D engine's clear of it)
     FMT6_16_UNORM = 21,            // a6xx.xml.h:77   R16Unorm (fd6_format_table.c:70 VTC)
     FMT6_16_UINT = 24,             // a6xx.xml.h:80   R16Uint (:72 VTC)
     FMT6_16_SINT = 25,             // a6xx.xml.h:81   R16Sint (:73 VTC)
     FMT6_16_FLOAT = 23,            // a6xx.xml.h:79   R16Float (fd6_format_table.c:76 VTC)
-    FMT6_8_8_UNORM = 15,           // a6xx.xml.h:72   RG8Unorm
+    FMT6_8_8_UNORM = 15,           // a6xx.xml.h:72   RG8Unorm, RG8Unorm_sRGB
     FMT6_8_8_8_8_UNORM = 48,       // a6xx.xml.h:86   RGBA8Unorm, RGBA8Unorm_sRGB, and with SWAP = WXYZ the BGRA8 pair
+    FMT6_9_9_9_E5_FLOAT = 53,      // a6xx.xml.h:91   RGB9E5Float, sampled only (fd6_format_table.c:217 _T_(R9G9B9E5_FLOAT))
     FMT6_32_FLOAT = 74,            // a6xx.xml.h:105  R32Float
     FMT6_32_UINT = 75,             // a6xx.xml.h:106  a raw buffer: one dword per element; R32Uint
     FMT6_10_10_10_2_UNORM = 54,    // a6xx.xml.h:92  RGB10A2 to the TP (fd6_format_table.c:202 FMT(R10G10B10A2_UNORM, ..., 10_10_10_2_UNORM_DEST))
     FMT6_10_10_10_2_UNORM_DEST = 55,   // a6xx.xml.h:93  ...and to the RB and the 2D engine's destination: the colour column
+    FMT6_10_10_10_2_UINT = 58,     // a6xx.xml.h:95  RGB10A2Uint (fd6_format_table.c:207 VTC(R10G10B10A2_UINT))
     FMT6_11_11_10_FLOAT = 66,      // a6xx.xml.h:97  R11G11B10 float, red in the low bits (fd6_format_table.c:216 VTC(R11G11B10_FLOAT, 11_11_10_FLOAT, WZYX))
     FMT6_16_16_FLOAT = 69,         // a6xx.xml.h:100  a half2 vertex attribute (fd6_format_table.c:155 VTC(R16G16_FLOAT, 16_16_FLOAT, WZYX))
     FMT6_16_16_16_16_FLOAT = 98,   // a6xx.xml.h:116  RGBA16Float
@@ -133,6 +137,17 @@ enum a6xx_format : uint32_t {
     FMT6_ETC2_RGB8 = 176,          // a6xx.xml.h:161
     FMT6_ETC2_RGBA8 = 177,
     FMT6_ETC2_RGB8A1 = 178,
+    // BC1-BC7 (DXT/RGTC/BPTC), 4 x 4 blocks of 8 or 16 bytes: sampled alone (fd6_format_table.c:301-322, _T_ rows)
+    FMT6_DXT1 = 179,               // a6xx.xml.h:164
+    FMT6_DXT3 = 180,               // a6xx.xml.h:165
+    FMT6_DXT5 = 181,               // a6xx.xml.h:166
+    FMT6_RGTC1_UNORM = 183,        // a6xx.xml.h:167
+    FMT6_RGTC1_SNORM = 184,        // a6xx.xml.h:168
+    FMT6_RGTC2_UNORM = 187,        // a6xx.xml.h:169
+    FMT6_RGTC2_SNORM = 188,        // a6xx.xml.h:170
+    FMT6_BPTC_UFLOAT = 190,        // a6xx.xml.h:171
+    FMT6_BPTC_FLOAT = 191,         // a6xx.xml.h:172
+    FMT6_BPTC = 192,               // a6xx.xml.h:173
     FMT6_ASTC_4x4 = 193,           // a6xx.xml.h:174
     FMT6_ASTC_5x4 = 194,           // a6xx.xml.h:175
     FMT6_ASTC_5x5 = 195,           // a6xx.xml.h:176

@@ -33,7 +33,7 @@
 #include "nami_bb.h"
 #include "nami_ipa.h"
 
-extern void sweet_smc(uint64_t x[8]);
+#include "nami_qcom_scm.h"
 extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
 extern int sweet_rpmh_arc_top(const char *res, uint32_t *top_out);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -628,7 +628,7 @@ static int64_t
 pas_scm(uint32_t cmd, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *r1)
 {
 	uint64_t x[8] = { SCM_PIL(cmd), arginfo, a, b, c, 0, 0, 0 };
-	sweet_smc(x);
+	nami_qcom_scm_call(x);
 	if (r1 != NULL) {
 		*r1 = x[1];
 	}
@@ -652,7 +652,7 @@ co_ptr(struct co_win *cm, uint64_t pa)
 	uint64_t win = pa & ~(CO_WIN_SIZE - 1ULL);
 	if (cm->va == 0 || cm->win != win) {
 		co_close(cm);
-		cm->va = nami_kpi_io_map_unmappable((vm_offset_t)win, CO_WIN_SIZE, VM_WIMG_IO);
+		cm->va = nami_kpi_io_map(win, CO_WIN_SIZE, NAMI_IO_MAP_DEVICE);
 		if (cm->va == 0) {
 			return 0;
 		}
@@ -769,7 +769,7 @@ pas_load(uint32_t pas, const char *dir, const char *name, uint64_t rpa, uint64_t
 	}
 	ppnum_t meta_pn = pmap_find_phys(kernel_pmap, (addr64_t)meta_va);
 	if (meta_pn == 0) {
-		nami_kpi_kmem_free(kernel_map, meta_va, meta_alloc);
+		kmem_free_external(kernel_map, meta_va, meta_alloc);
 		kfree_data(mdt, mlen);
 		return -1;
 	}
@@ -786,7 +786,7 @@ pas_load(uint32_t pas, const char *dir, const char *name, uint64_t rpa, uint64_t
 			if (hb != NULL) {
 				kfree_data(hb, hl);
 			}
-			nami_kpi_kmem_free(kernel_map, meta_va, meta_alloc);
+			kmem_free_external(kernel_map, meta_va, meta_alloc);
 			kfree_data(mdt, mlen);
 			return -1;
 		}
@@ -801,7 +801,7 @@ pas_load(uint32_t pas, const char *dir, const char *name, uint64_t rpa, uint64_t
 	MPSS_SAY("pas %u: init image (%zu B meta at %#llx) -> %lld/%#llx\n", pas, meta_len,
 	    (unsigned long long)meta_pa, (long long)rc, (unsigned long long)r1);
 	if (rc != 0 || r1 != 0) {
-		nami_kpi_kmem_free(kernel_map, meta_va, meta_alloc);
+		kmem_free_external(kernel_map, meta_va, meta_alloc);
 		return -1;
 	}
 	if (reloc || is_modem) {
@@ -809,7 +809,7 @@ pas_load(uint32_t pas, const char *dir, const char *name, uint64_t rpa, uint64_t
 		MPSS_SAY("pas %u: mem setup %#llx+%#llx -> %lld/%#llx\n", pas,
 		    (unsigned long long)rpa, (unsigned long long)rsize, (long long)rc, (unsigned long long)r1);
 		if (rc != 0 || r1 != 0) {
-			nami_kpi_kmem_free(kernel_map, meta_va, meta_alloc);
+			kmem_free_external(kernel_map, meta_va, meta_alloc);
 			return -1;
 		}
 	}
@@ -817,7 +817,7 @@ pas_load(uint32_t pas, const char *dir, const char *name, uint64_t rpa, uint64_t
 	uint8_t *bounce = kalloc_data(SEG_BOUNCE_SIZE, Z_WAITOK);
 	if (bounce == NULL) {
 		MPSS_SAY("pas %u: bounce alloc failed\n", pas);
-		nami_kpi_kmem_free(kernel_map, meta_va, meta_alloc);
+		kmem_free_external(kernel_map, meta_va, meta_alloc);
 		return -1;
 	}
 	struct co_win cm = { 0, 0 };
@@ -900,14 +900,14 @@ pas_load(uint32_t pas, const char *dir, const char *name, uint64_t rpa, uint64_t
 	}
 	MPSS_SAY("pas %u: calling PAS_AUTH_AND_RESET\n", pas);
 	rc = pas_scm(5u, 1ULL, pas, 0, 0, &r1);
-	nami_kpi_kmem_free(kernel_map, meta_va, meta_alloc);
+	kmem_free_external(kernel_map, meta_va, meta_alloc);
 	MPSS_SAY("pas %u: auth and reset -> %lld/%#llx\n", pas, (long long)rc, (unsigned long long)r1);
 	return (rc != 0 || r1 != 0) ? -1 : 0;
 
 seg_fail:
 	co_close(&cm);
 	kfree_data(bounce, SEG_BOUNCE_SIZE);
-	nami_kpi_kmem_free(kernel_map, meta_va, meta_alloc);
+	kmem_free_external(kernel_map, meta_va, meta_alloc);
 	return -1;
 }
 
@@ -1007,7 +1007,7 @@ ipa_smmu_setup(bool *unsupported_out)
 		MPSS_SAY("missing ipa_reg board address\n");
 		return -1;
 	}
-	vm_offset_t ipa_va = nami_kpi_io_map_unmappable((vm_offset_t)ipa_reg_pa, PAGE_SIZE, VM_WIMG_IO);
+	vm_offset_t ipa_va = nami_kpi_io_map(ipa_reg_pa, PAGE_SIZE, NAMI_IO_MAP_DEVICE);
 	if (ipa_va == 0) {
 		return -1;
 	}
@@ -1033,7 +1033,7 @@ ipa_smmu_setup(bool *unsupported_out)
 		MPSS_SAY("missing apps_smmu board address\n");
 		return -1;
 	}
-	vm_offset_t smmu_va = nami_kpi_io_map_unmappable((vm_offset_t)smmu_pa, SMMU_SIZE, VM_WIMG_IO);
+	vm_offset_t smmu_va = nami_kpi_io_map(smmu_pa, SMMU_SIZE, NAMI_IO_MAP_DEVICE);
 	if (smmu_va == 0) {
 		return -1;
 	}

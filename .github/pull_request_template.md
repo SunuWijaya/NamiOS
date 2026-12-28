@@ -24,6 +24,6 @@
 
 - [ ] Zero hardcoded board facts or per-device `#ifdef`s in `core/`, `osfmk/platform/nami/`, general `iokit/`, `shim/`, or `installer/`
 - [ ] Zero proprietary Apple/OEM/Qualcomm binaries, firmware blobs, raw DTBs, serials, or credentials (`python3 tools/agent/secret-scan.py --staged` clean)
-- [ ] `python3 tools/validate-repo.py`, `pytest -q installer/tests`, and `tools/tests` pass
+- [ ] `python3 tools/validate-repo.py`, `python3 tools/build-device-kexts.py --all-devices --check-sync`, `pytest -q installer/tests`, and `tools/tests` pass
 - [ ] *(If `xnu/src/` changed)* `tools/layer-audit.py --check` (`call: 0, kpi: 0`), `tools/check-nami-abi.py --check`, `tools/xnu-diff-audit.py --check`, and `tools/qemu-smoke.py` pass
-- [ ] *(If AI-assisted)* Agent followed [`AGENTS.md`](AGENTS.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md); diff and verification outputs were reviewed before opening this PR
+- [ ] *(If AI-assisted)* Agent followed [`AGENTS.md`](../AGENTS.md) and [`CONTRIBUTING.md`](../CONTRIBUTING.md); diff and verification outputs were reviewed before opening this PR

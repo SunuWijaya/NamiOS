@@ -9,7 +9,7 @@ status = "verified"
 verified_on = ["redfin"]
 in_tree = true
 generic = false
-depends = ["QcomSoC"]
+depends = []
 description = "Texas Instruments DRV2624 LRA haptic actuator driver"
 sources = [
   "xnu/src/bsd/dev/nami/periph/nami_periph_haptic.c",

@@ -3,9 +3,9 @@
 # STATUS: experimental / unverified on hardware.
 # Kext definitions live in the central `kexts/` registry (SYS-38).
 # Shares the SM7250 platform and redbull peripheral family with Pixel 5 (redfin), omitting:
-#   - NamiPanelS6E3HC2: bramble uses a 60 Hz s6e3fa9 OLED panel (uses bootloader splash / FDT
-#     simple-fb until a dedicated NamiPanelS6E3FA9 kext is added).
-#   - NamiRT5514: Pixel 5-specific mic DSP codec.
+#   - NamiPanelS6E3HC2: bramble uses a 60 Hz Samsung SOFEF01 OLED panel (uses bootloader splash /
+#     FDT simple-fb until a dedicated NamiPanelSOFEF01 kext is added).
+#   - NamiTouchSecTS: bramble uses an STMicro FTM5 ("st,fts") touchscreen rather than Samsung SecTS.
 
 [pack]
 device = "bramble"
@@ -27,11 +27,11 @@ kexts = [
   "QcomModemIPA",
   "QcomCameraVenus",
 
-  # Shared board peripheral IC kexts (6; panel & RT5514 intentionally omitted)
-  "NamiTouchSecTS",
+  # Shared board peripheral IC kexts (6; panel & STMicro FTM5 touch intentionally omitted)
   "NamiAmpCS35L41",
   "NamiHapticDRV2624",
   "NamiNFCST54J",
   "NamiFPC",
   "NamiPMICQcom",
+  "NamiRT5514",
 ]

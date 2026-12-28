@@ -2,9 +2,8 @@
 #
 # STATUS: experimental / unverified on hardware.
 # Uses Qualcomm SM8150 (Snapdragon 855, Adreno 640, 6 GB RAM, 5.7" 1080x2280 90 Hz NT37280 OLED,
-# boot header v2, no fingerprint sensor). The kernel's Adreno catalog (qcom/nami_a6xx_catalog.h)
-# already includes a structural Adreno 640 row; NamiMetal (metal/include/hakios-metal/a6xx_compute.hpp)
-# will need a kChipA640 entry and sweet_ipa.c will need an IPA 4.1 row for cellular data.
+# boot header v2, no fingerprint sensor). Adreno 640 (`kChipA640`), IPA 4.1, SM8150 TLMM/GENI
+# tables, and LLCC entries are already wired in-tree (SYS-32, SYS-46).
 #
 # Before booting on a real Pixel 4:
 #   1. Run `./devices/flame/pull-soc.sh` over ADB to pull `/sys/firmware/fdt` and verify SoC resources.

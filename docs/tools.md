@@ -225,6 +225,7 @@ Built by `phone/tools/build.sh`.
 | [`tools/mkpayload.py`](../tools/mkpayload.py) | Pack an xnu kernel Mach-O + ADT into the payload the sweet shim boots. |
 | [`tools/lz4py.py`](../tools/lz4py.py) | Pure-Python LZ4 frame (de)compression for the shim slot of boot images (no lz4 module or binary needed). |
 | [`tools/gen-board.py`](../tools/gen-board.py) | Generate (or verify) xnu/src/pexpert/pexpert/arm64/nami\_board\_gen.h from devices/\<codename>/device.toml. |
+| [`tools/fdt-to-device.py`](../tools/fdt-to-device.py) | Generate a starter NamiOS device pack (device.toml, kexts.toml, device.conf, pull-soc.sh) from a phone's pulled Linux Flattened Device Tree (/sys/firmware/fdt). |
 | [`tools/adt.py`](../tools/adt.py) | Apple Device Tree (ADT) tools. |
 | [`tools/adt-mesa.py`](../tools/adt-mesa.py) | Add (or remove) IODeviceTree:/arm-io/mesa in an existing flat ADT (SweetMesa / Touch ID persona, opt-in). |
 | [`tools/unpack_bootv2.py`](../tools/unpack_bootv2.py) | Unpack an Android boot image header v0-v2 into kernel/ramdisk/second/dtb + header.txt. |
@@ -274,6 +275,7 @@ Parts of `pa27` and `ctx27`: task tracking, locks and shared state. Contributors
 | [`tools/agent/palock.py`](../tools/agent/palock.py) | Deadlock-free resource-scoped POSIX locks, crash-safe barriers, and short TTL leases for WSL `pa`. |
 | [`tools/agent/phonelog.py`](../tools/agent/phonelog.py) | What was done to the phone, by whom, and which kernel is really running. |
 | [`tools/agent/state.py`](../tools/agent/state.py) | The redfin phone's desired state (state/redfin.toml, in git) against what is on the phone. |
+| [`tools/agent/record-check.py`](../tools/agent/record-check.py) | Does state/redfin.toml still say what finished tasks left on the phone? |
 | [`tools/agent/track.py`](../tools/agent/track.py) | Task checkpoints and learnings, committed straight to main so every session sees them at once. |
 | [`tools/agent/train.py`](../tools/agent/train.py) | Phase 3 ephemeral multi-patch kernel train packer, coalescer, ctx ref publisher, and bounded auto-bisect. |
 | [`tools/agent/testrunner.py`](../tools/agent/testrunner.py) | Phase 3 declarative multi-agent build + overlay/train + partitioned test runner (`pa test`). |

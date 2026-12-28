@@ -154,6 +154,16 @@ struct Options {
     // (GPU-37) HM_CS_BATCH: same CS program + shared size as prior batched dispatch; skip HLSQ_INVALIDATE_CMD_CS_STATE,
     // shader config registers, ST6_SHADER preload, and compile-time immediates.
     bool skipProgram = false;
+    // (GPU-51 Perf #5) Emit waitForIdle() after CP_EXEC_CS (true by default for standalone/direct callers;
+    // CommandBuffer::dispatchAny sets false under HM_CS_BATCH=1 && HM_CS_HAZARD=1 and inserts WFI on RAW/WAW/WAR hazards).
+    bool waitAfter = true;
+    // (GPU-51 Perf #5) Optional compact descriptor-table allocator: allocates only the bytes this dispatch uses (typically
+    // 256-1024 B instead of 8192 B) after validation succeeds. nullptr keeps fixed kTable* offsets in caller-supplied table.
+    struct TableTaker {
+        bool (*take)(void* ctx, uint64_t bytes, uint64_t* gpu, uint8_t** cpu, std::string* why);
+        void* ctx;
+    };
+    const TableTaker* taker = nullptr;
 };
 
 // (GPU-46) How many of the program's threadgroups to put into one hardware group (F), so that GROUPS groups of LOCAL

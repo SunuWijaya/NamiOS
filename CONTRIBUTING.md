@@ -15,7 +15,7 @@ Keep each PR focused on **one** of these clean scopes:
 
 | PR Type | What goes in the PR | Key Guides |
 |---|---|---|
-| **A. New Device Pack** | `devices/<codename>/{device.toml,kexts.toml,device.conf,pull-soc.sh}` selecting existing kexts from `kexts/` (plus optional custom bootfish entry in `xnu/src/bsd/dev/nami/core/nami_bootfish_art.h`) | [Porting to Your Device](docs/porting-to-your-device.md) |
+| **A. New Device Pack** | `devices/<codename>/{device.toml,kexts.toml,device.conf,pull-soc.sh}` selecting existing kexts from `kexts/`; `tools/fdt-to-device.py` writes a first version (plus optional custom bootfish entry in `xnu/src/bsd/dev/nami/core/nami_bootfish_art.h`) | [Porting to Your Device](docs/porting-to-your-device.md) |
 | **B. Pluggable Driver / Kext / Catalog Entry** | A new kext in `kexts/{base,soc/<vendor>,periph/<type>}/<Name>/kext.toml` (panel driver, peripheral IC driver, non-Qualcomm backend behind `core/nami_*.h`), IPA version row (`qcom/nami_ipa.c`), or Adreno `ChipInfo` row (`metal/include/hakios-metal/a6xx_compute.hpp`) | [Building, Creating & Releasing Kexts](docs/building-and-releasing-kexts.md), [`kexts/README.md`](kexts/README.md) |
 | **C. Generic Core / Shim / Installer / Tooling Fix** | Improvements to `core/`, `osfmk/platform/nami/`, `shim/`, `installer/`, or `tools/` that work across all devices without breaking existing packs | [NamiOS Architecture](docs/namios-architecture.md) |
 
@@ -84,20 +84,23 @@ architecture instead of hacking around it:**
 
 ## 4. Pre-PR verification checklist
 
-Run the applicable checks from the repo root before opening your PR:
+Run the applicable checks from the repo root before opening your PR. GitHub runs the first group again, and builds the Apple device
+tree of every pack:
 
 ```bash
 # Always run (security, repo integrity, kext registry sync, installer, host tests)
 python3 tools/agent/secret-scan.py --staged
 python3 tools/validate-repo.py    # a new script also needs a line in GROUPS of tools/agent/tools-doc.py, then run that file
 python3 tools/build-device-kexts.py --all-devices --check-sync
+python3 tools/check-nami-abi.py --check
+python3 tools/layer-audit.py --check --source-only
+python3 tools/xnu-diff-audit.py --check
 python3 -m pytest -q installer/tests
 python3 -m unittest discover -s tools/tests -p 'test_*.py'
 
-# Whenever touching xnu/src/ (after building kernel.development.nami)
-python3 tools/layer-audit.py --check
-python3 tools/check-nami-abi.py --check
-python3 tools/xnu-diff-audit.py --check
+# Whenever touching xnu/src/ (build it first: tools/agent/localbuild/README.md)
+python3 tools/layer-audit.py --check                             # all checks; needs a full kernel build
+python3 tools/build-device-kexts.py --device redfin --out /tmp/kexts   # needs a NAMI_NO_DRIVERS=1 build
 python3 tools/qemu-smoke.py
 
 # Whenever adding or editing a bootfish entry in nami_bootfish_art.h

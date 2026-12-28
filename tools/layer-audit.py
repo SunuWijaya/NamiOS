@@ -200,6 +200,11 @@ class Build:
                 for s in used if s in self.apple and s not in self.owner
                 and s not in FROM_MACROS and not s.startswith(('_sweet', '_nami')) and not exported(s)}
 
+    def deprecated(self, dep_syms):
+        return {f'deprecated {layer}/{stem} {s}'
+                for (layer, stem), used in self.uses.items() if layer in DRIVERS
+                for s in used if s in dep_syms}
+
     def table(self):
         t = collections.defaultdict(set)
         for (layer, _), used in self.uses.items():
@@ -208,6 +213,33 @@ class Build:
                 if to in LAYERS and to != layer:
                     t[layer, to].add(s)
         return t
+
+
+def deprecated_v1_symbols(repo_root=None):
+    """Return Mach-O symbol names in the `# --- DEPRECATED v1 compat` exports block and `#if NAMI_KPI_ABI_V1_COMPAT`."""
+    root = repo_root or REPO
+    syms = set()
+    exp_path = os.path.join(root, 'tools', 'nami-core.exports')
+    if os.path.isfile(exp_path):
+        in_dep = False
+        for ln in open(exp_path, encoding='utf-8', errors='replace'):
+            if ln.strip().startswith('# --- DEPRECATED v1 compat'):
+                in_dep = True
+                continue
+            if in_dep:
+                s = ln.split('#', 1)[0].strip()
+                if s:
+                    syms.add(s)
+    kpi_h = os.path.join(root, 'xnu', 'src', 'bsd', 'dev', 'nami', 'core', 'nami_kpi.h')
+    if os.path.isfile(kpi_h):
+        raw = strip_comments(open(kpi_h, encoding='utf-8', errors='replace').read())
+        for m in re.finditer(
+            r'NAMI_KPI_DEPRECATED\s*\(\s*"[^"]*"\s*\)\s*[A-Za-z_][A-Za-z0-9_\s\*]*?\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(',
+            raw,
+            flags=re.S,
+        ):
+            syms.add('_' + m.group(1))
+    return syms
 
 
 def exports():
@@ -467,12 +499,16 @@ def audit_kexts_dir(
     except nkl.KextLinkError as exc:
         die(str(exc), code=2)
     kpi_entries = set()
+    dep_entries = set()
+    dep_syms = deprecated_v1_symbols(root)
     for k in parsed:
         layer = layers_by_name[k.meta_name]
         for sym in k.symbols:
             if sym.is_undef and sym.name and sym.name not in peer_defs:
                 if not allow_fn(sym.name):
                     kpi_entries.add(f'kpi {layer}/{k.meta_name} {sym.name}')
+                if sym.name in dep_syms:
+                    dep_entries.add(f'deprecated {layer}/{k.meta_name} {sym.name}')
 
     # 3. Full nami-kext-link.py prelink verification when a NAMI_NO_DRIVERS=1 kernel is available
     kpath = kernel_path
@@ -503,6 +539,7 @@ def audit_kexts_dir(
     return {
         'call': call_entries,
         'kpi': kpi_entries,
+        'deprecated': dep_entries,
         'kext_count': len(parsed),
         'kernel_checked': kpath,
         'prelink_info': prelink_info,
@@ -531,7 +568,7 @@ def main():
     ap.add_argument('--base', metavar='REF', help='check git diff REF...HEAD for kext-only scope')
     ap.add_argument('--is-kext-only', action='store_true', help='exit 0 iff changed xnu/src/ files are 100%% external kext sources')
     ap.add_argument('--stale-ok', action='store_true')
-    ap.add_argument('--list', choices=('call', 'kpi', 'hw'))
+    ap.add_argument('--list', choices=('call', 'kpi', 'hw', 'deprecated'))
     ap.add_argument('--prune', action='store_true')
     ap.add_argument('--slot', help='build slot directory (default: the newest finished NAMI build)')
     a = ap.parse_args()
@@ -566,6 +603,7 @@ def main():
         )
         now['call'] = kext_res['call']
         now['kpi'] = kext_res['kpi']
+        now['deprecated'] = kext_res['deprecated']
     elif not a.source_only:
         slot, objdir = pick_slot(a.slot)
         lock = lock_slot(slot)
@@ -579,6 +617,7 @@ def main():
         if lock:
             lock.close()
         now['call'], now['kpi'] = build.calls(), build.kpi(exports())
+        now['deprecated'] = build.deprecated(deprecated_v1_symbols())
 
     if a.list:
         if a.list not in now:

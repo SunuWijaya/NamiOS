@@ -50,15 +50,12 @@
 
 /* External XNU / SWEET helpers */
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
-extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
+/* Uses nami_kpi_irq_* and nami_kpi_dma_* from core/nami_kpi.h (SYS-43). */
 extern int sweet_cam_common_get(vm_offset_t *camcc_out, vm_offset_t *gcc_out, vm_offset_t *smmu_out);
 extern void sweet_cam_common_put(void);
 extern void sweet_cam_smmu_lock(void);
 extern void sweet_cam_smmu_unlock(void);
-extern void *sweet_vmmu_alloc_kbuf(uint64_t len, void **kva_out, int *err);
-extern void *sweet_vmmu_pin_surface(uint32_t id, uint64_t *len, uint32_t info[4], int *err);
-extern uint64_t sweet_vmmu_pa(void *pin, uint64_t off);
-extern void sweet_vmmu_unpin(void *pin);
+/* DMA pinning via nami_kpi_dma_* (core/nami_kpi.h). */
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern kern_return_t thread_terminate(thread_t);
 extern void thread_deallocate(thread_t);
@@ -359,7 +356,7 @@ icp_buf_flush_all(struct icp_kbuf *b)
 		return;
 	}
 	for (uint32_t o = 0; o < b->len; o += 0x1000u) {
-		uint64_t pa = sweet_vmmu_pa(b->pin, o);
+		uint64_t pa = nami_kpi_dma_get_segment((nami_dma_pin_t)b->pin, o, NULL, NULL);
 		if (pa) {
 			flush_dcache64(pa, 0x1000u, TRUE);
 		}
@@ -558,13 +555,13 @@ icp_power_up(void)
 			return ENODEV;
 		}
 		if (!icp.tbu_sf0) {
-			icp.tbu_sf0 = nami_kpi_io_map_unmappable((vm_offset_t)(gcc_pa + ICP_TBU_SF0_GCC_OFF), 0x1000, VM_WIMG_IO);
+			icp.tbu_sf0 = nami_kpi_io_map(gcc_pa + ICP_TBU_SF0_GCC_OFF, 0x1000, NAMI_IO_MAP_DEVICE);
 		}
 		if (!icp.sierra) {
-			icp.sierra = nami_kpi_io_map_unmappable((vm_offset_t)sierra_pa, 0x1000, VM_WIMG_IO);
+			icp.sierra = nami_kpi_io_map(sierra_pa, 0x1000, NAMI_IO_MAP_DEVICE);
 		}
 		if (!icp.cpas) {
-			icp.cpas = nami_kpi_io_map_unmappable((vm_offset_t)cpas_pa, 0x1000, VM_WIMG_IO);
+			icp.cpas = nami_kpi_io_map(cpas_pa, 0x1000, NAMI_IO_MAP_DEVICE);
 		}
 	}
 	if (!icp.tbu_sf0 || !icp.sierra || !icp.cpas) {
@@ -639,7 +636,7 @@ icp_kbuf_alloc(struct icp_kbuf *b, uint32_t len)
 {
 	int err = 0;
 	void *kva = NULL;
-	void *pin = sweet_vmmu_alloc_kbuf(len, &kva, &err);
+	void *pin = (void *)nami_kpi_dma_alloc_kbuf(len, &kva, &err);
 	if (!pin || !kva) {
 		return err ? err : ENOMEM;
 	}
@@ -654,7 +651,7 @@ static void
 icp_kbuf_free(struct icp_kbuf *b)
 {
 	if (b->pin) {
-		sweet_vmmu_unpin(b->pin);
+		nami_kpi_dma_unpin((nami_dma_pin_t)b->pin);
 		b->pin = NULL;
 		b->kva = NULL;
 		b->len = 0;
@@ -700,12 +697,12 @@ icp_smmu_alloc_tbl(vm_offset_t *va_out, uint64_t *pa_out)
 		}
 		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)tva);
 		if (!pn) {
-			nami_kpi_kmem_free(kernel_map, tva, 0x10000u);
+			kmem_free_external(kernel_map, tva, 0x10000u);
 			return ENOMEM;
 		}
 		icp.tbl_chunks[icp.tbl_nchunks].va = tva;
 		icp.tbl_chunks[icp.tbl_nchunks].pa = ptoa_64(pn) + (tva & PAGE_MASK);
-		nami_kpi_clean_dcache(tva, 0x10000u, FALSE);
+		nami_kpi_dcache_op(tva, 0x10000u, NAMI_DCACHE_CLEAN);
 		icp.tbl_nchunks++;
 		icp.tbl_chunk_used = 0;
 	}
@@ -721,7 +718,7 @@ icp_smmu_free_tbls(void)
 {
 	for (unsigned i = 0; i < icp.tbl_nchunks; i++) {
 		if (icp.tbl_chunks[i].va) {
-			nami_kpi_kmem_free(kernel_map, icp.tbl_chunks[i].va, 0x10000u);
+			kmem_free_external(kernel_map, icp.tbl_chunks[i].va, 0x10000u);
 			icp.tbl_chunks[i].va = 0;
 			icp.tbl_chunks[i].pa = 0;
 		}
@@ -771,19 +768,19 @@ icp_smmu_map_pin(uint32_t iova, void *pin, uint32_t len, bool priv)
 				return err;
 			}
 			l2[i2] = icp.l3_tbl[i2].pa | 3ULL;
-			nami_kpi_clean_dcache((vm_offset_t)&l2[i2], 8u, FALSE);
+			nami_kpi_dcache_op((uint64_t)(uintptr_t)&l2[i2], 8u, NAMI_DCACHE_CLEAN);
 		}
 		uint64_t *l3 = (uint64_t *)icp.l3_tbl[i2].va;
 		uint32_t first = (a >> 12) & 0x1ffu;
 		uint32_t npg = run >> 12;
 		for (uint32_t k = 0; k < npg; k++) {
-			uint64_t pa = sweet_vmmu_pa(pin, (uint64_t)o + ((uint64_t)k << 12));
+			uint64_t pa = nami_kpi_dma_get_segment((nami_dma_pin_t)pin, (uint64_t)o + ((uint64_t)k << 12), NULL, NULL);
 			if (!pa || (pa & 0xfffULL)) {
 				return EFAULT;
 			}
 			l3[first + k] = pa | attr;
 		}
-		nami_kpi_clean_dcache((vm_offset_t)&l3[first], npg * 8u, FALSE);
+		nami_kpi_dcache_op((uint64_t)(uintptr_t)&l3[first], npg * 8u, NAMI_DCACHE_CLEAN);
 		o += run;
 	}
 	__builtin_arm_dsb(0xb);
@@ -814,7 +811,7 @@ icp_smmu_unmap_range(uint32_t iova, uint32_t len)
 			for (uint32_t k = 0; k < npg; k++) {
 				l3[first + k] = 0ULL;
 			}
-			nami_kpi_clean_dcache((vm_offset_t)&l3[first], npg * 8u, FALSE);
+			nami_kpi_dcache_op((uint64_t)(uintptr_t)&l3[first], npg * 8u, NAMI_DCACHE_CLEAN);
 		}
 		o += run;
 	}
@@ -847,7 +844,7 @@ icp_smmu_map_phys(uint32_t iova, uint64_t pa, uint32_t len, bool priv)
 				return err;
 			}
 			l2[i2] = icp.l3_tbl[i2].pa | 3ULL;
-			nami_kpi_clean_dcache((vm_offset_t)&l2[i2], 8u, FALSE);
+			nami_kpi_dcache_op((uint64_t)(uintptr_t)&l2[i2], 8u, NAMI_DCACHE_CLEAN);
 		}
 		uint64_t *l3 = (uint64_t *)icp.l3_tbl[i2].va;
 		uint32_t first = (a >> 12) & 0x1ffu;
@@ -855,7 +852,7 @@ icp_smmu_map_phys(uint32_t iova, uint64_t pa, uint32_t len, bool priv)
 		for (uint32_t k = 0; k < npg; k++) {
 			l3[first + k] = (pa + (uint64_t)o + ((uint64_t)k << 12)) | attr;
 		}
-		nami_kpi_clean_dcache((vm_offset_t)&l3[first], npg * 8u, FALSE);
+		nami_kpi_dcache_op((uint64_t)(uintptr_t)&l3[first], npg * 8u, NAMI_DCACHE_CLEAN);
 		o += run;
 	}
 	__builtin_arm_dsb(0xb);
@@ -932,7 +929,7 @@ icp_smmu_up(void)
 		return err;
 	}
 	*(uint64_t *)icp.l1_tbl.va = icp.l2_tbl.pa | 3ULL;
-	nami_kpi_clean_dcache(icp.l1_tbl.va, 8u, FALSE);
+	nami_kpi_dcache_op(icp.l1_tbl.va, 8u, NAMI_DCACHE_CLEAN);
 
 	if ((err = icp_smmu_map_kbuf(ICP_IOVA_FW, &icp.fw, true)) != 0 ||
 	    (err = icp_smmu_map_kbuf(ICP_IOVA_SHARED, &icp.hfi, false)) != 0 ||
@@ -1386,7 +1383,7 @@ icp_boot_a5(void)
 		if (!nami_soc_irq(NAMI_IRQ_CAM_ICP, &icp_intid)) {
 			ICP_SAY("missing cam_icp board IRQ (poll fallback)\n");
 		} else {
-			icp.irq_attached = sweet_spi_attach(icp_intid, true, icp_irq_handler, NULL);
+			icp.irq_attached = (nami_kpi_irq_attach(icp_intid, NAMI_IRQ_EDGE_RISING, icp_irq_handler, NULL) == 0);
 			ICP_SAY("GIC INTID %u attach: %s\n", icp_intid,
 			    icp.irq_attached ? "ok" : "failed (poll fallback)");
 		}
@@ -1625,7 +1622,7 @@ icp_io_sync(struct icp_io_buf *b, uint32_t off, uint32_t len)
 	}
 	uint32_t end = off + len;
 	for (uint32_t o = off & ~0xfffu; o < end; o += 0x1000u) {
-		uint64_t pa = sweet_vmmu_pa(b->pin, o);
+		uint64_t pa = nami_kpi_dma_get_segment((nami_dma_pin_t)b->pin, o, NULL, NULL);
 		if (!pa) {
 			continue;
 		}
@@ -1650,14 +1647,14 @@ icp_io_alloc(uint32_t len, struct icp_io_buf *out)
 	}
 	int err = 0;
 	void *kva = NULL;
-	void *pin = sweet_vmmu_alloc_kbuf(alen, &kva, &err);
+	void *pin = (void *)nami_kpi_dma_alloc_kbuf(alen, &kva, &err);
 	if (!pin || !kva) {
 		return err ? err : ENOMEM;
 	}
 	uint32_t iova = icp.io_next;
 	err = icp_smmu_map_pin(iova, pin, alen, false);
 	if (err != 0) {
-		sweet_vmmu_unpin(pin);
+		nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 		return err;
 	}
 	icp.io_next += stride;
@@ -1674,25 +1671,25 @@ icp_io_map_surface(uint32_t surf_id, struct icp_io_buf *out)
 {
 	memset(out, 0, sizeof(*out));
 	uint64_t slen = 0;
-	uint32_t info[4] = { 0 };
+	struct nami_dma_surface_info info = { 0 };
 	int err = 0;
-	void *pin = sweet_vmmu_pin_surface(surf_id, &slen, info, &err);
+	void *pin = (void *)nami_kpi_dma_pin_surface(surf_id, &slen, &info, &err);
 	if (!pin || !slen || slen > (128ULL << 20)) {
 		if (pin) {
-			sweet_vmmu_unpin(pin);
+			nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 		}
 		return err ? err : EINVAL;
 	}
 	uint32_t alen = ((uint32_t)slen + 0xfffu) & ~0xfffu;
 	uint32_t stride = ((alen + 0xffffu) & ~0xffffu) + 0x10000u;
 	if (icp.io_next < ICP_IOVA_IO || icp.io_next > ICP_IOVA_IO_HI - stride) {
-		sweet_vmmu_unpin(pin);
+		nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 		return ENOSPC;
 	}
 	uint32_t iova = icp.io_next;
 	err = icp_smmu_map_pin(iova, pin, alen, false);
 	if (err != 0) {
-		sweet_vmmu_unpin(pin);
+		nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 		return err;
 	}
 	icp.io_next += stride;
@@ -1710,7 +1707,7 @@ icp_io_free(struct icp_io_buf *b)
 		return;
 	}
 	icp_smmu_unmap_range(b->iova, b->len);
-	sweet_vmmu_unpin(b->pin);
+	nami_kpi_dma_unpin((nami_dma_pin_t)b->pin);
 	memset(b, 0, sizeof(*b));
 }
 

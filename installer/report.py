@@ -552,7 +552,7 @@ def _first(lines: list[str], pattern: str) -> str:
     return next((m.group(1) for ln in lines if (m := rx.search(ln))), "")
 
 
-def render(ev: Evidence, b: Boot, screen: str = "") -> str:
+def render(ev: Evidence, b: Boot, screen: str = "", device_codename: str | None = None) -> str:
     bodies = [_body(ln) for ln in b.lines]
     kept = kept_lines(b.lines)
     out = ["# NamiOS boot report", "", f"**{b.verdict}**", ""]
@@ -593,7 +593,7 @@ def render(ev: Evidence, b: Boot, screen: str = "") -> str:
     out += ["## Versions", ""]
     versions = {
         "Report tool": f"{__version__} {_git_version()}".strip(),
-        "Device pack in use": ACTIVE_DEVICE.codename,
+        "Device pack in use": device_codename or ACTIVE_DEVICE.codename,
         "iOS this tool builds": f"{IOS_VERSION} ({IOS_BUILD})",
         "iOS build of the image": _first(bodies, r"^NAMI IOS: image for iOS build (\S+?),"),
         "iOS build running": ev.sysctls.get("kern.osversion", ""),
@@ -637,12 +637,14 @@ def make_report(
     log: LogFn = print,
     runner: RunnerFn = _default_runner,
     wait_s: int = 90,
+    device: str | None = None,
 ) -> dict[str, Any]:
+    target_code = device or ACTIVE_DEVICE.codename
     ev = Evidence(secrets=host_secrets())
     if from_paths:
         collect_files(from_paths, ev)
     else:
-        st = probe_device(runner=runner)
+        st = probe_device(runner=runner, expected_device=target_code)
         if st.serial:
             ev.secrets.add(st.serial)
         if st.mode == "fastboot":
@@ -652,9 +654,9 @@ def make_report(
                 raise InstallerError(
                     "The phone is in fastboot mode, where its logs cannot be read. Start a recovery (it runs from memory, nothing "
                     "is installed) by adding: --recovery twrp.img   or start your recovery yourself and run this again.")
-            boot_twrp_ram(recovery, log=log, runner=runner)
+            boot_twrp_ram(recovery, log=log, runner=runner, expected_device=st.product or target_code)
             deadline = time.monotonic() + wait_s
-            while (st := probe_device(runner=runner)).mode != "twrp":
+            while (st := probe_device(runner=runner, expected_device=target_code)).mode != "twrp":
                 if time.monotonic() > deadline:
                     raise InstallerError(f"The recovery did not appear over USB within {wait_s} s.")
                 time.sleep(2)
@@ -669,8 +671,8 @@ def make_report(
             ev.notes.append("Android was running: without root its storage cannot be read, use a recovery instead")
 
     b = assemble(ev)
-    text = Redactor(ev.secrets)(render(ev, b, screen))
-    out = out or default_data_dir() / "reports" / time.strftime(f"namios-report-{ACTIVE_DEVICE.codename}-%Y%m%d-%H%M%S.md")
+    text = Redactor(ev.secrets)(render(ev, b, screen, device_codename=target_code))
+    out = out or default_data_dir() / "reports" / time.strftime(f"namios-report-{target_code}-%Y%m%d-%H%M%S.md")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(text, encoding="utf-8")
     return {

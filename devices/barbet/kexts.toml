@@ -3,9 +3,10 @@
 # STATUS: experimental / unverified on hardware.
 # Kext definitions live in the central `kexts/` registry (SYS-38).
 # Shares the SM7250 platform and redbull peripheral family with Pixel 5 (redfin), omitting:
-#   - NamiPanelS6E3HC2: barbet uses a 60 Hz 1080x2400 s6e3fc3 OLED panel (uses bootloader splash /
-#     FDT simple-fb until a dedicated NamiPanelS6E3FC3 kext is added).
-#   - NamiRT5514: Pixel 5-specific mic DSP codec.
+#   - NamiPanelS6E3HC2: barbet uses a 60 Hz 1080x2400 Samsung SOFEF01 OLED panel (uses bootloader
+#     splash / FDT simple-fb until a dedicated NamiPanelSOFEF01 kext is added).
+#   - NamiTouchSecTS: barbet uses an STMicro FTM5 ("st,fts") touchscreen rather than Samsung SecTS.
+#   - NamiAmpCS35L41: barbet uses a TI TAS2562 speaker amplifier rather than Cirrus CS35L41.
 
 [pack]
 device = "barbet"
@@ -27,11 +28,10 @@ kexts = [
   "QcomModemIPA",
   "QcomCameraVenus",
 
-  # Shared board peripheral IC kexts (6; panel & RT5514 intentionally omitted)
-  "NamiTouchSecTS",
-  "NamiAmpCS35L41",
+  # Shared board peripheral IC kexts (5; panel, STMicro FTM5 touch & TAS2562 amp intentionally omitted)
   "NamiHapticDRV2624",
   "NamiNFCST54J",
   "NamiFPC",
   "NamiPMICQcom",
+  "NamiRT5514",
 ]

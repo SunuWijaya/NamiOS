@@ -1,5 +1,43 @@
 // Stage disk cache, async writer, in-memory memo, and manifest (split from compiler.cpp, GPU-38).
 // SPDX-License-Identifier: MIT
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <string>
+
+// Outside the Mesa guard: it needs no compiler, and tests/compiler_test.cpp links against it without MESA=1 (SYS-48).
+namespace hakios::metal::comp {
+// (GPU-50 B32, davinci be608ee6) A cache file ends in a checksum of all before it. The files are written without fsync, so
+// a panic can leave one of the right size with other bytes in it, and one whose tables still parse would run as a wrong
+// shader. Checked by whatever parses a blob; a wrong one is a miss, compiled again and written over.
+uint64_t cacheChecksum(const char* p, size_t n) {
+    uint64_t h = 0x9e3779b97f4a7c15ull ^ n;
+    while (n >= 8) {
+        uint64_t v;
+        memcpy(&v, p, 8);
+        h = (h ^ v) * 0xff51afd7ed558ccdull;
+        h ^= h >> 32;
+        p += 8, n -= 8;
+    }
+    uint64_t v = 0;
+    if (n != 0) memcpy(&v, p, n);
+    h = (h ^ v) * 0xc4ceb9fe1a85ec53ull;
+    return h ^ (h >> 29);
+}
+std::string cacheSealed(std::string blob) {
+    const uint64_t sum = cacheChecksum(blob.data(), blob.size());
+    blob.append(reinterpret_cast<const char*>(&sum), sizeof(sum));
+    return blob;
+}
+size_t cacheSealedSize(const std::string& blob) {
+    uint64_t sum = 0;
+    if (blob.size() < sizeof(sum)) return 0;
+    const size_t n = blob.size() - sizeof(sum);
+    memcpy(&sum, blob.data() + n, sizeof(sum));
+    return sum == cacheChecksum(blob.data(), n) ? n : 0;
+}
+}  // namespace hakios::metal::comp
+
 #ifdef HAKIOS_METAL_MESA
 
 #include "compiler_internal.hpp"
@@ -424,36 +462,6 @@ bool readFile(const std::string& path, std::string* data) {
     for (size_t n; (n = fread(chunk, 1, sizeof(chunk), f)) > 0;) data->append(chunk, n);
     fclose(f);
     return true;
-}
-
-// (GPU-50 B32, davinci be608ee6) A cache file ends in a checksum of all before it. The files are written without fsync, so
-// a panic can leave one of the right size with other bytes in it, and one whose tables still parse would run as a wrong
-// shader. Checked by whatever parses a blob; a wrong one is a miss, compiled again and written over.
-uint64_t cacheChecksum(const char* p, size_t n) {
-    uint64_t h = 0x9e3779b97f4a7c15ull ^ n;
-    while (n >= 8) {
-        uint64_t v;
-        memcpy(&v, p, 8);
-        h = (h ^ v) * 0xff51afd7ed558ccdull;
-        h ^= h >> 32;
-        p += 8, n -= 8;
-    }
-    uint64_t v = 0;
-    if (n != 0) memcpy(&v, p, n);
-    h = (h ^ v) * 0xc4ceb9fe1a85ec53ull;
-    return h ^ (h >> 29);
-}
-std::string cacheSealed(std::string blob) {
-    const uint64_t sum = cacheChecksum(blob.data(), blob.size());
-    blob.append(reinterpret_cast<const char*>(&sum), sizeof(sum));
-    return blob;
-}
-size_t cacheSealedSize(const std::string& blob) {
-    uint64_t sum = 0;
-    if (blob.size() < sizeof(sum)) return 0;
-    const size_t n = blob.size() - sizeof(sum);
-    memcpy(&sum, blob.data() + n, sizeof(sum));
-    return sum == cacheChecksum(blob.data(), n) ? n : 0;
 }
 
 // the stage as the cache file holds it

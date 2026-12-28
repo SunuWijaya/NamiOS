@@ -117,6 +117,7 @@ bsd/dev/nami/qcom/nami_qcom_fdt.c	optional config_nami_drivers
 bsd/dev/nami/core/nami_startup.c		standard
 bsd/dev/nami/core/nami_kext.c			standard
 bsd/dev/nami/core/nami_log.c		standard
+bsd/dev/nami/core/nami_bus.c		standard
 bsd/dev/nami/core/nami_blkdev.c		standard
 bsd/dev/nami/core/nami_haptic.c		standard
 bsd/dev/nami/core/nami_baseband.c		standard
@@ -124,6 +125,7 @@ bsd/dev/nami/core/nami_pmu.c		standard
 bsd/dev/nami/core/nami_cpufreq.c		standard
 bsd/dev/nami/core/nami_sleep.c		standard
 bsd/dev/nami/core/nami_display.c		standard
+bsd/dev/nami/core/nami_surface.c		standard
 bsd/dev/nami/core/nami_gpu.c		standard
 bsd/dev/nami/core/nami_video.c		standard
 bsd/dev/nami/core/nami_fw.c		standard
@@ -132,8 +134,13 @@ bsd/dev/nami/core/nami_kpi.c			standard
 bsd/dev/nami/core/nami_sensors.c		standard
 bsd/dev/nami/core/nami_nfc.c			standard
 bsd/dev/nami/core/nami_pmic.c			standard
+bsd/dev/nami/core/nami_wdt.c			standard
+bsd/dev/nami/core/nami_rtc.c			standard
+bsd/dev/nami/core/nami_reboot.c			standard
 bsd/dev/nami/core/nami_battery.c		standard
 bsd/dev/nami/core/nami_camera.c		standard
+bsd/dev/nami/qcom/nami_qcom_scm.c		optional config_nami_drivers
+bsd/dev/nami/qcom/nami_qcom_platform.c		optional config_nami_drivers
 bsd/dev/nami/qcom/nami_usb.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_sample.c			standard
 bsd/dev/nami/qcom/nami_qcom_cpufreq.c			optional config_nami_drivers

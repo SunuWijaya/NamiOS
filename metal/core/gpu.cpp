@@ -2,6 +2,7 @@
 #include "hakios-metal/pm4.hpp"
 
 #include "hakios-metal/a6xx.hpp"
+#include "hakios-metal/prof.hpp"
 #include "hakios-metal/trace.hpp"   // (redfin hm-trace)
 
 #include <cerrno>
@@ -88,7 +89,7 @@ Gpu::Gpu(std::unique_ptr<Transport> transport) : t_(std::move(transport)) {
 // (ws-hm-pool) the reuse cache --------------------------------------------------------------------------------------
 namespace {
 int64_t cacheNowNs() {
-    return int64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    return int64_t(prof::now());
 }
 }  // namespace
 
@@ -415,7 +416,7 @@ std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error) {
         *error = EINVAL;
         return nullptr;
     }
-    const int64_t trT0 = hakios::trace::nowNs();   // (redfin hm-trace) a large GEM object made: an event
+    const int64_t trT0 = hakios::trace::on() ? hakios::trace::nowNs() : 0;   // (redfin hm-trace) a large GEM object made: an event
     struct TraceNew {
         int64_t t0;
         uint64_t size;
@@ -481,7 +482,7 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
         return nullptr;
     }
     *out = SurfaceInfo{s.size, s.offset, s.rowBytes, s.width, s.height, s.pixelFormat, s.planes};
-    const int64_t trT0 = hakios::trace::nowNs();   // (redfin hm-trace) the surface's mapping (the kernel calls before it are short)
+    const int64_t trT0 = hakios::trace::on() ? hakios::trace::nowNs() : 0;   // (redfin hm-trace) the surface's mapping (the kernel calls before it are short)
     std::unique_ptr<Bo> bo(new Bo(*this, s.handle, s.size, info.value, t_->map(s.handle, s.size)));
     if (hakios::trace::on())
         hakios::trace::event("surface-map", "surface " + std::to_string(surfaceId) + " " + std::to_string(s.width) + "x" + std::to_string(s.height), trT0,
@@ -563,22 +564,46 @@ void Gpu::closeQueue(uint32_t id) {
 
 int Gpu::submit(uint32_t queue, const Bo& commands, uint32_t offsetBytes, uint32_t words, const std::vector<BoUse>& uses,
                 uint32_t* fence) {
-    return submit(queue, commands, std::vector<std::pair<uint32_t, uint32_t>>{{offsetBytes, words}}, uses, fence);
+    const std::pair<uint32_t, uint32_t> one{offsetBytes, words};
+    return submitRuns(queue, commands, &one, 1, uses, fence);
 }
 
 int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<uint32_t, uint32_t>>& runs, const std::vector<BoUse>& uses,
                 uint32_t* fence) {
-    if (runs.empty() || runs.size() > kMaxSubmitCmds) {
+    return submitRuns(queue, commands, runs.data(), runs.size(), uses, fence);
+}
+
+int Gpu::submitRuns(uint32_t queue, const Bo& commands, const std::pair<uint32_t, uint32_t>* runs, size_t nRuns, const std::vector<BoUse>& uses,
+                    uint32_t* fence) {
+    if (nRuns == 0 || nRuns > kMaxSubmitCmds) {
         return EINVAL;
     }
-    for (const auto& [offsetBytes, words] : runs) {
+    for (size_t i = 0; i < nRuns; i++) {
+        const auto [offsetBytes, words] = runs[i];
         if (words == 0 || words > pm4::kMaxIbWords || offsetBytes % 4 != 0 || offsetBytes + 4ull * words > commands.size()) {
             return EINVAL;
         }
     }
-    std::vector<MsmSubmitBo> bos;
-    bos.reserve(64);
-    bos.push_back(MsmSubmitBo{kSubmitBoRead, commands.handle(), commands.baseAddress()});
+    // (GPU-51 Perf #9) Stack arrays avoid heap std::vector allocs on every submit for <= 64 unique BOs & <= 16 IB runs.
+    constexpr size_t kStackBos = 64;
+    MsmSubmitBo bosStack[kStackBos];
+    std::vector<MsmSubmitBo> bosHeap;
+    MsmSubmitBo* bosData = bosStack;
+    size_t bosSize = 0;
+    auto pushBo = [&](const MsmSubmitBo& entry) {
+        if (bosHeap.empty()) {
+            if (bosSize < kStackBos) {
+                bosStack[bosSize++] = entry;
+                return;
+            }
+            bosHeap.reserve(128);
+            bosHeap.assign(bosStack, bosStack + kStackBos);
+        }
+        bosHeap.push_back(entry);
+        bosData = bosHeap.data();
+        bosSize = bosHeap.size();
+    };
+    pushBo(MsmSubmitBo{kSubmitBoRead, commands.handle(), commands.baseAddress()});
     // (GPU-31 Part 3) O(1) open-addressed handle table (512 slots; falls back to linear scan with break only if >384 unique BOs)
     constexpr uint32_t kHtBits = 9, kHtSize = 1u << kHtBits, kHtMask = kHtSize - 1;
     uint32_t htHandle[kHtSize];
@@ -607,28 +632,29 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
                 const uint16_t slot = htIdx[s];
                 if (slot == 0) break;
                 if (htHandle[s] == h) {
-                    bos[slot - 1].flags |= fl;
+                    bosData[slot - 1].flags |= fl;
                     found = true;
                     break;
                 }
             }
         } else {
-            for (MsmSubmitBo& b : bos) {
-                if (b.handle == h) {
-                    b.flags |= fl;
+            for (size_t bi = 0; bi < bosSize; bi++) {
+                if (bosData[bi].handle == h) {
+                    bosData[bi].flags |= fl;
                     found = true;
                     break;
                 }
             }
         }
         if (!found) {
-            const uint16_t idx = uint16_t(bos.size());
-            bos.push_back(MsmSubmitBo{fl, h, u.bo->baseAddress()});   // ((redfin ui90) a heap block's: its slab's
+            const uint16_t idx = uint16_t(bosSize);
+            pushBo(MsmSubmitBo{fl, h, u.bo->baseAddress()});   // ((redfin ui90) a heap block's: its slab's
             htInsert(h, idx);
         }
     }
-    std::vector<MsmSubmitCmd> cmds(runs.size());
-    for (size_t i = 0; i < runs.size(); i++) {
+    MsmSubmitCmd cmds[kMaxSubmitCmds];
+    for (size_t i = 0; i < nRuns; i++) {
+        cmds[i] = MsmSubmitCmd{};
         cmds[i].type = kSubmitCmdBuf;
         cmds[i].submit_idx = 0;
         cmds[i].submit_offset = runs[i].first;
@@ -636,10 +662,10 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
     }
     MsmGemSubmit s{};
     s.flags = kPipe3D;
-    s.nr_bos = uint32_t(bos.size());
-    s.nr_cmds = uint32_t(cmds.size());
-    s.bos = uint64_t(uintptr_t(bos.data()));
-    s.cmds = uint64_t(uintptr_t(cmds.data()));
+    s.nr_bos = uint32_t(bosSize);
+    s.nr_cmds = uint32_t(nRuns);
+    s.bos = uint64_t(uintptr_t(bosData));
+    s.cmds = uint64_t(uintptr_t(cmds));
     s.fence_fd = -1;
     s.queueid = queue;
     int e = t_->call(kGemSubmit, &s, sizeof(s));
@@ -649,7 +675,11 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
     return e;
 }
 
-int Gpu::wait(uint32_t queue, uint32_t fence, int64_t timeoutNs) {
+int Gpu::wait(uint32_t queue, uint32_t fence, int64_t timeoutNs, uint64_t* faultsOut, bool* hasFaults) {
+    if (faultsOut != nullptr && hasFaults != nullptr) {
+        return t_->waitFenceWithFaults(queue, fence, deadline(*t_, timeoutNs), faultsOut, hasFaults);
+    }
+    if (hasFaults != nullptr) *hasFaults = false;
     MsmWaitFence w{};
     w.fence = fence;
     w.timeout = deadline(*t_, timeoutNs);

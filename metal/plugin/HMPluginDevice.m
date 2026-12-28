@@ -624,6 +624,10 @@ hm_read_gpu_caps_from_service(io_service_t service, struct hm_gpu_caps *out)
 		out->max_viewport_count = (uint32_t)v;
 		out->present_mask |= HM_GPU_FIELD_MAX_VIEWPORTS;
 	}
+	if (hm_cf_dict_u64(dict, CFSTR("gpu-core-count"), &v)) {
+		out->gpu_core_count = (uint32_t)v;
+		out->present_mask |= HM_GPU_FIELD_GPU_CORES;
+	}
 	CFRelease(prop);
 	return out->present_mask != 0u ? YES : NO;
 }
@@ -1010,7 +1014,29 @@ hm_device_caps(NamiMetalDevice *dev)
  * Apple1, Apple2 and Common1 (measured: the line at the first queue), the least that MPS takes; the render test passes
  * as with 0, and SpringBoard then finishes its startup and stays up (logs/203759-run.log). What Apple2 promises beyond
  * Apple1 that is not served -- ASTC, say -- is refused where it is asked for, by name, as everything else is. */
-- (NSUInteger)featureProfile { return (NSUInteger)hm_device_caps(self)->feature_profile; }
+- (NSUInteger)featureProfile
+{
+	/* (GPU-53) Default stays conservative (1: Apple1/Apple2/Common1) so frameworks never pick
+	 * unsupported tile shaders (G5.2), mesh shaders (G5.4), or wave32-hardcoded paths (G2.2).
+	 * HM_FEATURE_PROFILE allows explicit A/B testing of valid _MTLDevice profiles (0, 1, 4..9). */
+	static int envProfile = -2;
+	if (envProfile == -2) {
+		const char *e = getenv("HM_FEATURE_PROFILE");
+		if (e != NULL && e[0] != '\0') {
+			int p = atoi(e);
+			if (p == 0 || p == 1 || (p >= 4 && p <= 9)) {
+				envProfile = p;
+				HM_ONCE("HM_FEATURE_PROFILE=%d: overriding default featureProfile (1)\n", envProfile);
+			} else {
+				envProfile = -1;
+				HM_ONCE("HM_FEATURE_PROFILE=%d ignored (valid _MTLDevice profiles are 0, 1, 4..9)\n", p);
+			}
+		} else {
+			envProfile = -1;
+		}
+	}
+	return envProfile >= 0 ? (NSUInteger)envProfile : (NSUInteger)hm_device_caps(self)->feature_profile;
+}
 
 /* Effective limits are the intersection of IOAcceleratorES `NamiGPUCaps` and NamiMetal's compiled-in ceiling. */
 - (uint64_t)maxBufferLength { return hm_device_caps(self)->max_buffer_length; }
@@ -1210,6 +1236,123 @@ hm_device_3d_caps_on(NamiMetalDevice *self)
 - (BOOL)supportsViewportAndScissorArray { return hm_device_3d_caps_on(self) ? YES : [super supportsViewportAndScissorArray]; }
 - (NSUInteger)maxViewportCount { return hm_device_3d_caps_on(self) ? (NSUInteger)hm_device_caps(self)->max_viewport_count : [super maxViewportCount]; }
 
+/* (GPU-53) Accurate Adreno 620 capability parity overrides (G2.1, G3.1, G3.6, G5.3).
+ * Keep featureProfile conservative (1) and expose A620-supported capabilities individually.
+ * HM_PARITY_CAPS=0 reverts to _MTLDevice's base profile-1 answers for A/B comparison. */
+static BOOL
+hm_parity_caps_on(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		const char *e = getenv("HM_PARITY_CAPS");
+		on = (e == NULL || e[0] == '\0' || atoi(e) != 0) ? 1 : 0;
+	}
+	return on != 0;
+}
+
+static BOOL
+hm_prog_blend_cap_on(void)
+{
+	/* (GPU-53, G5.3) Keep supportsProgrammableBlending conservative (NO) until 4x MSAA GMEM fbRead
+	 * (GPU-52) is verified; HM_PROG_BLEND_CAP=1 opts in explicitly. */
+	static int on = -1;
+	if (on < 0) {
+		const char *e = getenv("HM_PROG_BLEND_CAP");
+		on = (e != NULL && e[0] != '\0' && atoi(e) != 0) ? 1 : 0;
+	}
+	return on != 0;
+}
+
+- (NSUInteger)gpuCoreCount
+{
+	return (NSUInteger)hm_device_caps(self)->gpu_core_count;
+}
+- (BOOL)supports32BitFloatFiltering
+{
+	return hm_parity_caps_on() ? YES : [super supports32BitFloatFiltering];
+}
+- (BOOL)supportsSIMDReduction
+{
+	return hm_parity_caps_on() ? YES : [super supportsSIMDReduction];
+}
+- (BOOL)supportsSIMDShufflesAndBroadcast
+{
+	return hm_parity_caps_on() ? YES : [super supportsSIMDShufflesAndBroadcast];
+}
+- (BOOL)supportsSIMDShuffleAndFill
+{
+	/* air_intrinsics.c refuses air.simd_shuffle_and_fill_* (G2.2 / GPU-55): never claim YES here */
+	return NO;
+}
+- (BOOL)supportsQuadShufflesAndBroadcast
+{
+	return hm_parity_caps_on() ? YES : [super supportsQuadShufflesAndBroadcast];
+}
+- (BOOL)supportsQuadGroup
+{
+	return hm_parity_caps_on() ? YES : [super supportsQuadGroup];
+}
+- (BOOL)supportsSIMDGroup
+{
+	return hm_parity_caps_on() ? YES : [super supportsSIMDGroup];
+}
+- (BOOL)supportsArrayOfTextures
+{
+	return hm_parity_caps_on() ? YES : [super supportsArrayOfTextures];
+}
+- (BOOL)supportsWritableArrayOfTextures
+{
+	return hm_parity_caps_on() ? YES : [super supportsWritableArrayOfTextures];
+}
+- (BOOL)supportsReadWriteTextureArguments
+{
+	return hm_parity_caps_on() ? YES : [super supportsReadWriteTextureArguments];
+}
+- (BOOL)supportsReadWriteTextureArgumentsTier2
+{
+	return hm_parity_caps_on() ? YES : [super supportsReadWriteTextureArgumentsTier2];
+}
+- (MTLReadWriteTextureTier)readWriteTextureSupport
+{
+	return hm_parity_caps_on() ? MTLReadWriteTextureTier2 : [super readWriteTextureSupport];
+}
+- (NSUInteger)maxComputeTextures
+{
+	return hm_parity_caps_on() ? 31 : [super maxComputeTextures];
+}
+- (NSUInteger)maxFragmentTextures
+{
+	return hm_parity_caps_on() ? 31 : [super maxFragmentTextures];
+}
+- (BOOL)supportsMemorylessRenderTargets
+{
+	return hm_parity_caps_on() ? YES : [super supportsMemorylessRenderTargets];
+}
+- (BOOL)supportsBCTextureCompression
+{
+	return hm_parity_caps_on() ? YES : [super supportsBCTextureCompression];
+}
+- (BOOL)isBCTextureCompressionSupported
+{
+	return [self supportsBCTextureCompression];
+}
+- (BOOL)supportsTexture2DMultisampleArray
+{
+	return (hm_parity_caps_on() && hm_device_3d_caps_on(self)) ? YES : [super supportsTexture2DMultisampleArray];
+}
+- (BOOL)supportsBufferWithIOSurface
+{
+	return hm_parity_caps_on() ? YES : [super supportsBufferWithIOSurface];
+}
+- (BOOL)supportsProgrammableBlending
+{
+	return hm_prog_blend_cap_on() ? YES : [super supportsProgrammableBlending];
+}
+- (NSUInteger)maxFramebufferStorageBits
+{
+	return hm_prog_blend_cap_on() ? 256 : [super maxFramebufferStorageBits];
+}
+
 /* (redfin hmv4, GPU-41, GPU-57, SYS-18, iOS 27) extended-range formats (550-555): intersected with HM_GPU_CAP_XR10 */
 - (BOOL)supportsExtendedXR
 {
@@ -1244,8 +1387,13 @@ hm_device_3d_caps_on(NamiMetalDevice *self)
 	return sysctlbyname("hw.memsize", &bytes, &size, NULL, 0) == 0 ? (NSUInteger)bytes : 0;
 }
 
-/* (upstream 4de967cd, SYS-18) linear texture over buffer alignment (max of hw requirement and Texture::overBuffer 64 B) */
+/* (upstream 4de967cd, SYS-18, GPU-53 G1.8) linear & IOSurface texture alignments: A620 requires 64 B pitch/offset alignment */
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format
+{
+	(void)format;
+	return (NSUInteger)hm_device_caps(self)->min_linear_texture_alignment;
+}
+- (NSUInteger)minLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format
 {
 	(void)format;
 	return (NSUInteger)hm_device_caps(self)->min_linear_texture_alignment;
@@ -1254,6 +1402,42 @@ hm_device_3d_caps_on(NamiMetalDevice *self)
 {
 	(void)format;
 	return (NSUInteger)hm_device_caps(self)->min_linear_texture_alignment;
+}
+- (NSUInteger)linearTextureAlignmentBytes
+{
+	return (NSUInteger)hm_device_caps(self)->min_linear_texture_alignment;
+}
+- (NSUInteger)deviceLinearTextureAlignmentBytes
+{
+	return (NSUInteger)hm_device_caps(self)->min_linear_texture_alignment;
+}
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes
+{
+	return (NSUInteger)hm_device_caps(self)->min_linear_texture_alignment;
+}
+- (NSUInteger)iosurfaceTextureAlignmentBytes
+{
+	return (NSUInteger)hm_device_caps(self)->min_linear_texture_alignment;
+}
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes
+{
+	return (NSUInteger)hm_device_caps(self)->min_linear_texture_alignment;
+}
+- (NSUInteger)linearTextureArrayAlignmentBytes
+{
+	return (NSUInteger)hm_device_caps(self)->min_linear_texture_alignment;
+}
+- (NSUInteger)linearTextureArrayAlignmentSlice
+{
+	return 4096;
+}
+- (NSUInteger)minBufferNoCopyAlignmentBytes
+{
+	return 4096;
+}
+- (NSUInteger)minConstantBufferAlignmentBytes
+{
+	return 64;
 }
 
 /* the GPU memory this device has allocated and not given back (hakios-metal counts every buffer it asks the kernel
@@ -1343,6 +1527,25 @@ hm_device_3d_caps_on(NamiMetalDevice *self)
 		memcpy([buffer contents], bytes, length);
 	}
 	return buffer;
+}
+
+/* (GPU-53, G2.1) Zero-copy MTLBuffer backed by an IOSurface via kernel BoImport (surfaceBuffer) */
+- (id)newBufferWithIOSurface:(IOSurfaceRef)surface
+{
+	if (surface == NULL) {
+		hm_print("refused: a buffer over a NULL IOSurface\n");
+		return nil;
+	}
+	hakios_metal_buffer *buf = hakios_metal_buffer_new_iosurface(_gpu, IOSurfaceGetID(surface));
+	if (buf == NULL) {
+		hm_print("refused: a buffer over IOSurface %u: %s\n", IOSurfaceGetID(surface), hakios_metal_error());
+		return nil;
+	}
+	NamiMetalBuffer *made = [[NamiMetalBuffer alloc] initWithHakiosDevice:self iosurface:surface buffer:buf];
+	if (made == nil) {
+		hakios_metal_buffer_free(buf);
+	}
+	return made;
 }
 
 /* The GPU's memory is the kernel's allocation and nothing else: an application's own pages cannot be handed to it as
@@ -2704,26 +2907,26 @@ hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
 		return hm_refuse_texture([NSString stringWithFormat:@"the descriptor is %s, not an MTLTextureDescriptor",
 							    descriptor != nil ? class_getName(object_getClass(descriptor)) : "nil"]);
 	}
-	if ([descriptor textureType] > MTLTextureType3D) {
-		return hm_refuse_texture([NSString stringWithFormat:@"texture type %lu is past 3D (7): a multisample array or a texture buffer, "
-							    "not served", (unsigned long)[descriptor textureType]]);
+	if ([descriptor textureType] > MTLTextureTypeTextureBuffer) {
+		return hm_refuse_texture([NSString stringWithFormat:@"texture type %lu is past TextureBuffer (9): not served",
+							    (unsigned long)[descriptor textureType]]);
 	}
 	if ([descriptor arrayLength] != 1 && [descriptor textureType] != MTLTextureType2DArray && [descriptor textureType] != MTLTextureType1DArray &&
-	    [descriptor textureType] != MTLTextureTypeCubeArray) {
+	    [descriptor textureType] != MTLTextureTypeCubeArray && [descriptor textureType] != MTLTextureType2DMultisampleArray) {
 		return hm_refuse_texture([NSString stringWithFormat:@"an array of %lu slices; one slice is served",
 							    (unsigned long)[descriptor arrayLength]]);
 	}
-	/* a multisample texture is a render target of 2 or 4 samples a pixel, resolved at the end of its pass (the core's
-	 * hakios_metal_texture_new_multisample refuses another count or use by name) */
-	if (([descriptor sampleCount] != 1) != ([descriptor textureType] == MTLTextureType2DMultisample)) {
-		return hm_refuse_texture([NSString stringWithFormat:@"%lu samples for texture type %lu; a count past 1 is a 2D multisample "
-							    "texture's (4) alone", (unsigned long)[descriptor sampleCount], (unsigned long)[descriptor textureType]]);
+	/* a multisample texture (or multisample array) is a render target of 2 or 4 samples a pixel, resolved at the end of its pass */
+	if (([descriptor sampleCount] != 1) != ([descriptor textureType] == MTLTextureType2DMultisample ||
+						[descriptor textureType] == MTLTextureType2DMultisampleArray)) {
+		return hm_refuse_texture([NSString stringWithFormat:@"%lu samples for texture type %lu; a count past 1 is a 2D multisample (array) "
+							    "texture's (4 or 8) alone", (unsigned long)[descriptor sampleCount], (unsigned long)[descriptor textureType]]);
 	}
 	if ([descriptor depth] != 1 && [descriptor textureType] != MTLTextureType3D) {
 		return hm_refuse_texture([NSString stringWithFormat:@"depth %lu for a 2D texture (it has depth 1)", (unsigned long)[descriptor depth]]);
 	}
-	if ([descriptor textureType] == MTLTextureType1D && [descriptor height] != 1) {
-		return hm_refuse_texture([NSString stringWithFormat:@"a 1D texture %lu high (it has height 1)", (unsigned long)[descriptor height]]);
+	if (([descriptor textureType] == MTLTextureType1D || [descriptor textureType] == MTLTextureTypeTextureBuffer) && [descriptor height] != 1) {
+		return hm_refuse_texture([NSString stringWithFormat:@"a 1D/buffer texture %lu high (it has height 1)", (unsigned long)[descriptor height]]);
 	}
 	if ([descriptor width] > 0xffffffffUL || [descriptor height] > 0xffffffffUL) {
 		return hm_refuse_texture([NSString stringWithFormat:@"%lux%lu does not fit the core's 32-bit sizes",
@@ -2759,8 +2962,11 @@ hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
 		{
 			unsigned bw = 1, bh = 1, bytes = 0;
 
-			if (hakios_metal_format_block((unsigned)[descriptor pixelFormat], &bw, &bh, &bytes) && (bw > 1 || bh > 1)) {
-				usage = MTLTextureUsageShaderRead;   /* a compressed format is sampled alone */
+			if ((hakios_metal_format_block((unsigned)[descriptor pixelFormat], &bw, &bh, &bytes) && (bw > 1 || bh > 1)) ||
+			    [descriptor pixelFormat] == MTLPixelFormatRGB9E5Float) {
+				usage = MTLTextureUsageShaderRead;   /* a compressed or sampled-only format is sampled alone */
+			} else if ([descriptor textureType] == MTLTextureTypeTextureBuffer) {
+				usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
 			} else if ([descriptor textureType] == MTLTextureTypeCube || [descriptor textureType] == MTLTextureTypeCubeArray ||
 				   [descriptor textureType] == MTLTextureType1DArray) {
 				/* their faces and layers are drawn into and sampled; a kernel does not store into them here */
@@ -2854,6 +3060,11 @@ hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
 				}
 			}
 		}
+	} else if ([descriptor textureType] == MTLTextureType2DMultisampleArray) {
+		texture = hakios_metal_texture_new_multisample_array(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
+								     (unsigned)[descriptor height], (unsigned)[descriptor arrayLength],
+								     (unsigned)[descriptor sampleCount],
+								     (unsigned)(usage & ~(MTLTextureUsage)MTLTextureUsageShaderWrite));
 	} else if ([descriptor textureType] == MTLTextureType1DArray || [descriptor textureType] == MTLTextureTypeCubeArray ||
 		   [descriptor textureType] == MTLTextureTypeCube || [descriptor textureType] == MTLTextureType2DArray) {
 		/* the layered types, with their mip levels (each layer the chain of them). A cube's and a cube array's slices
@@ -3543,16 +3754,18 @@ hm_refuse_sampler(NSString *why)
 	const MTLTextureType type = [descriptor textureType];
 	const BOOL depth = [descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8 ||
 			   [descriptor pixelFormat] == MTLPixelFormatDepth16Unorm || [descriptor pixelFormat] == MTLPixelFormatStencil8;   /* (redfin hm-int5) */
-	const unsigned layers = type == MTLTextureType2DArray || type == MTLTextureType1DArray ? (unsigned)[descriptor arrayLength] :
+	const unsigned layers = type == MTLTextureType2DArray || type == MTLTextureType1DArray || type == MTLTextureType2DMultisampleArray
+				    ? (unsigned)[descriptor arrayLength] :
 				type == MTLTextureTypeCubeArray ? (unsigned)[descriptor arrayLength] * 6 : type == MTLTextureTypeCube ? 6 :
 				type == MTLTextureType3D ? (unsigned)[descriptor depth] : 1;
 	uint64_t bytes = 0;
 
 	/* (the usage only decides what the plan accepts, not its bytes: Unknown is resolved as creation resolves it) */
 	if (usage == MTLTextureUsageUnknown) {
-		usage = depth || type == MTLTextureType2DMultisample ? MTLTextureUsageRenderTarget : MTLTextureUsageShaderRead;
+		usage = depth || type == MTLTextureType2DMultisample || type == MTLTextureType2DMultisampleArray
+			    ? MTLTextureUsageRenderTarget : MTLTextureUsageShaderRead;
 	}
-	if (type == MTLTextureType2DMultisample) {
+	if (type == MTLTextureType2DMultisample || type == MTLTextureType2DMultisampleArray) {
 		usage &= ~(MTLTextureUsage)MTLTextureUsageShaderWrite;
 	}
 	if (hakios_metal_texture_plan_bytes((unsigned)type, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],

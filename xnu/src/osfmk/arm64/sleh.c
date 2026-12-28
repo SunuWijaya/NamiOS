@@ -3040,8 +3040,8 @@ sleh_irq(arm_saved_state_t *state)
 	if (intid >= 1020 && intid <= 1023) {
 		return; /* spurious */
 	}
-	if (__improbable(sweet_wake_prof)) {
-		os_atomic_inc(&sweet_irq_cnt[intid & 1023], relaxed);
+	if (__improbable(sweet_wake_prof) && intid < 1024) {
+		os_atomic_inc(&sweet_irq_cnt[intid], relaxed);
 	}
 	if (intid == sweet_vtimer_intid) {
 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);

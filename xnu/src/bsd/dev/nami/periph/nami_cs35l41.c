@@ -34,7 +34,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
-#include "nami_spmi.h"
+#include "nami_pmic.h"
 #include <sys/systm.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
@@ -43,19 +43,18 @@
 
 #include <kern/startup.h>
 #include "nami_audio.h"
+#include "nami_bus.h"
 #include "nami_fdt.h"
 #include "nami_fw.h"
-#include "nami_tlmm.h"
-#include "nami_geni.h"
 
-static struct nami_geni_bus *amp_bus;
+static nami_i2c_bus_t *amp_bus;
 static uint64_t amp_se_pa;
 
-static struct nami_geni_bus *
+static nami_i2c_bus_t *
 amp_i2c_bus(void)
 {
 	if (amp_bus == NULL && amp_se_pa != 0) {
-		amp_bus = nami_geni_i2c_open_pa(amp_se_pa, 400u, false);
+		amp_bus = nami_i2c_open_by_fdt_pa(amp_se_pa, 400u, 0u);
 	}
 	return amp_bus;
 }
@@ -158,27 +157,27 @@ cs_register_pmic_gpio(unsigned sid, unsigned peripheral, bool has_vin, uint8_t v
 	snprintf(pmic_gpios[idx].name, sizeof(pmic_gpios[idx].name), "%s (%u:%#x)",
 	    label ? label : "PMIC GPIO", sid, peripheral << 8);
 	unsigned base = peripheral << 8;
-	(void)nami_spmi_register_range(sid, base, base | 0xffu,
-	    NAMI_SPMI_PERM_READ | NAMI_SPMI_PERM_WRITE_QUIET);
+	(void)nami_pmic_register_range(sid, base, base | 0xffu,
+	    NAMI_PMIC_PERM_READ | NAMI_PMIC_PERM_WRITE_QUIET);
 	return (int)idx;
 }
 
 static int
 spmi_rd_reg(unsigned which, unsigned reg, uint8_t *val)
 {
-	if (which >= n_pmic_gpios || sweet_spmi_init() != 0) {
+	if (which >= n_pmic_gpios || nami_pmic_init() != 0) {
 		return -1;
 	}
-	return sweet_spmi_read(pmic_gpios[which].sid, (pmic_gpios[which].peripheral << 8) | (reg & 0xffu), val);
+	return nami_pmic_read(pmic_gpios[which].sid, (pmic_gpios[which].peripheral << 8) | (reg & 0xffu), val);
 }
 
 static int
 spmi_wr_reg(unsigned which, unsigned reg, uint8_t val)
 {
-	if (which >= n_pmic_gpios || sweet_spmi_init() != 0) {
+	if (which >= n_pmic_gpios || nami_pmic_init() != 0) {
 		return -1;
 	}
-	return nami_spmi_write_quiet(pmic_gpios[which].sid, (pmic_gpios[which].peripheral << 8) | (reg & 0xffu), val);
+	return nami_pmic_write_quiet(pmic_gpios[which].sid, (pmic_gpios[which].peripheral << 8) | (reg & 0xffu), val);
 }
 
 static void
@@ -559,8 +558,10 @@ cs_drive_reset(struct amp *a, int high)
 		return;
 	}
 	if (a->rst_is_tlmm) {
-		if (nami_tlmm_pin_ready(a->rst_pin)) {
-			(void)nami_gpio_cfg(a->rst_pin, 0, NAMI_GPIO_PULL_NONE, NAMI_GPIO_DRV_2MA, true, high != 0);
+		if (nami_gpio_pin_ready(a->rst_pin)) {
+			(void)nami_gpio_config(a->rst_pin,
+			    NAMI_GPIO_DIR_OUT | (high ? NAMI_GPIO_OUT_HIGH : NAMI_GPIO_OUT_LOW),
+			    NAMI_GPIO_PULL_NONE, 2u, 0u);
 		}
 		return;
 	}
@@ -573,12 +574,12 @@ cs_drive_reset(struct amp *a, int high)
 static int
 cs_read(struct amp *a, uint32_t reg, uint32_t *val)
 {
-	struct nami_geni_bus *bus = amp_i2c_bus();
+	nami_i2c_bus_t *bus = amp_i2c_bus();
 	if (!bus) {
 		return ENXIO;
 	}
 	uint8_t tx[4] = { (uint8_t)(reg >> 24), (uint8_t)(reg >> 16), (uint8_t)(reg >> 8), (uint8_t)reg }, rx[4] = { 0 };
-	int err = nami_geni_i2c_xfer(bus, a->addr, tx, 4, rx, 4);
+	int err = nami_i2c_write_read(bus, a->addr, tx, 4, rx, 4);
 
 	if (err == 0) {
 		*val = (uint32_t)rx[0] << 24 | (uint32_t)rx[1] << 16 | (uint32_t)rx[2] << 8 | rx[3];
@@ -589,13 +590,13 @@ cs_read(struct amp *a, uint32_t reg, uint32_t *val)
 static int
 cs_write(struct amp *a, uint32_t reg, uint32_t val)
 {
-	struct nami_geni_bus *bus = amp_i2c_bus();
+	nami_i2c_bus_t *bus = amp_i2c_bus();
 	if (!bus) {
 		return ENXIO;
 	}
 	uint8_t tx[8] = { (uint8_t)(reg >> 24), (uint8_t)(reg >> 16), (uint8_t)(reg >> 8), (uint8_t)reg,
 		          (uint8_t)(val >> 24), (uint8_t)(val >> 16), (uint8_t)(val >> 8), (uint8_t)val };
-	int err = nami_geni_i2c_xfer(bus, a->addr, tx, 8, NULL, 0);
+	int err = nami_i2c_write_read(bus, a->addr, tx, 8, NULL, 0);
 
 	if (err) {
 		SAY("%s: write %#x <- %#x FAILED (%d)\n", a->name, reg, val, err);
@@ -627,11 +628,11 @@ cs_write_raw(struct amp *a, uint32_t reg, const uint8_t *buf, uint32_t len)
 		tx[2] = (uint8_t)(reg >> 8);
 		tx[3] = (uint8_t)reg;
 		memcpy(tx + 4, buf, chunk);
-		struct nami_geni_bus *bus = amp_i2c_bus();
+		nami_i2c_bus_t *bus = amp_i2c_bus();
 		if (!bus) {
 			return ENXIO;
 		}
-		err = nami_geni_i2c_xfer(bus, a->addr, tx, 4 + chunk, NULL, 0);
+		err = nami_i2c_write_read(bus, a->addr, tx, 4 + chunk, NULL, 0);
 		if (err != 0) {
 			return err;
 		}

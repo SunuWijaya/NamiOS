@@ -9,3 +9,6 @@ inline uint64_t mach_continuous_time() {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
 }
+inline uint64_t mach_absolute_time() {
+    return mach_continuous_time();
+}

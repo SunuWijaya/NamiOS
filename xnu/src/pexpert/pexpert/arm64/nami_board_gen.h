@@ -9,7 +9,7 @@
 #define NAMI_BOARD_GENERIC        1
 
 /* Generic ARM64 NamiOS caps (CPU cluster types and timer come from ADT) */
-#define NAMI_SMP_MAX_CPUS         8
+#define NAMI_SMP_MAX_CPUS         16
 #define NAMI_AMP                  1
 #define NAMI_AMP_FIRST_P          6
 #define NAMI_IPI_SGI              1

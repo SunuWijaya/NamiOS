@@ -62,6 +62,12 @@ nami_log_register_netlog(const struct nami_netlog_ops *ops)
 }
 
 void
+nami_log_kick(void)
+{
+	sweet_log_kick();
+}
+
+void
 sweet_log_kick(void)
 {
 	const struct nami_log_sink_ops *sink = os_atomic_load(&nami_log_sink, acquire);

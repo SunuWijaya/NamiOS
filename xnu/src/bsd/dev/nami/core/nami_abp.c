@@ -117,7 +117,8 @@ extern int SweetBBVPublished(void);
 
 uint32_t sweet_abp_flags;
 static int sweet_locd_noice = 1;        /* USR-07: default 1 (on); patch locationd isIceModem -> 0 */
-static int sweet_locd_qmi = 1;          /* TEL-08: default 1 (on); patch locationd isQmiModem -> 1; sweetlocdqmi=0 turns it off */
+static int sweet_locd_qmi = 1;          /* TEL-08: 1 = patch locationd isQmiModem -> 1 when baseband is QMI/QMUX */
+static bool sweet_locd_qmi_forced;      /* true if sweetlocdqmi= was explicitly passed on boot cmdline */
 uint32_t sweet_abp_bootstage = 2;       /* AppleBasebandPCIControl "bootstage": < 2 = "boot stage down" for ABM */
 
 struct abpb_hdr {
@@ -474,7 +475,9 @@ sweet_abp_init(void)
 	PE_parse_boot_argn("sweetabmfake", &fake, sizeof(fake));
 	PE_parse_boot_argn("sweetabpstage", &sweet_abp_bootstage, sizeof(sweet_abp_bootstage));
 	PE_parse_boot_argn("sweetlocdnoice", &sweet_locd_noice, sizeof(sweet_locd_noice));       /* USR-07 */
-	PE_parse_boot_argn("sweetlocdqmi", &sweet_locd_qmi, sizeof(sweet_locd_qmi));             /* TEL-04 */
+	if (PE_parse_boot_argn("sweetlocdqmi", &sweet_locd_qmi, sizeof(sweet_locd_qmi))) {       /* TEL-04 */
+		sweet_locd_qmi_forced = true;
+	}
 	if (fake) {
 		on |= ABP_BIT_FAKEBOOT;
 	}
@@ -648,7 +651,8 @@ sweet_abp_dyld_hook(void *pv, uint64_t cache_start)
 	}
 	if (is_locd && sweet_locd_noice && nami_ios_image_main(p, &exe)) {
 		nami_ios_patch(p, &exe, NAMI_IOS_GNSS_ICE, IOS_RETURN(0), 2);
-		if (sweet_locd_qmi && (sweet_abp_flags & ABP_BIT_SERVICES)) {
+		bool bb_is_qmi = (nami_bb_proto() == NAMI_BB_PROTO_QMI_QMUX);
+		if (sweet_locd_qmi && (sweet_abp_flags & ABP_BIT_SERVICES) && (bb_is_qmi || sweet_locd_qmi_forced)) {
 			nami_ios_patch(p, &exe, NAMI_IOS_GNSS_QMI, IOS_RETURN(1), 2);
 		}
 	}

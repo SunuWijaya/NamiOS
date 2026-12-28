@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | paused |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/KRN-19` (worktree `~/wt27/KRN-19`) |
 | Priority | tier 2 of 4 |
@@ -82,3 +82,6 @@ A source-verified audit on `main` (`9a0dd5a`) across reboot/unmount logs, `Sweet
 
 ## Result log
 - 2026-12-26 12:27 KRN-19/antigravity [r27-staged-1 (F6541C6D)]: landed apfs_rw_unmount/rw_commit reboot-hang fix, 3 SweetFPKext.cpp AES fixes + error checks/bzero, and SweetKeyStore non-passcode sel 31 on main (1d91c32). verified (driver): 18.6 min clean boot on r27-staged-1, 0 errors. Remaining: live Wi-Fi to-fastboot unmount test + ReportCrash .ips check.
+- 2026-12-28 06:11 KRN-19/gemini-4-neon [r27-krn21-2 (5F585FA6)]: Read learnings apfs L12-L13, tooling L6/L52/L91-L93, swfp L7-L9, userland L7/L29/L64-L65, stability L6-L8. Audited main (1d91c32 already landed apfs_rw_unmount order, NamiFPKext AES fixes, NamiKeyStore non-passcode sel 31); confirmed ReportCrash .ips fails only on dropped com.apple.osanalytics.osanalyticshelper XPC; found real root cause of persistent vfs_unmountall(system) hang in netlogs (2026-12-27/28): nami_efs/nami_adsp/nami_qsee held vnode_open iocounts across unmount, stalling vflush()->vnode_drain() before apfs_rw_unmount(). Committed fix + rw_push_listed unmount abort; building kernels/kexts next.
+- 2026-12-28 06:25 KRN-19/gemini-4-neon [r27-krn19-1 (2E8CF566)]: ready for review/merge on task/KRN-19 (f23134ff): fixed root cause of persistent vfs_unmountall(system) hang (dropped long-lived vnode_open v_iocounts in nami_efs.c/nami_adsp.c/nami_qsee.c via vnode_put+vnode_getwithref+vnode_isrecycled, plus early unmount abort in apfs_rw.c rw_push_listed/rw_push_cb/rw_push_check_cb); verified prior 1d91c32 fixes (NamiFPKext AES IV writeback/wrapped-key/0xbb8 256-bit/bzero, NamiKeyStore non-passcode sel 31) and skipped phone/namictl edit to avoid INS-03 conflict. host-only: NAMI_NO_DRIVERS=1 (16s), 17/17 redfin kexts built+prelink-verified (abi=1), QEMU virt PASS (2.25s, 11/11), full xnu-slot-0 (17s), layer-audit (deprecated:0, call:0, kpi:0), check-nami-abi (46/46), all-devices sync ok, xnu-diff-audit PASS. verified (driver+userland) on r27-krn19-1 (2E8CF566, base r27-krn21-2 userdata): Wi-Fi namictl reboot completed unmount(0) / -> apfs-rw: unmounted (564 commits) in 0.93s (netlog-20261228-061455.txt) -> fastboot; re-booted r27-krn19-1 mounted exact txn 6908864 (2 orphans vs 47), FairPlay cold-boot + adi.pb 0x89c unseal -> 0, profiled sel 31 -> 0x0, ReportCrashService sel 142 -> 0x0 (.ips blocked only by dropped com.apple.osanalytics.osanalyticshelper in gen-launchd-plist.py), 354.2s (5.9m) clean uptime with 0 panics / 0 CRASHes, USB+Wi-Fi+90Hz Metal up, pa27 merge-check KRN-19 ok. Left r27-krn19-1 booted on Pixel 5 (undo: pa27 to-fastboot && pa27 boot r27-krn21-2); learnings added to apfs and userland.
+- 2026-12-28 06:26 coordinator/antigravity [r27-krn19-1 (2E8CF566)]: merged: task/KRN-19 (f23134ff) verified (userland) live on Pixel 5 (r27-krn19-1: Wi-Fi namictl reboot unmounted / cleanly in 0.93s, 5.9 min soak 0 panics/0 CRASH, FairPlay/sel 31/ReportCrash verified) + QEMU virt + all audits; merged into local main

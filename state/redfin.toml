@@ -21,12 +21,12 @@ bootargs = "debug=12 serial=1 cpus=8 keepsyms=1 rd=ufsroot0 ufsroot=userdata swe
 [flashed]
 # The boot slot (what a power press or a reset boots): set with `pa27 flashed NAME --manifest FILE` after the
 # owner flashes an image; [boot] above is the baseline that should be running. state diff reports them apart.
-image = "r27-sys07-4"
-kernel_dir = "builds/xnu/task_SYS-07-bfb84fe864"
-kernel_branch = "task/SYS-07"
-kernel_sha = "bfb84fe864"
-kernel_uuid = "2699075C-B4A8-3E1D-81A7-EDB335778D50"
-cmdline_file = "r27-sys07-4/r27-sys07-4.cmdline"
+image = "r27-krn22-2"
+kernel_dir = "builds/xnu/task_KRN-22-a890826fdf"
+kernel_branch = "task/KRN-22"
+kernel_sha = "a890826fdf"
+kernel_uuid = "0CF33956-C774-38BD-A7A1-E470A838236F"
+cmdline_file = "r27-krn22-2/r27-krn22-2.cmdline"
 flashed = "2026-12-28"
 
 # Canonical ADT properties enforced idempotently by tools/agent/mkimage.py on every image repack.
@@ -427,8 +427,8 @@ restart = "SpringBoard"
 
 [[file]]
 path = "/var/local/hmetal/cache-seed.key"
-source = "hmetal-cache-seed.key"
-sha256 = "cbfdbb8abcc8a8327d9ab3962f705a1ead765f81b9a8cb1b4ee5b9d15bcb0557"
+source = "phone-kept/GPU-53/cache-seed.key"
+sha256 = "15af0ff0e1522d69c89547b27fb658bb378655b6e154ed9f391c032b6008e760"
 mode = "644"
 owner = "0:0"
 
@@ -521,13 +521,13 @@ note = "NamiOS FairPlay App Store auto-decrypt daemon (kqueue EVFILT_VNODE, 30m 
 
 [[file]]
 path = "/var/local/bin/namictl"
-source = "builds/ios27-userland/task_SYS-10-a6faa2327c/var/local/bin/namictl"
-sha256 = "3714dfa3ccf6561ac69021cb818a925c2d9597348a7b07cfb2ef2b24d563eb9f"
+source = "builds/ios27-userland/main-e4c2cd392b/var/local/bin/namictl"
+sha256 = "d3b1a001524d779715b8ea11bdf31cdc980f5eeb5acefa69e1092c9505fd941b"
 mode = "4755"
 owner = "0:0"
 target = "ios27-userland"
-ref = "task/SYS-10"
-sha = "a6faa2327c"
+ref = "main"
+sha = "e4c2cd392b"
 note = "NamiOS setuid control CLI (renamed from sweetctl; the old file stays on the phone until the owner approves deleting it)"
 
 [[file]]
@@ -578,14 +578,12 @@ files = { "Info.plist" = "8737f502b722742a6a37bce8c512220fabc18add88717f4eb8fae5
 
 [[bundle]]
 path = "/System/Library/Extensions/NamiMetal.bundle"
-source = "builds/metal-mesa/4703684602a05593c5dd9e66d997cdeb4c39b59d-4703684602/bench/NamiMetal.bundle"
-target = "metal-mesa"
-ref = "task/GPU-47"
-sha = "4703684602"
+source = "builds/metal-mesa/task_SYS-48-e787e5687c/bench/NamiMetal.bundle"
+note = "v27.3-alpha4's driver (GPU-51, GPU-53, SYS-48), active since 2026-12-28 (SYS-49); the one before it is kept in phone-kept/GPU-53"
 restart = "backboardd"
 CFBundleIdentifier = "org.namios.metal"
 CFBundleVersion = "1"
-files = { "Info.plist" = "d798ca016998fea1af3c13ec4dfa80e25dc5abd93d31afad2d4a35d9d534b581", NamiMetal = "a968245c6608964442dc67919128f4ffc470935bfacf85508c81651046f36366", "_CodeSignature/CodeResources" = "8c7501b9ad25a496726f2ce6abe2ff6eeb2a63020d8f2d3be163eeb552fbb2fa" }
+files = { "Info.plist" = "d798ca016998fea1af3c13ec4dfa80e25dc5abd93d31afad2d4a35d9d534b581", NamiMetal = "d2fbbcbd805a9908b5191dd24ce613458ac06f8143294a6ef0ec960f3fd7d1c7", "_CodeSignature/CodeResources" = "8c7501b9ad25a496726f2ce6abe2ff6eeb2a63020d8f2d3be163eeb552fbb2fa" }
 
 
 # Symlinks.

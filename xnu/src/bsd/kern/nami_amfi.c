@@ -280,6 +280,12 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
 	*cs_flags |= CS_SIGNED;
 	if (mp != NULL && (vfs_flags(mp) & MNT_ROOTFS)) {
 		*cs_flags |= CS_PLATFORM_BINARY;
+		/*
+		 * USR-18: iOS 27.3 SecTaskGetValidationCategory (csops CS_OPS_VALIDATION_CATEGORY)
+		 * must match CS_PLATFORM_BINARY or nsurlsessiond rejects platform daemons such as
+		 * mobileassetd (SZExtractor -> 25+ download retries/boot).
+		 */
+		(void)csblob_set_validation_category(cs_blob, CS_VALIDATION_CATEGORY_PLATFORM);
 	}
 	if (nami_kpi_csblob_is_writable_unattached(cs_blob)) {
 		sweet_amfi_attach_entitlements(cs_blob);
@@ -930,6 +936,8 @@ sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
 		{ PRIV_NET_PRIVILEGED_NETWORK_STATISTICS, "com.apple.private.network.statistics" },
 		{ PRIV_NET_PRIVILEGED_NECP_POLICIES, "com.apple.private.necp.policies" },
 		{ PRIV_NET_PRIVILEGED_NECP_MATCH, "com.apple.private.necp.match" },
+		/* USR-18: dasd / logd / ReportCrashService cross-UID proc_name() lookup */
+		{ PRIV_GLOBAL_PROC_INFO, "com.apple.private.kernel.global-proc-info" },
 	};
 	for (unsigned i = 0; i < sizeof(sweet_priv_ents) / sizeof(sweet_priv_ents[0]); i++) {
 		if (sweet_priv_ents[i].priv == priv) {

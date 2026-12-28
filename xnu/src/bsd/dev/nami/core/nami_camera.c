@@ -506,7 +506,7 @@ nami_camera_pack_wire_frame(const struct nami_camera_frame_meta *m,
 	f->margin = m->margin;
 	f->sensor = m->sensor_id;
 	f->focus = m->focus;
-	f->reserved[0] = m->flags;
+	f->reserved[0] = m->flags & ~NAMI_CAM_FLAG_SHADED;
 	f->reserved[1] = (uint32_t)m->sof_timestamp;
 	f->reserved[2] = (uint32_t)(m->sof_timestamp >> 32);
 	f->reserved[3] = m->dgain_max ? ((m->dgain_max << 16) | m->dgain_unity) : 0u;
@@ -526,7 +526,7 @@ nami_camera_pack_wire_nv12(const struct nami_camera_frame_meta *m, struct nami_c
 	n->wb_r = m->wb_r;
 	n->wb_g = m->wb_g;
 	n->wb_b = m->wb_b;
-	n->isp = 1;
+	n->isp = 1u | ((m->flags & NAMI_CAM_FLAG_SHADED) ? 2u : 0u);
 	return true;
 }
 

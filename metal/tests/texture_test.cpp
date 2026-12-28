@@ -83,7 +83,7 @@ TEST(texture_pitch_is_mesas_layout_rule) {
     CHECK(formatInfo(PixelFormat::kRGBA8UnormSrgb)->srgb && !formatInfo(PixelFormat::kRGBA8Unorm)->srgb);
     CHECK(formatInfo(PixelFormat::kBGRA8Unorm)->swap == a6xx::WXYZ && formatInfo(PixelFormat::kRGBA8Unorm)->swap == a6xx::WZYX);
     // a format outside them is nobody's
-    CHECK(formatInfo(PixelFormat(93)) == nullptr);   // RGB9E5Float
+    CHECK(formatInfo(PixelFormat(999)) == nullptr);   // unknown format
     // the integer ones, each its FMT and class: what tex_copy's lanes measured on the phone (probe 7g) rests on these
     CHECK(formatInfo(PixelFormat::kR8Uint)->fmt6 == a6xx::FMT6_8_UINT && formatInfo(PixelFormat::kR8Uint)->element == kElemUint);
     CHECK(formatInfo(PixelFormat::kRG16Sint)->fmt6 == a6xx::FMT6_16_16_SINT && formatInfo(PixelFormat::kRG16Sint)->element == kElemInt);
@@ -129,8 +129,8 @@ TEST(texture_make_lays_the_memory_out_and_refuses_by_name) {
     TextureDesc d;
     d.type = TextureType::kCubeArray;   // one face: a cube array is six a cube
     CHECK(has(refusedMake(r, d), "square faces, 6 a cube"));
-    d.type = TextureType(8);
-    CHECK(has(refusedMake(r, d), "MTLTextureType is 0 to 7"));
+    d.type = TextureType(10);
+    CHECK(has(refusedMake(r, d), "MTLTextureType is 0 to 9"));
     d.type = TextureType::k3D;
     d.mipLevels = 2;
     d.width = d.height = 4;
@@ -156,8 +156,8 @@ TEST(texture_make_lays_the_memory_out_and_refuses_by_name) {
         }
     }
     d = TextureDesc{};
-    d.format = PixelFormat(93);
-    CHECK(has(refusedMake(r, d), "pixel format 93: not one of the formats served"));
+    d.format = PixelFormat(999);
+    CHECK(has(refusedMake(r, d), "pixel format 999: not one of the formats served"));
     d = TextureDesc{};
     d.width = 0;
     CHECK(has(refusedMake(r, d), "a texture of 0 x 1: each side is 1 to 32767"));
@@ -945,12 +945,12 @@ TEST(a_textures_plan_is_the_memory_make_gives_it) {
         CHECK_EQ(pitch, t->bytesPerRow());
     }
     // what make refuses, plan refuses in the same words
-    TextureDesc bad = shaped(TextureType::k2D, PixelFormat(93), 4, 4, 1, 1, 1, kTextureUsageRead);
+    TextureDesc bad = shaped(TextureType::k2D, PixelFormat(999), 4, 4, 1, 1, 1, kTextureUsageRead);
     const FormatInfo* info = nullptr;
     uint64_t pitch = 0, bytes = 0;
     std::string why;
     CHECK(!Texture::plan(bad, &info, &pitch, &bytes, &why));
-    CHECK(has(why, "pixel format 93: not one of the formats served"));
+    CHECK(has(why, "pixel format 999: not one of the formats served"));
 }
 
 // A 1D array a kernel writes (Resident Evil 4 asks for a 512 x 1 R16Float one with usage 3): made, and stored through
@@ -1836,4 +1836,164 @@ TEST(gpu57_a008_and_l10r_iosurface_fourccs_are_accepted) {
     d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
     auto l10 = Texture::wrapSurface(gpu, 72, d, &why);
     CHECK(l10 != nullptr);
+}
+
+// (GPU-53) BC1-BC7 compressed formats, RGB9E5Float / RGB10A2Uint / R8Unorm_sRGB / RG8Unorm_sRGB / ABGR4Unorm /
+// A1BGR5Unorm (with TP vs RB format/swap asymmetry), MTLTextureType2DMultisampleArray, and MTLTextureTypeTextureBuffer.
+TEST(gpu53_bc1_bc7_new_formats_and_texture_types) {
+    using namespace a6xx;
+    Rig r;
+    std::string why;
+
+    // 1. All 14 BC1-BC7 formats: FMT6, 4x4 block, 8/16 bytes per block, sRGB, sampled-only refusal, make + descriptor.
+    struct BcCase {
+        PixelFormat fmt;
+        a6xx_format hw;
+        uint32_t bytes;
+        bool srgb;
+        bool alpha;
+    };
+    const BcCase bcCases[] = {
+        {PixelFormat::kBC1_RGBA, FMT6_DXT1, 8, false, true},
+        {PixelFormat::kBC1_RGBA_sRGB, FMT6_DXT1, 8, true, true},
+        {PixelFormat::kBC2_RGBA, FMT6_DXT3, 16, false, true},
+        {PixelFormat::kBC2_RGBA_sRGB, FMT6_DXT3, 16, true, true},
+        {PixelFormat::kBC3_RGBA, FMT6_DXT5, 16, false, true},
+        {PixelFormat::kBC3_RGBA_sRGB, FMT6_DXT5, 16, true, true},
+        {PixelFormat::kBC4_RUnorm, FMT6_RGTC1_UNORM, 8, false, false},
+        {PixelFormat::kBC4_RSnorm, FMT6_RGTC1_SNORM, 8, false, false},
+        {PixelFormat::kBC5_RGUnorm, FMT6_RGTC2_UNORM, 16, false, false},
+        {PixelFormat::kBC5_RGSnorm, FMT6_RGTC2_SNORM, 16, false, false},
+        {PixelFormat::kBC6H_RGBFloat, FMT6_BPTC_FLOAT, 16, false, false},
+        {PixelFormat::kBC6H_RGBUfloat, FMT6_BPTC_UFLOAT, 16, false, false},
+        {PixelFormat::kBC7_RGBAUnorm, FMT6_BPTC, 16, false, true},
+        {PixelFormat::kBC7_RGBAUnorm_sRGB, FMT6_BPTC, 16, true, true},
+    };
+    for (const BcCase& c : bcCases) {
+        const FormatInfo* fi = formatInfo(c.fmt);
+        CHECK(fi != nullptr);
+        if (fi == nullptr) continue;
+        CHECK(fi->fmt6 == c.hw);
+        CHECK_EQ(fi->blockW, 4u);
+        CHECK_EQ(fi->blockH, 4u);
+        CHECK_EQ(fi->bytesPerPixel, c.bytes);
+        CHECK_EQ(fi->srgb, c.srgb);
+        CHECK_EQ(fi->hasAlpha, c.alpha);
+        auto t = make(r, c.fmt, 16, 16, kTextureUsageRead);
+        CHECK(t != nullptr);
+        if (t != nullptr) {
+            const TexConst tc = t->sampledDescriptor();
+            CHECK_EQ((tc.dword[0] & A6XX_TEX_CONST_0_FMT__MASK) >> A6XX_TEX_CONST_0_FMT__SHIFT, uint32_t(c.hw));
+            CHECK_EQ(bool(tc.dword[0] & A6XX_TEX_CONST_0_SRGB), c.srgb);
+            std::vector<uint8_t> blocks(4 * 4 * c.bytes, 0x55);
+            CHECK(t->replace(0, 0, 16, 16, blocks.data(), 4 * c.bytes, &why));
+        }
+        // BC formats are sampled-only: write & render-target usages are refused.
+        TextureDesc bad;
+        bad.format = c.fmt;
+        bad.width = 16;
+        bad.height = 16;
+        bad.usage = kTextureUsageRenderTarget;
+        CHECK(Texture::make(r.gpu, bad, &why) == nullptr);
+        bad.usage = kTextureUsageWrite;
+        CHECK(Texture::make(r.gpu, bad, &why) == nullptr);
+    }
+
+    // 2. Uncompressed new formats: R8Unorm_sRGB, RG8Unorm_sRGB, A1BGR5Unorm, ABGR4Unorm, RGB10A2Uint, RGB9E5Float.
+    {
+        const FormatInfo* r8s = formatInfo(PixelFormat::kR8UnormSrgb);
+        CHECK(r8s != nullptr && r8s->fmt6 == FMT6_8_UNORM && r8s->srgb && r8s->bytesPerPixel == 1);
+        const FormatInfo* rg8s = formatInfo(PixelFormat::kRG8UnormSrgb);
+        CHECK(rg8s != nullptr && rg8s->fmt6 == FMT6_8_8_UNORM && rg8s->srgb && rg8s->bytesPerPixel == 2);
+        const FormatInfo* abgr4 = formatInfo(PixelFormat::kABGR4Unorm);
+        CHECK(abgr4 != nullptr && abgr4->fmt6 == FMT6_4_4_4_4_UNORM && abgr4->swap == XYZW && abgr4->bytesPerPixel == 2);
+        const FormatInfo* a1bgr5 = formatInfo(PixelFormat::kA1BGR5Unorm);
+        CHECK(a1bgr5 != nullptr && a1bgr5->fmt6 == FMT6_1_5_5_5_UNORM && a1bgr5->swap == WXYZ &&
+              a1bgr5->rbFmt == FMT6_5_5_5_1_UNORM && a1bgr5->hasRbSwap && a1bgr5->rbSwap == XYZW && a1bgr5->bytesPerPixel == 2);
+        const FormatInfo* u10 = formatInfo(PixelFormat::kRGB10A2Uint);
+        CHECK(u10 != nullptr && u10->fmt6 == FMT6_10_10_10_2_UINT && u10->element == kElemUint && u10->bytesPerPixel == 4);
+        const FormatInfo* e5 = formatInfo(PixelFormat::kRGB9E5Float);
+        CHECK(e5 != nullptr && e5->fmt6 == FMT6_9_9_9_E5_FLOAT && e5->sampledOnly && e5->bytesPerPixel == 4);
+
+        // RGB9E5Float: sampled OK, render-target and shader-write refused.
+        CHECK(make(r, PixelFormat::kRGB9E5Float, 8, 8, kTextureUsageRead) != nullptr);
+        TextureDesc bad;
+        bad.format = PixelFormat::kRGB9E5Float;
+        bad.width = 8;
+        bad.height = 8;
+        bad.usage = kTextureUsageRenderTarget;
+        CHECK(Texture::make(r.gpu, bad, &why) == nullptr);
+        bad.usage = kTextureUsageWrite;
+        CHECK(Texture::make(r.gpu, bad, &why) == nullptr);
+
+        // RGB10A2Uint, ABGR4Unorm, A1BGR5Unorm, R8/RG8 sRGB render-target & sampled creation.
+        for (PixelFormat pf : {PixelFormat::kR8UnormSrgb, PixelFormat::kRG8UnormSrgb, PixelFormat::kABGR4Unorm,
+                               PixelFormat::kA1BGR5Unorm, PixelFormat::kRGB10A2Uint}) {
+            auto t = make(r, pf, 16, 16, kTextureUsageRead | kTextureUsageRenderTarget);
+            CHECK(t != nullptr);
+        }
+    }
+
+    // 3. MTLTextureType2DMultisampleArray (type 8): plan, make, descriptors, slice view.
+    {
+        TextureDesc d;
+        d.type = TextureType::k2DMultisampleArray;
+        d.format = PixelFormat::kRGBA8Unorm;
+        d.width = 32;
+        d.height = 16;
+        d.depth = 3;
+        d.samples = 4;
+        d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+        auto msArr = Texture::make(r.gpu, d, &why);
+        CHECK(msArr != nullptr);
+        if (msArr != nullptr) {
+            CHECK_EQ(msArr->samples(), 4u);
+            CHECK_EQ(msArr->depth(), 3u);
+            const TexConst tc = msArr->sampledDescriptor();
+            CHECK_EQ((tc.dword[0] & A6XX_TEX_CONST_0_SAMPLES__MASK) >> A6XX_TEX_CONST_0_SAMPLES__SHIFT, uint32_t(MSAA_FOUR));
+            CHECK_EQ((tc.dword[2] & A6XX_TEX_CONST_2_TYPE__MASK) >> A6XX_TEX_CONST_2_TYPE__SHIFT, uint32_t(A6XX_TEX_2D));
+            CHECK_EQ((tc.dword[5] & A6XX_TEX_CONST_5_DEPTH__MASK) >> A6XX_TEX_CONST_5_DEPTH__SHIFT, 3u);
+            KernelTexture kt{};
+            kt.kind = kTexSampled;
+            kt.dim = kTexDimMS;
+            kt.isArray = 1;
+            CHECK(msArr->isShaped(kt));
+            auto slice1 = Texture::view(msArr, PixelFormat::kRGBA8Unorm, TextureType::k2DMultisample, 0, 1, 1, 1, &why);
+            CHECK(slice1 != nullptr);
+            if (slice1 != nullptr) {
+                CHECK_EQ(slice1->gpuAddress(), msArr->gpuAddress() + msArr->sliceBytes());
+                CHECK_EQ(slice1->samples(), 4u);
+            }
+        }
+    }
+
+    // 4. MTLTextureTypeTextureBuffer (type 9): overBuffer, descriptors (A6XX_TEX_BUFFER), large width split.
+    {
+        auto buf = newBuffer(r.gpu, 1024 * 1024, &why);
+        CHECK(buf != nullptr);
+        if (buf != nullptr) {
+            TextureDesc d;
+            d.type = TextureType::kTextureBuffer;
+            d.format = PixelFormat::kRGBA32Float;
+            d.width = 40000;   // > 32767: tests 15-bit WIDTH + 13-bit HEIGHT split in A6XX_TEX_BUFFER
+            d.height = 1;
+            d.usage = kTextureUsageRead | kTextureUsageWrite;
+            auto tb = Texture::overBuffer(buf, 64, 40000 * 16, d, &why);
+            CHECK(tb != nullptr);
+            if (tb != nullptr) {
+                CHECK_EQ(tb->gpuAddress(), buf->gpuAddress() + 64);
+                const TexConst tc = tb->sampledDescriptor();
+                CHECK_EQ((tc.dword[2] & A6XX_TEX_CONST_2_TYPE__MASK) >> A6XX_TEX_CONST_2_TYPE__SHIFT, uint32_t(A6XX_TEX_BUFFER));
+                const uint32_t w = (tc.dword[1] & A6XX_TEX_CONST_1_WIDTH__MASK) >> A6XX_TEX_CONST_1_WIDTH__SHIFT;
+                const uint32_t h = (tc.dword[1] & A6XX_TEX_CONST_1_HEIGHT__MASK) >> A6XX_TEX_CONST_1_HEIGHT__SHIFT;
+                CHECK_EQ(w | (h << 15), 40000u);
+                const TexConst ic = tb->storageDescriptor();
+                CHECK_EQ((ic.dword[2] & A6XX_TEX_CONST_2_TYPE__MASK) >> A6XX_TEX_CONST_2_TYPE__SHIFT, uint32_t(A6XX_TEX_BUFFER));
+                KernelTexture kt{};
+                kt.kind = kTexSampled;
+                kt.dim = kTexDimBuf;
+                CHECK(tb->isShaped(kt));
+            }
+        }
+    }
 }

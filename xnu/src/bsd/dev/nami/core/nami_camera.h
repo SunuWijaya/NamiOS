@@ -52,10 +52,11 @@ enum nami_camera_colour_table {
 #define NAMI_CAM_SHADING_BYTES          (4u * NAMI_CAM_SHADING_H * NAMI_CAM_SHADING_W * 2u)
 #define NAMI_CAM_CMD_DATA_MAX           (8u + NAMI_CAM_SHADING_BYTES)
 
-/* Frame flags packed into wire header reserved[0] */
+/* Frame flags packed into wire header reserved[0] (bit 3 is NV12 isp shading flag) */
 #define NAMI_CAM_FLAG_FLASH_LIT         (1u << 0)
 #define NAMI_CAM_FLAG_LENS_MOVING       (1u << 1)
 #define NAMI_CAM_FLAG_MODE_CHANGED      (1u << 2)
+#define NAMI_CAM_FLAG_SHADED            (1u << 3) /* backend applied HW LSC -> wire_nv12.isp |= 2 */
 
 /* Focus command modes */
 #define NAMI_CAM_FOCUS_MOVE             0u

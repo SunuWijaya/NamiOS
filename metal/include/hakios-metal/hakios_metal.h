@@ -164,6 +164,8 @@ void hakios_metal_ycbcr_convert(const void *luma, uint64_t luma_row_bytes, const
 void hakios_metal_set_notice(void (*fn)(const char *text));
 
 hakios_metal_buffer *hakios_metal_buffer_new(hakios_metal_device *device, uint64_t length);
+/* (GPU-53) zero-copy IOSurface-backed MTLBuffer via kernel BoImport (surfaceBuffer) */
+hakios_metal_buffer *hakios_metal_buffer_new_iosurface(hakios_metal_device *device, uint32_t surface_id);
 /* (GPU-25) zero-copy SMMU-mapped user memory buffer (flags bit 0 = read-only). on_free(ctx) runs only after GPU BoFree. */
 hakios_metal_buffer *hakios_metal_buffer_new_user_memory(hakios_metal_device *device, void *bytes, uint64_t length,
     unsigned flags, void (*on_free)(void *), void *ctx);
@@ -265,6 +267,8 @@ unsigned hakios_metal_texture_levels(hakios_metal_texture *texture);
  * into a texture of one sample, pixel for pixel */
 hakios_metal_texture *hakios_metal_texture_new_multisample(hakios_metal_device *device, unsigned pixel_format, unsigned width,
     unsigned height, unsigned samples, unsigned usage);
+hakios_metal_texture *hakios_metal_texture_new_multisample_array(hakios_metal_device *device, unsigned pixel_format, unsigned width,
+    unsigned height, unsigned layers, unsigned samples, unsigned usage);
 unsigned hakios_metal_texture_samples(hakios_metal_texture *texture);   /* 1, or a multisample texture's count */
 /* -newTextureWithDescriptor:iosurface:plane: -- the texture's rows are IOSurface SURFACE_ID's pixels (the kernel's
  * surface buffer: drawing into it draws into what the display or another program reads), PIXEL_FORMAT, WIDTH, HEIGHT
@@ -857,6 +861,10 @@ void hakios_metal_cb_gpu_split(hakios_metal_cb *cb, int64_t *queued, int64_t *ru
 /* (redfin) the GPU's own start and end of a completed buffer (CP_ALWAYS_ON_COUNTER stamps), as nanoseconds after its
  * commit (*start_ns may be negative by the calibration's error): 0, or -1 when there are none (not completed, HM_GPU_STAMPS=0) */
 int hakios_metal_cb_gpu_times(hakios_metal_cb *cb, int64_t *start_ns, int64_t *end_ns);
+/* (GPU-51 Perf #9) Request CP_ALWAYS_ON_COUNTER GPU timestamps on CB (used by HM_UBWC_STANDIN trials & profilers). */
+void hakios_metal_cb_set_gpu_stamps(hakios_metal_cb *cb, int on);
+/* (GPU-51 Perf #5) Explicit compute barrier (WFI + CACHE_INVALIDATE) before next compute dispatch in CB. */
+void hakios_metal_cb_compute_barrier(hakios_metal_cb *cb);
 /* (ws-hm-perf) HM_PERF's bits (include/hakios-metal/perf.hpp; 0 off), and a Metal encoder's start (KIND 1 render,
  * 2 compute, 3 blit) and end (LABEL: its label, NULL none) in CB: stamps and kdebug events, nothing with HM_PERF 0 */
 unsigned hakios_metal_perf(void);

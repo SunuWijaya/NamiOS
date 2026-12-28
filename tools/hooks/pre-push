@@ -54,6 +54,12 @@ while read -r lref lsha rref rsha; do
 			echo "pre-push: REFUSED $rref: secret-scan.py reported findings in $srange"; bad=1
 		fi
 	fi
+	# SYS-49: main must record what finished tasks left on the phone (state/redfin.toml); no data on another PC: passes
+	if [ "$rref" = refs/heads/main ] && [ -f "$REPO_ROOT/tools/agent/record-check.py" ]; then
+		if ! PF27=$P python3 "$REPO_ROOT/tools/agent/record-check.py" --ref "$lsha"; then
+			echo "pre-push: REFUSED $rref: update state/redfin.toml first"; bad=1
+		fi
+	fi
 done
 if [ $bad != 0 ]; then
 	echo "pre-push: nothing was pushed. Private camera/store work lives in \$PF/private/{camera,store}; Apple launchd.plist and staged binaries live in \$PF/state/files/ (tools/hooks/README.md)."

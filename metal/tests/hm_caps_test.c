@@ -52,6 +52,7 @@ main(void)
 	CHECK(!hm_gpu_caps_supports_sample_count(&eff, 32u));
 	CHECK(eff.max_buffer_length == (256ull << 20));
 	CHECK(eff.max_viewport_count == 16u);
+	CHECK(eff.gpu_core_count == 2u); /* Adreno 620 has 2 SP cores */
 	CHECK((eff.feature_flags & HM_GPU_CAP_UBWC) != 0u);
 	CHECK((eff.feature_flags & HM_GPU_CAP_XR10) != 0u);
 	CHECK((eff.feature_flags & HM_GPU_CAP_NONUNIFORM_TG) != 0u);
@@ -72,6 +73,7 @@ main(void)
 	CHECK(!hm_gpu_caps_supports_sample_count(&eff, 4u));
 	CHECK(eff.max_buffer_length == (256ull << 20));
 	CHECK(eff.max_viewport_count == 1u);
+	CHECK(eff.gpu_core_count == 1u);
 	CHECK(eff.feature_flags == 0u);
 
 	memset(&hw, 0, sizeof(hw));
@@ -131,7 +133,18 @@ main(void)
 	CHECK(!hm_gpu_caps_supports_sample_count(&eff, 16u));
 	CHECK(eff.max_buffer_length == (256ull << 20));
 	CHECK(eff.max_viewport_count == 16u);
+	CHECK(eff.gpu_core_count == 2u); /* clamped to driver ceiling (2) */
 	CHECK(eff.feature_flags == drv.feature_flags);
+
+	/* 4b. Explicit gpu_core_count in hw: clamped by driver ceiling, 0 falls back */
+	memset(&hw, 0, sizeof(hw));
+	hw.present_mask = HM_GPU_FIELD_GPU_CORES;
+	hw.gpu_core_count = 8u;
+	hm_gpu_caps_intersect(&hw, &drv, &eff);
+	CHECK(eff.gpu_core_count == 2u);
+	hw.gpu_core_count = 1u;
+	hm_gpu_caps_intersect(&hw, &drv, &eff);
+	CHECK(eff.gpu_core_count == 1u);
 
 	/* 5. Partial NamiGPUCaps & 3D-disabled viewport clamp & disjoint sample-count safety */
 	memset(&hw, 0, sizeof(hw));

@@ -38,8 +38,8 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/nami_board.h>
 #include <libkern/OSAtomic.h>        /* 1235 */
+#include "nami_bus.h"
 #include "nami_fdt.h"
-#include "nami_tlmm.h"
 #include "nami_kpi.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -96,9 +96,9 @@ fpc_map(void)
 	}
 	fpc_pin_rst = rst;
 	fpc_pin_irq = irq;
-	fpc_pins_ok = nami_tlmm_pin_ready(fpc_pin_rst) && nami_tlmm_pin_ready(fpc_pin_irq);
+	fpc_pins_ok = nami_gpio_pin_ready(fpc_pin_rst) && nami_gpio_pin_ready(fpc_pin_irq);
 	if (!fpc_pins_ok) {
-		printf("SWEET FPC: TLMM pins gpio%u/gpio%u unavailable, skipping\n",
+		printf("SWEET FPC: GPIO pins gpio%u/gpio%u unavailable, skipping\n",
 		    fpc_pin_rst, fpc_pin_irq);
 		return;
 	}
@@ -108,62 +108,62 @@ fpc_map(void)
 static unsigned
 fpc_level(void)
 {
-	return fpc_pins_ok ? nami_gpio_read(fpc_pin_irq) : 0u;
+	return (fpc_pins_ok && nami_gpio_read(fpc_pin_irq) > 0) ? 1u : 0u;
 }
 
 static void
 fpc_rst_set(bool high)
 {
-	nami_gpio_write(fpc_pin_rst, high);
+	(void)nami_gpio_write(fpc_pin_rst, high ? 1 : 0);
 }
 
 /* Stock hw_reset(): fpc1020_reset_active, 100 us, _reset, 5 ms, _active, 5 ms, read the irq line. */
 static void
 fpc_reset(void)
 {
-	uint32_t rcfg = nami_gpio_cfg_raw_read(fpc_pin_rst);
-	uint32_t icfg = nami_gpio_cfg_raw_read(fpc_pin_irq);
+	struct nami_gpio_info r0, i0, r1, i1;
+	(void)nami_gpio_get_info(fpc_pin_rst, &r0);
+	(void)nami_gpio_get_info(fpc_pin_irq, &i0);
 	/* irq pin: function 0 (GPIO), input, pull-down (pinctrl fpc_irq_default), as the stock probe selects it */
-	(void)nami_gpio_cfg(fpc_pin_irq, 0, NAMI_GPIO_PULL_DOWN, NAMI_GPIO_DRV_2MA, false, false);
+	(void)nami_gpio_config(fpc_pin_irq, NAMI_GPIO_DIR_IN, NAMI_GPIO_PULL_DOWN, 2u, 0u);
 	/* rst pin: function 0, output, 2 mA, no pull; out level set before the output is enabled */
-	(void)nami_gpio_cfg(fpc_pin_rst, 0, NAMI_GPIO_PULL_NONE, NAMI_GPIO_DRV_2MA, true, true);
+	(void)nami_gpio_config(fpc_pin_rst, NAMI_GPIO_DIR_OUT | NAMI_GPIO_OUT_HIGH, NAMI_GPIO_PULL_NONE, 2u, 0u);
 	delay(100);
 	fpc_rst_set(false);
 	delay(5000);
 	fpc_rst_set(true);
 	delay(5000);
+	(void)nami_gpio_get_info(fpc_pin_rst, &r1);
+	(void)nami_gpio_get_info(fpc_pin_irq, &i1);
 	printf("SWEET FPC reset done irq=%u (gpio%u cfg %#x->%#x, gpio%u cfg %#x->%#x)\n", fpc_level(),
-	    fpc_pin_rst, rcfg, nami_gpio_cfg_raw_read(fpc_pin_rst),
-	    fpc_pin_irq, icfg, nami_gpio_cfg_raw_read(fpc_pin_irq));
+	    fpc_pin_rst, r0.raw_cfg, r1.raw_cfg,
+	    fpc_pin_irq, i0.raw_cfg, i1.raw_cfg);
 }
 
-/* Shared TLMM summary IRQ handler (interrupt context). */
-static bool
-fpc_tlmm_irq(__unused void *arg)
+/* Vendor-neutral GPIO IRQ handler (interrupt context). */
+static void
+fpc_bus_irq(__unused void *arg)
 {
-	if (!fpc_irq_on || !fpc_pins_ok || !nami_gpio_irq_status(fpc_pin_irq)) {
-		return false;
+	if (!fpc_irq_on || !fpc_pins_ok) {
+		return;
 	}
-	nami_gpio_irq_clear(fpc_pin_irq);
 	uint64_t now = mach_absolute_time();
 	uint32_t n = fpc_irqs + 1u;
 	fpc_irq_t[n & 7u] = now;
 	fpc_irqs = n;
-	/* 1193: storm guard (interrupt context: register writes and counters only) */
+	/* 1193: storm guard (interrupt context: lock-free mask and counters only) */
 	if (fpc_win_t == 0 || now - fpc_win_t > fpc_storm_abs) {
 		fpc_win_t = now;
 		fpc_win_n = 0;
 	}
 	if (++fpc_win_n > FPC_STORM_N) {
-		nami_gpio_irq_enable(fpc_pin_irq, false);
-		nami_gpio_irq_clear(fpc_pin_irq);
+		(void)nami_gpio_irq_set_mask(fpc_pin_irq, true);
 		fpc_storm_masked = true;
 		fpc_storms++;
 		fpc_win_t = 0;
 	}
 	thread_wakeup(&fpc_wait_chan);
 	thread_wakeup(&fpc_log_chan);
-	return true;
 }
 
 /* 1193: kern.sweet_fpc_wait unmasks irq pin after a storm (under fpc_lock). */
@@ -174,8 +174,7 @@ fpc_storm_unmask(void)
 		fpc_win_t = 0;
 		fpc_win_n = 0;
 		fpc_storm_masked = false;
-		nami_gpio_irq_clear(fpc_pin_irq);
-		(void)nami_gpio_irq_cfg(fpc_pin_irq, NAMI_GPIO_IRQ_EDGE_RISING, true);
+		(void)nami_gpio_irq_set_mask(fpc_pin_irq, false);
 		printf("SWEET FPC irq unmasked by kern.sweet_fpc_wait (storms %u) level=%u\n", fpc_storms, fpc_level());
 	}
 }
@@ -214,9 +213,11 @@ fpc_log_thread(__unused void *arg, __unused wait_result_t wr)
 static void
 fpc_irq_enable(bool on)
 {
+	struct nami_gpio_info gi;
 	if (on) {
 		if (!fpc_boot_saved) {
-			fpc_boot_intr = nami_gpio_irq_cfg_raw_read(fpc_pin_irq);
+			(void)nami_gpio_get_info(fpc_pin_irq, &gi);
+			fpc_boot_intr = gi.raw_irq;
 			fpc_boot_saved = true;
 		}
 		if (!fpc_thread_on) {
@@ -226,26 +227,24 @@ fpc_irq_enable(bool on)
 				fpc_thread_on = true;
 			}
 		}
-		(void)nami_tlmm_irq_register(fpc_pin_irq, fpc_tlmm_irq, NULL);
-		(void)nami_tlmm_summary_attach();
-		(void)nami_gpio_irq_cfg(fpc_pin_irq, NAMI_GPIO_IRQ_EDGE_RISING, false);
-		nami_gpio_irq_clear(fpc_pin_irq);
 		nanoseconds_to_absolutetime((uint64_t)FPC_STORM_MS * NSEC_PER_MSEC, &fpc_storm_abs);
 		fpc_win_t = 0;
 		fpc_win_n = 0;
 		fpc_storm_masked = false;
 		fpc_irq_on = true;
-		(void)nami_gpio_irq_cfg(fpc_pin_irq, NAMI_GPIO_IRQ_EDGE_RISING, true);
+		if (nami_gpio_irq_attach(fpc_pin_irq, NAMI_GPIO_IRQ_EDGE_RISING, fpc_bus_irq, NULL) != 0) {
+			fpc_irq_on = false;
+		}
+		(void)nami_gpio_get_info(fpc_pin_irq, &gi);
 		printf("SWEET FPC irq on (gpio%u rising, INTR_CFG %#x, boot %#x) level=%u\n",
-		    fpc_pin_irq, nami_gpio_irq_cfg_raw_read(fpc_pin_irq), fpc_boot_intr, fpc_level());
+		    fpc_pin_irq, gi.raw_irq, fpc_boot_intr, fpc_level());
 	} else if (fpc_boot_saved) {
-		nami_gpio_irq_cfg_raw_write(fpc_pin_irq, fpc_boot_intr & ~1u);
-		nami_gpio_irq_clear(fpc_pin_irq);
 		fpc_irq_on = false;
 		fpc_storm_masked = false;
-		nami_gpio_irq_cfg_raw_write(fpc_pin_irq, fpc_boot_intr);
+		(void)nami_gpio_irq_detach(fpc_pin_irq);
+		(void)nami_gpio_get_info(fpc_pin_irq, &gi);
 		printf("SWEET FPC irq off (INTR_CFG %#x) irqs=%u\n",
-		    nami_gpio_irq_cfg_raw_read(fpc_pin_irq), fpc_irqs);
+		    gi.raw_irq, fpc_irqs);
 	}
 }
 
@@ -440,13 +439,13 @@ sysctl_sweet_fpc_state SYSCTL_HANDLER_ARGS
 		lck_mtx_unlock(&fpc_lock);
 		return ENXIO;
 	}
-	uint32_t rcfg = nami_gpio_cfg_raw_read(fpc_pin_rst), rio = nami_gpio_io_raw_read(fpc_pin_rst);
-	uint32_t icfg = nami_gpio_cfg_raw_read(fpc_pin_irq), iio = nami_gpio_io_raw_read(fpc_pin_irq);
-	uint32_t intr = nami_gpio_irq_cfg_raw_read(fpc_pin_irq);
+	struct nami_gpio_info rinfo, iinfo;
+	(void)nami_gpio_get_info(fpc_pin_rst, &rinfo);
+	(void)nami_gpio_get_info(fpc_pin_irq, &iinfo);
 	lck_mtx_unlock(&fpc_lock);
 	snprintf(s, sizeof(s), "rst=gpio%u out=%u oe=%u cfg=%#x irq=gpio%u in=%u cfg=%#x intr=%#x irqs=%u mode=%d storms=%u masked=%d",
-	    fpc_pin_rst, (rio >> 1) & 1u, (rcfg >> 9) & 1u, rcfg, fpc_pin_irq, iio & 1u, icfg, intr, fpc_irqs, fpc_mode, fpc_storms,
-	    fpc_storm_masked ? 1 : 0);
+	    fpc_pin_rst, rinfo.out_val, rinfo.is_output, rinfo.raw_cfg, fpc_pin_irq, iinfo.in_val, iinfo.raw_cfg, iinfo.raw_irq,
+	    fpc_irqs, fpc_mode, fpc_storms, fpc_storm_masked ? 1 : 0);
 	return SYSCTL_OUT(req, s, strlen(s) + 1);
 }
 SYSCTL_PROC(_nami_input, OID_AUTO, fpc_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,

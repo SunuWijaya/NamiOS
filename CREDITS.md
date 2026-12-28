@@ -22,7 +22,7 @@ Nothing from Apple's iOS, Google's images, or Qualcomm's firmware is included in
 - **HakiOS** (OOSEX GANG, <https://github.com/oosexgang/hakios-xnu-kernel>, MIT / APSL-2.0) and
   **Pixel 4a `sunfish-27`** (lopro104, <https://github.com/lopro104/hakios_kernel_google_sunfish> &
   <https://github.com/lopro104/hakios_device_google_sunfish>, MIT / APSL-2.0): `pacstrip.c`, `fips26.py`,
-  in-kernel R/W APFS VFS module (`xnu/src/bsd/miscfs/apfs/`), `xnu/src/bsd/dev/nami/core/sweet_exec_inject.c`
+  in-kernel R/W APFS VFS module (`xnu/src/bsd/miscfs/apfs/`), `xnu/src/bsd/dev/nami/core/nami_exec_inject.c`
   (adapted from `kern.exec_inject` in `hakios-xnu-kernel`, APSL-2.0), `tools/mkapfs.py` (adapted from
   `tools/apfs/mkapfs.py`, MIT), `HakiosMetal` / `graphics/arcturus` (MIT)
   core (`metal/core/`, `metal/include/`), AIR-to-NIR frontend (`metal/compiler/air/`), Mesa ir3/Darwin patches
@@ -63,3 +63,10 @@ Nothing from Apple's iOS, Google's images, or Qualcomm's firmware is included in
 - **MbedTLS** (TrustedFirmware / Mbed TLS, <https://github.com/Mbed-TLS/mbedtls>, Apache-2.0): cryptographic
   library (`libmbedcrypto`, `libmbedx509`) compiled out-of-git by `phone/store/build-sap-deps.sh` and linked
   into `namisapd`.
+- **dash** (Herbert Xu / UC Regents, <http://gondor.apana.org.au/~herbert/dash/>, BSD-3-Clause): POSIX shell
+  (`dash` 0.5.12) compiled out-of-git for the on-device userland ([text](phone/tools/LICENSE.dash)).
+- **Dropbear SSH** (Matt Johnston and contributors, <https://matt.ucc.asn.au/dropbear/dropbear.html>, MIT):
+  SSH server/client (`dropbearmulti` 2022.83) compiled out-of-git for the on-device userland
+  ([text](phone/tools/LICENSE.dropbear)).
+- **Toybox** (Rob Landley, <https://landley.net/toybox/>, 0BSD): POSIX CLI utilities (`toybox` / `toybox-full`
+  0.8.11) compiled out-of-git for the on-device userland ([text](phone/tools/LICENSE.toybox)).

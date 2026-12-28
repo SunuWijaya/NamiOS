@@ -12,6 +12,8 @@ generic = false
 depends = []
 description = "Qualcomm SM7250 SoC foundation (RPMh, SPMI, TLMM, GENI I2C/SPI/UART, FDT, UFS, USB, CPUFreq, Thermal, QSEE, PMU, SMMU/VMMU)"
 sources = [
+  "xnu/src/bsd/dev/nami/qcom/nami_qcom_scm.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_qcom_platform.c",
   "xnu/src/bsd/dev/nami/qcom/nami_rpmh.c",
   "xnu/src/bsd/dev/nami/qcom/nami_spmi.c",
   "xnu/src/bsd/dev/nami/qcom/nami_tlmm.c",

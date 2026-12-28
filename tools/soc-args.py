@@ -50,7 +50,7 @@ CODE = [
     ('wlan_wcss', 0x18800000, 'phone/wifi/radio.c WLAN_PA, ath.c WCSS', ('compat', r'^qcom,icnss$', 0)),
     ('qup0_wrapper', 0x8c0000, 'xnu 0981 GU_WRAP_PA; phone/bt/geni.c WRAP0', ('compat', r'^qcom,qupv3-geni-se$', 0)),
     ('bt_uart_se', 0x894000, 'xnu 0981 GU_SE_PA; phone/bt/geni.c SE', ('compat', r'^qcom,msm-geni-serial-hs$', 0)),
-    ('haptics_se', 0x98c000, 'xnu 0907 HAP_SE_PA (DRV2624 bus)', ('parent', r'^ti,drv2624$')),
+    ('haptics_se', 0x98c000, 'xnu 0907 HAP_SE_PA (DRV2624/CS40L25A bus)', ('parent', r'^(?:ti,drv2624|cirrus,cs40l25a)$')),
     ('gcc', 0x100000, 'xnu 0907 HAP_GCC_PA; phone/bt/geni.c GCC', ('compat', r'^qcom,gcc-', 0)),
     ('camcc', 0xad00000, 'xnu 0921 CAMCC_PA', ('compat', r'camcc', 0)),
     ('spmi_core', 0xc440000, 'xnu sweet_spmi SP_CORE_PA', ('regname', r'^qcom,spmi-pmic-arb$', 'core')),
@@ -82,7 +82,7 @@ CODE = [
     ('ipa_gsi', 0x1e04000, 'xnu sweet_ipa GSI_PA', ('any', ('regname', r'^qcom,ipa', 'gsi-base'), ('regname', r'^qcom,ipa', 'gsi'))),
     ('lpi_tlmm', 0x33c0000, 'xnu sweet_sound LPI_TLMM', ('lpi-reg', r'lpi-pinctrl')),
     ('mic_se', 0x984000, 'xnu sweet_mic/sweet_nfc I2C SE', ('any', ('parent-bus', r'^realtek,rt5514$', r'^qcom,i2c-geni$'), ('parent-bus', r'^st,st21nfc$', r'^qcom,i2c-geni$'))),
-    ('touch_se', 0x880000, 'xnu sweet_sects ST_SE_PA', ('parent', r'^sec,sec_ts$')),
+    ('touch_se', 0x880000, 'xnu sweet_sects ST_SE_PA (SecTS/FTM5 bus)', ('parent', r'^(?:sec,sec_ts|st,fts)$')),
     ('cpufreq_silver', 0x18323000, 'xnu sweet_cpufreq silver', ('compat', r'^qcom,cpufreq-hw$', 0)),
     ('cpufreq_gold', 0x18325800, 'xnu sweet_cpufreq gold', ('compat', r'^qcom,cpufreq-hw$', 1)),
     ('cpufreq_prime', 0x18327800, 'xnu sweet_cpufreq prime', ('compat', r'^qcom,cpufreq-hw$', 2)),
@@ -746,6 +746,14 @@ def main(argv):
             else:
                 v, where = hits[0]
                 print(f'{key} = {v:#x}  # {where}')
+        # Auto-derive dsi_pkt_mem (top 4 KiB page of cont_splash_region) when present in /reserved-memory
+        for n in root.walk():
+            if n.name.startswith('cont_splash_region') or (n.strs('label')[:1] == ['cont_splash_region']):
+                rs = regs(n)
+                if rs and rs[0][0] and rs[0][1] >= 0x2000:
+                    dsi_pkt = (rs[0][0] + rs[0][1] - 0x1000) & ~0xfff
+                    print(f'dsi_pkt_mem = {dsi_pkt:#x}  # auto-derived: {n.path} end - 0x1000')
+                break
         print('\n[soc.irqs]')
         for key, val, src, hits in irq_rows:
             if not hits:

@@ -34,6 +34,7 @@ namespace {
 constexpr uint8_t kVaryingSlotPos = 0;
 constexpr uint8_t kVaryingSlotVar0 = 32;
 constexpr uint8_t kVaryingSlotClipDist0 = 17;   // VARYING_SLOT_CLIP_DIST0 (and 18, CLIP_DIST1): [[clip_distance]] 0 to 3 and 4 to 7
+constexpr uint8_t kVaryingSlotPrimitiveId = 21; // (GPU-53) VARYING_SLOT_PRIMITIVE_ID: [[primitive_id]] in FS (filled by PC/VPC)
 constexpr uint8_t kVaryingSlotPsiz = 12;   // gl_varying_slot's VARYING_SLOT_PSIZ: a VS's [[point_size]]
 constexpr uint8_t kVaryingSlotLayer = 22, kVaryingSlotViewport = 23;   // VARYING_SLOT_LAYER, VARYING_SLOT_VIEWPORT
 constexpr uint8_t kVaryingSlotPntc = 25;   // [[point_coord]] (compiler.cpp lowers it to this input), filled by the VPC
@@ -125,6 +126,20 @@ bool link(const Stage& vs, const Stage& fs, Linkage* out, std::string* why) {
                 if (((in.compmask >> c) & 1) == 0) continue;
                 if (c < 2) l.psReplMode[loc / 16] |= repl[c] << ((loc % 16) * 2);
                 else l.interpMode[loc / 16] |= interp[c - 2] << ((loc % 16) * 2);
+                loc++;
+            }
+            continue;
+        }
+        if (in.slot == kVaryingSlotPrimitiveId) {
+            // (GPU-53) [[primitive_id]] in FS: filled by PC/VPC at in.inloc (no VS output register).
+            l.primidLoc = in.inloc;
+            if (!linkAdd(l, in.slot, a6xx::kRegidNone, in.compmask, in.inloc)) {
+                return refuse(why, "the link holds " + std::to_string(kMaxStageOutputs) + " entries and the fragment stage reads more varyings than that");
+            }
+            uint32_t loc = in.inloc;
+            for (uint32_t c = 0; c < 4; c++) {
+                if (((in.compmask >> c) & 1) == 0) continue;
+                l.interpMode[loc / 16] |= kInterpFlat << ((loc % 16) * 2);
                 loc++;
             }
             continue;

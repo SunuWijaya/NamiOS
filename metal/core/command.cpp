@@ -109,7 +109,7 @@ std::atomic<uint64_t> gPoolBytes[kPoolKinds];
 std::mutex gQueuesLock;
 std::vector<CommandQueue*> gQueues;
 std::atomic<Gpu*> gPoolGpu{nullptr};
-int64_t poolNowNs() { return int64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
+int64_t poolNowNs() { return int64_t(prof::now()); }
 uint64_t poolSoftBytes() {
     static const uint64_t mb = [] { const char* e = getenv("HM_POOL_SOFT_MB"); return e != nullptr ? uint64_t(strtoull(e, nullptr, 10)) : 0ull; }();
     return mb << 20;
@@ -313,12 +313,14 @@ bool CommandBuffer::piece(uint64_t bytes, Piece* out, std::string* why) {
     }
     if (bytes > kSlabBytes / 4) {
         // (a piece this large in a slab would leave most of the slab unused when the next one did not fit)
-        out->buffer = queue_.takeBuffer(bytes, why);
+        // (GPU-51 Perf #7) Callers initialize/zero their exact slice; skip full WC buffer memset(0).
+        out->buffer = queue_.takeBuffer(bytes, why, false);
         out->offset = 0;
         if (out->buffer != nullptr) slabs_.push_back(out->buffer);
     } else {
         if (slab_ == nullptr || kSlabBytes - slabUsed_ < bytes) {
-            slab_ = queue_.takeSlab(kSlabBytes, why);
+            // (GPU-51 Perf #7) Avoid 256 KiB WC memset(0) on recycled slabs; every piece() caller zeroes/writes its own slice.
+            slab_ = queue_.takeSlab(kSlabBytes, why, false);
             slabUsed_ = 0;
             if (slab_ != nullptr) slabs_.push_back(slab_);
         }
@@ -1340,12 +1342,20 @@ int CommandQueue::ringBarrier(int64_t timeoutNs) {
 }
 
 namespace {
-bool gpuStampsOn() {
-    static const bool on = [] {
+// (GPU-51 Perf #9) HM_GPU_STAMPS: 1 always on, 0 always off, unset = auto (only when profiling/tuning/framecap/standin/gpuTimes).
+int gpuStampsMode() {
+#ifdef __APPLE__
+    static const int mode = [] {
         const char* e = getenv("HM_GPU_STAMPS");
-        return e == nullptr || strcmp(e, "0") != 0;
+        if (e == nullptr || e[0] == '\0') return -1;
+        return strcmp(e, "0") != 0 ? 1 : 0;
     }();
-    return on;
+    return mode;
+#else
+    const char* e = getenv("HM_GPU_STAMPS");
+    if (e == nullptr || e[0] == '\0') return -1;
+    return strcmp(e, "0") != 0 ? 1 : 0;
+#endif
 }
 constexpr uint32_t kAlwaysOnCounter = 0x0980;   // REG_A6XX_CP_ALWAYS_ON_COUNTER (CommandBuffer::stamp's)
 }  // namespace
@@ -1401,6 +1411,7 @@ int64_t CommandBuffer::gpuStampedNanoseconds() const {
 }
 
 bool CommandBuffer::gpuTimes(int64_t* startNs, int64_t* endNs) const {
+    queue_.requestStamps();
     if (status_.load() != kCompleted) return false;
     const uint64_t a = gpuTicks_[0], b = gpuTicks_[1];
     if (a == 0 || b < a) return false;
@@ -1534,9 +1545,14 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
         cb->reuseResolve();
     }
     for (auto& s : chainedSlices) cb->chainedPre_.push_back(s.buf);
-    // (redfin) the GPU's own start and end: the counter into a piece of this buffer's, first and after the idle above
+    // (redfin / GPU-51 Perf #9) the GPU's own start and end: gated in auto mode to avoid 500 ms GetTimestamp + slab + 2x CP_REG_TO_MEM
+    // when no profiler, autotuner, framecap, standin trial, or gpuTimes() consumer needs them.
     uint32_t pre[4] = {}, post[4] = {};
-    if (gpuStampsOn()) {
+    const int stampsMode = gpuStampsMode();
+    const bool wantStamps = stampsMode > 0 ||
+                            (stampsMode < 0 && (cb->wantGpuStamps_ || cb->profile_ || cb->censusOn_ || cb->tuning_ ||
+                                                cb->cap_ != nullptr || perf::on(perf::kTimestamps) || stampsWanted()));
+    if (wantStamps) {
         std::string why;
         if (cb->piece(16, &cb->gpuStamps_, &why)) {
             const uint64_t at = cb->gpuStamps_.gpuAddress();
@@ -1927,7 +1943,9 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
             g.lock();
             continue;
         }
-        int e = gpu_.wait(id_, cb->fence_, kPatienceNs);
+        uint64_t inlineFaults = 0;
+        bool hasInlineFaults = false;
+        int e = gpu_.wait(id_, cb->fence_, kPatienceNs, &inlineFaults, &hasInlineFaults);
         cb->completedAt_ = gpu_.transport().nowNs();
         cb->startedAt_ = std::max(cb->committedAt_, lastCompletedAt_);
         lastCompletedAt_ = cb->completedAt_;
@@ -1939,7 +1957,8 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
         // gives up everything the GPU had been given, the hung submission and those behind it in the ring, by setting
         // the fence word to the last submission's number -- so their waits end as if they had run (hakios_gpu_recover:
         // "submissions up to N are given up as done"). FAULTS counts the resets; one more since the commit says so.
-        uint64_t faults = gpu_.faults();
+        // (GPU-51 Perf #9) When WaitFence returns faults inline on e == 0, skip the separate GetStatus IOKit round-trip.
+        uint64_t faults = (e == 0 && hasInlineFaults) ? inlineFaults : gpu_.faults();
         faultsSeen_.store(faults);
         faultsKnown_.store(true);
         bool givenUp = faults > cb->faultsAtCommit_;

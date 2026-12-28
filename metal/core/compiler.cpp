@@ -217,8 +217,8 @@ bool textureDim(glsl_sampler_dim dim, uint8_t* out, const char** name) {
     case GLSL_SAMPLER_DIM_3D: *out = kTexDim3D; return true;
     case GLSL_SAMPLER_DIM_CUBE: *out = kTexDimCube; return true;
     case GLSL_SAMPLER_DIM_RECT: *name = "a rectangle"; return false;
-    case GLSL_SAMPLER_DIM_BUF: *name = "a texture buffer"; return false;
-    case GLSL_SAMPLER_DIM_MS: *out = kTexDimMS; return true;   // texture2d_ms.read(coord, sample): a txf_ms, the sample in its own source
+    case GLSL_SAMPLER_DIM_BUF: *out = kTexDimBuf; return true;   // (GPU-53) MTLTextureTypeTextureBuffer (A6XX_TEX_BUFFER)
+    case GLSL_SAMPLER_DIM_MS: *out = kTexDimMS; return true;   // texture2d_ms(_array).read(coord, sample): a txf_ms, the sample in its own source
     default: *name = "of a dimension no texture here has"; return false;
     }
 }
@@ -4285,24 +4285,9 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
         refuse(why, stageName(*fs) + " writes " + std::to_string(F.numColorOutputs) + " colour output(s): 8 at most are served (the draw's rule)");
         return nullptr;
     }
-    // (a stage writing depth is served: the draw gives its register to the depth test, render.cpp)
-    if (F.stencilRefRegid != a6xx::kRegidNone || F.writesStencilref) {
-        refuse(why, stageName(*fs) + " writes a stencil reference: no stencil attachment is served");
-        return nullptr;
-    }
-    if (F.sampleMaskRegid != a6xx::kRegidNone || F.writesSmask) {
-        refuse(why, stageName(*fs) + " writes a sample mask: no multisampling is served");
-        return nullptr;
-    }
-    if (F.perSamp) {
-        refuse(why, stageName(*fs) + " runs per sample: no multisampling is served");
-        return nullptr;
-    }
+    // (a stage writing depth, stencil reference, sample mask, per-sample shading, or reading primitive_id is served:
+    // render_encode.cpp wires SP/RB_FS_OUTPUT_CNTL0, RB/GRAS_SAMPLE_CNTL, GRAS_LRZ_PS_INPUT_CNTL, VFD_CONTROL_6, PC_PS_CNTL, VPC_CNTL_0)
     // (a dual-source stage is served: the draw takes its second colour as the blend's second source, render.cpp)
-    if (F.readsPrimid) {
-        refuse(why, stageName(*fs) + " reads the primitive id: not served");
-        return nullptr;
-    }
     // --- the colour output's class against the target's format: a float4 into a Unorm/Float format, an integer vector
     // into a Uint one; the hardware converts the FS's raw register as the format says, so a mismatch is garbage, not an
     // error, on the phone
@@ -4415,8 +4400,9 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
             ir3_link_add(&ml, VARYING_SLOT_PSIZ, uint8_t(V.pointSizeRegid), 0x1, uint8_t(ml.max_loc));
         }
         // the layer and the viewport index the VS writes and no fragment input took above (tu_pipeline.cc:925-936)
+        static_assert(VARYING_SLOT_PRIMITIVE_ID == 21 && VARYING_SLOT_LAYER == 22 && VARYING_SLOT_VIEWPORT == 23,
+                      "link.cpp's kVaryingSlotPrimitiveId, kVaryingSlotLayer and kVaryingSlotViewport");
         for (const auto& [slot, writes] : {std::pair<uint8_t, uint8_t>{VARYING_SLOT_LAYER, V.writesLayer}, {VARYING_SLOT_VIEWPORT, V.writesViewport}}) {
-            static_assert(VARYING_SLOT_LAYER == 22 && VARYING_SLOT_VIEWPORT == 23, "link.cpp's kVaryingSlotLayer and kVaryingSlotViewport");
             bool linked = !writes;
             for (uint32_t i = 0; i < ml.cnt; i++) linked |= ml.var[i].slot == slot;
             for (uint32_t i = 0; !linked && i < V.numOutputs; i++) {
@@ -4437,6 +4423,7 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
         if (ml.cnt != l.cnt) differs = "cnt " + std::to_string(l.cnt) + " vs Mesa's " + std::to_string(ml.cnt);
         else if (ml.max_loc != l.maxLoc) differs = "maxLoc " + std::to_string(l.maxLoc) + " vs Mesa's " + std::to_string(ml.max_loc);
         else if (positionLoc != l.positionLoc) differs = "positionLoc " + std::to_string(l.positionLoc) + " vs Mesa's " + std::to_string(positionLoc);
+        else if (ml.primid_loc != l.primidLoc) differs = "primidLoc " + std::to_string(l.primidLoc) + " vs Mesa's " + std::to_string(ml.primid_loc);
         for (uint32_t i = 0; differs.empty() && i < 4; i++) {
             if (varmask[i] != l.varmask[i]) differs = "varmask[" + std::to_string(i) + "]";
         }

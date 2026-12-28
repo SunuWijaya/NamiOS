@@ -443,7 +443,7 @@ smem_peek(uint64_t offset, void *to, uint32_t size)
 			printf("adsp: missing smem board address, skipping\n");
 			return false;
 		}
-		smem = (const volatile uint8_t *)nami_kpi_io_map_unmappable((vm_offset_t)adsp_smem_pa, (vm_size_t)adsp_smem_size, VM_WIMG_WCOMB);
+		smem = (const volatile uint8_t *)nami_kpi_io_map(adsp_smem_pa, (vm_size_t)adsp_smem_size, NAMI_IO_MAP_WCOMB);
 		if (smem == NULL) {
 			return false;
 		}
@@ -949,7 +949,7 @@ rail_position(const char *name, uint32_t level, uint32_t *address)
 			printf("adsp: missing cmd_db board address\n");
 			return -1;
 		}
-		cmd_db = (const struct cmd_db_header *)nami_kpi_io_map_unmappable((vm_offset_t)cmddb_pa, CMD_DB_SIZE, VM_WIMG_WCOMB);
+		cmd_db = (const struct cmd_db_header *)nami_kpi_io_map(cmddb_pa, CMD_DB_SIZE, NAMI_IO_MAP_WCOMB);
 		if (cmd_db == NULL) {
 			return -1;
 		}
@@ -1334,7 +1334,7 @@ static bool stopped_by_its_word;
 static uint32_t our_item;
 static bool smp2p_agreed, smp2p_restart_acks, smp2p_restart_acked;
 
-extern void sweet_smc(uint64_t x[8]);
+#include "nami_qcom_scm.h"
 
 static int32_t
 scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t *answer)
@@ -1345,7 +1345,7 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 	printf("adsp: %u: about to ask TrustZone %s: smc %#llx, arguments %#llx, %#llx, %#llx\n", step, what, function, first,
 	    second, third);
 	snprintf(last_write, sizeof(last_write), "step %u asked TrustZone %#llx(%#llx, %#llx)", step, function, first, second);
-	sweet_smc(x);                           /* KRN-15: the one locked path, which never leaves a call unfinished */
+	nami_qcom_scm_call(x);                  /* KRN-15: the one locked path, which never leaves a call unfinished */
 	if (x[0] == SCM_INTERRUPTED) {
 		printf("adsp: %u: TrustZone keeps saying the call was interrupted\n", step);
 		return -1;
@@ -1510,10 +1510,11 @@ step_header(void)
 	}
 
 	announce("hand the image's header to TrustZone to check its signature (image 1), in a page of ours");
-	if (nami_kpi_kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	if (kmem_alloc_external(kernel_map, &page, PAGE_SIZE) != KERN_SUCCESS) {
 		printf("adsp: %u: no memory\n", step);
 		return false;
 	}
+	bzero((void *)page, PAGE_SIZE);
 	memcpy((void *)page, image.header, image.header_size);
 	for (vm_offset_t line = page; line < page + PAGE_SIZE; line += 64) {
 		__asm__ volatile ("dc civac, %0" : : "r" (line));
@@ -1570,7 +1571,7 @@ step_image(void)
 	}
 	announce("put the image's segments into the audio DSP's memory (0x89200000, 40 MB: memory of nobody's until TrustZone "
 	    "starts the DSP), with zeroes where a segment is longer than its file, and read them back");
-	dsp_memory = (volatile uint32_t *)nami_kpi_io_map_unmappable(ADSP_MEMORY, ADSP_MEMORY_SIZE, VM_WIMG_WCOMB);
+	dsp_memory = (volatile uint32_t *)nami_kpi_io_map(ADSP_MEMORY, ADSP_MEMORY_SIZE, NAMI_IO_MAP_WCOMB);
 	if (dsp_memory == NULL) {
 		printf("adsp: %u: failed to map ADSP memory\n", step);
 		return false;
@@ -3705,7 +3706,7 @@ fastrpc_smmu_identity(uint32_t sid)
 			if ((used[c / 64] & (1ull << (c % 64))) || rd(fastrpc.gr1 + 4 * c) != 0) {
 				continue;
 			}
-			page = nami_kpi_io_map_unmappable(SMMU_PA + (fastrpc.npage + c) * fastrpc.psize, 0x1000, VM_WIMG_IO);
+			page = nami_kpi_io_map(SMMU_PA + (fastrpc.npage + c) * fastrpc.psize, 0x1000, NAMI_IO_MAP_DEVICE);
 			if (page != 0 && !(rd(page) & 1u)) {
 				cb = c;
 				break;
@@ -3777,7 +3778,7 @@ fastrpc_zero(uint64_t pa, uint64_t size)
 
 	for (uint64_t at = 0; at < size; at += win) {
 		uint64_t n = MIN(win, size - at);
-		vm_offset_t va = nami_kpi_io_map_unmappable((vm_offset_t)(pa + at), (vm_size_t)n, VM_WIMG_IO);
+		vm_offset_t va = nami_kpi_io_map(pa + at, (vm_size_t)n, NAMI_IO_MAP_DEVICE);
 		volatile uint64_t *w = (volatile uint64_t *)va;
 
 		if (va == 0) {
@@ -4153,7 +4154,9 @@ kfrpc_reset_handles(void)
 	}
 	for (unsigned i = 0; i < KFRPC_MAX_FILES; i++) {
 		if (kfrpc_files[i].vp != NULLVP) {
-			(void)vnode_close(kfrpc_files[i].vp, kfrpc_files[i].fmode, ctx);
+			if (vnode_getwithref(kfrpc_files[i].vp) == 0) {
+				(void)vnode_close(kfrpc_files[i].vp, kfrpc_files[i].fmode, ctx);
+			}
 			kfrpc_files[i].vp = NULLVP;
 		}
 	}
@@ -4222,7 +4225,7 @@ kfrpc_ensure_dma(size_t min_bytes)
 	if (!fastrpc_zero(npa, ncap)) {
 		return ENOMEM;
 	}
-	vm_offset_t nva = nami_kpi_io_map_unmappable((vm_offset_t)npa, ncap, VM_WIMG_IO);
+	vm_offset_t nva = nami_kpi_io_map(npa, ncap, NAMI_IO_MAP_DEVICE);
 	if (nva == 0) {
 		return ENOMEM;
 	}
@@ -4594,8 +4597,12 @@ kfrpc_file_open(const char *dsp_name, const char *mode, bool probing, uint32_t *
 		return (uint32_t)EISDIR;
 	}
 	if (trunc) {
-		(void)nami_kpi_vnode_setsize(vp, 0, 0, ctx);
+		struct vnode_attr tva;
+		VATTR_INIT(&tva);
+		VATTR_SET(&tva, va_data_size, 0);
+		(void)vnode_setattr(vp, &tva, ctx);
 	}
+	vnode_put(vp);  /* retain usecount only; do not hold iocount across unmount */
 
 	kfrpc_files[slot].vp = vp;
 	kfrpc_files[slot].fmode = close_mode;
@@ -4863,7 +4870,9 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		}
 		struct kfrpc_file *oldf = kfrpc_get_file(old_h);
 		if (oldf != NULL) {
-			(void)vnode_close(oldf->vp, oldf->fmode, ctx);
+			if (vnode_getwithref(oldf->vp) == 0) {
+				(void)vnode_close(oldf->vp, oldf->fmode, ctx);
+			}
 			oldf->vp = NULLVP;
 		}
 		uint32_t hdl = 0;
@@ -4888,7 +4897,9 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		if (f == NULL) {
 			return KFRPC_AEE_EBADPARM;
 		}
-		(void)vnode_close(f->vp, f->fmode, ctx);
+		if (vnode_getwithref(f->vp) == 0) {
+			(void)vnode_close(f->vp, f->fmode, ctx);
+		}
 		f->vp = NULLVP;
 		return 0;
 	}
@@ -4909,8 +4920,13 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		uint32_t got = 0;
 		if (cap > 0) {
 			int resid = 0;
-			int err = vn_rdwr(UIO_READ, f->vp, (caddr_t)(kfrpc.rsp_buf + 24u), (int)cap, f->off,
+			if (vnode_getwithref(f->vp) != 0) {
+				return (uint32_t)EIO;
+			}
+			int err = vnode_isrecycled(f->vp) ? EIO :
+			    vn_rdwr(UIO_READ, f->vp, (caddr_t)(kfrpc.rsp_buf + 24u), (int)cap, f->off,
 			    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+			vnode_put(f->vp);
 			if (err != 0) {
 				return kfrpc_err(err, false);
 			}
@@ -4941,6 +4957,13 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		if (f == NULL || !(f->fmode & FWRITE) || in[1].s != blen) {
 			return KFRPC_AEE_EBADPARM;
 		}
+		if (vnode_getwithref(f->vp) != 0) {
+			return (uint32_t)EIO;
+		}
+		if (vnode_isrecycled(f->vp)) {
+			vnode_put(f->vp);
+			return (uint32_t)EIO;
+		}
 		if (f->append) {
 			struct vnode_attr va;
 			VATTR_INIT(&va);
@@ -4954,10 +4977,12 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 			int err = vn_rdwr(UIO_WRITE, f->vp, (caddr_t)in[1].p, (int)blen, f->off,
 			    UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
 			if (err != 0 || resid != 0) {
+				vnode_put(f->vp);
 				return err != 0 ? kfrpc_err(err, true) : (uint32_t)EIO;
 			}
 			f->off += (off_t)blen;
 		}
+		vnode_put(f->vp);
 		kfrpc.writes++;
 		struct { uint32_t written, eof; } ret_w = { blen, 0 };
 		struct kfrpc_slice outs[1] = { { (uint8_t *)&ret_w, sizeof(ret_w) } };
@@ -4989,10 +5014,14 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		if (whence == 1) {
 			base = f->off;
 		} else if (whence == 2) {
+			if (vnode_getwithref(f->vp) != 0) {
+				return (uint32_t)EIO;
+			}
 			struct vnode_attr va;
 			VATTR_INIT(&va);
 			VATTR_WANTED(&va, va_data_size);
-			int err = vnode_getattr(f->vp, &va, ctx);
+			int err = vnode_isrecycled(f->vp) ? EIO : vnode_getattr(f->vp, &va, ctx);
+			vnode_put(f->vp);
 			if (err != 0) {
 				return kfrpc_err(err, false);
 			}
@@ -5013,10 +5042,14 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		if (f == NULL) {
 			return KFRPC_AEE_EBADPARM;
 		}
+		if (vnode_getwithref(f->vp) != 0) {
+			return (uint32_t)EIO;
+		}
 		struct vnode_attr va;
 		VATTR_INIT(&va);
 		VATTR_WANTED(&va, va_data_size);
-		int err = vnode_getattr(f->vp, &va, ctx);
+		int err = vnode_isrecycled(f->vp) ? EIO : vnode_getattr(f->vp, &va, ctx);
+		vnode_put(f->vp);
 		if (err != 0) {
 			return kfrpc_err(err, false);
 		}
@@ -5166,7 +5199,12 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		if (f == NULL) {
 			return KFRPC_AEE_EBADPARM;
 		}
-		(void)VNOP_FSYNC(f->vp, MNT_WAIT, ctx);
+		if (vnode_getwithref(f->vp) == 0) {
+			if (!vnode_isrecycled(f->vp)) {
+				(void)VNOP_FSYNC(f->vp, MNT_WAIT, ctx);
+			}
+			vnode_put(f->vp);
+		}
 		return 0;
 	}
 	case 24: { /* fremove(name) */
@@ -5353,7 +5391,14 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		if (f == NULL || !(f->fmode & FWRITE)) {
 			return KFRPC_AEE_EBADPARM;
 		}
-		int err = nami_kpi_vnode_setsize(f->vp, (off_t)nlen, 0, ctx);
+		if (vnode_getwithref(f->vp) != 0) {
+			return (uint32_t)EIO;
+		}
+		struct vnode_attr tva;
+		VATTR_INIT(&tva);
+		VATTR_SET(&tva, va_data_size, (off_t)nlen);
+		int err = vnode_isrecycled(f->vp) ? EIO : vnode_setattr(f->vp, &tva, ctx);
+		vnode_put(f->vp);
 		return err == 0 ? 0 : kfrpc_err(err, true);
 	}
 	case 33: { /* frename(from, to) */

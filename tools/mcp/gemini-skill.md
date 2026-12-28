@@ -35,7 +35,7 @@ Every call's output stays in your context. The last session used about 960K toke
 exploration. Keep it lean:
 
 - **Find, then read.** `fs_search` or `ctx_run(['find'|'outline'|'show', 'file:START-END'])` first. Then
-  `fs_read` ranges of at most ~200 lines. Never read a large file (`SweetFramebuffer.cpp` is 12K lines) whole or in
+  `fs_read` ranges of at most ~200 lines. Never read a large file (`NamiFramebuffer.cpp` is about 12,000 lines) whole or in
   big chunks.
 - **A batch shares one 48K output cap.** When the combined output passes it, the middle calls are cut out and
   saved to a file under `logs/mcp-out/`. Keep the total under ~40K: at most 2-3 large reads per batch, or many

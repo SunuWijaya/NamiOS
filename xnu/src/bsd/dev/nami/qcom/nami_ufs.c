@@ -52,8 +52,7 @@ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
 extern int hz;
 #include "nami_kpi.h"
-extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
-extern void sweet_spi_mask(uint32_t intid, bool masked);
+/* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
 
 #define REG_CAP         0x00
 #define REG_IS          0x20
@@ -165,7 +164,7 @@ dma_sync(uint32_t off, uint32_t len)
 static void
 dma_clean(uint32_t off, uint32_t len)
 {
-	nami_kpi_clean_dcache64((addr64_t)(su.dma_pa + off), len, TRUE);
+	nami_kpi_dcache_op(su.dma_pa + off, len, NAMI_DCACHE_CLEAN | NAMI_DCACHE_PHYS);
 }
 
 /*
@@ -218,7 +217,7 @@ ufs_irq(__unused void *arg)
 	if (st == 0) {
 		os_atomic_inc(&ufs_irq_spurious, relaxed);
 		if (++ufs_irq_empty_run > 100000u) {
-			sweet_spi_mask(ufs_irq_intid, true);
+			nami_kpi_irq_set_mask(ufs_irq_intid, true);
 			ufs_wr(REG_IE, 0);
 			os_atomic_store(&ufs_irq_on, 0, release);
 			os_atomic_inc(&ufs_irq_storm_off, relaxed);
@@ -250,9 +249,9 @@ ufs_irq_set_locked(bool on)
 		ufs_wr(REG_IE, 0);
 		ufs_wr(REG_IS, IS_UTRCS);
 		(void)ufs_rd(REG_IS);
-		ufs_irq_attached = sweet_spi_attach(ufs_irq_intid, false, ufs_irq, NULL);
+		ufs_irq_attached = (nami_kpi_irq_attach(ufs_irq_intid, NAMI_IRQ_LEVEL_HIGH, ufs_irq, NULL) == 0);
 		if (!ufs_irq_attached) {
-			printf("SWEET UFS IRQ: sweet_spi_attach(intid %u) failed\n", ufs_irq_intid);
+			printf("SWEET UFS IRQ: nami_kpi_irq_attach(intid %u) failed\n", ufs_irq_intid);
 			return ENXIO;
 		}
 	}
@@ -261,13 +260,13 @@ ufs_irq_set_locked(bool on)
 		ufs_wr(REG_IS, IS_UTRCS);
 		(void)ufs_rd(REG_IS);
 		ufs_wr(REG_IE, IS_UTRCS);
-		sweet_spi_mask(ufs_irq_intid, false);
+		nami_kpi_irq_set_mask(ufs_irq_intid, false);
 		os_atomic_store(&ufs_irq_on, 1, release);
 	} else {
 		os_atomic_store(&ufs_irq_on, 0, release);
 		ufs_wr(REG_IE, 0);
 		if (ufs_irq_attached) {
-			sweet_spi_mask(ufs_irq_intid, true);
+			nami_kpi_irq_set_mask(ufs_irq_intid, true);
 		}
 		ufs_wr(REG_IS, IS_UTRCS);
 	}
@@ -2400,6 +2399,71 @@ ufs_blk_on_ready(__unused void *ctx, uint64_t first_block, uint64_t nblocks, boo
 	nami_touchid_register_rpmb_kset(sweet_rpmb_kset);
 }
 
+static int
+ufs_blk_write_gpt_block(__unused void *ctx, uint64_t lba, const void *buf, uint32_t len)
+{
+	if (!su.ready || !su.guard_writable || !su.guard_nblocks ||
+	    buf == NULL || len != UFS_BLOCK || lba == 0 || lba > UINT32_MAX) {
+		printf("SWEET UFS GPT: refusing write at lba 0x%llx len %u (not ready/writable)\n",
+		    (unsigned long long)lba, len);
+		return EPERM;
+	}
+	/* Must never overlap the root partition or LBA 0 (Protective MBR). */
+	if (lba >= su.guard_first && lba - su.guard_first < su.guard_nblocks) {
+		printf("SWEET UFS GPT: refusing write at lba 0x%llx (inside root partition)\n",
+		    (unsigned long long)lba);
+		return EPERM;
+	}
+	lck_mtx_lock(&sweet_ufs_lock);
+	/*
+	 * Defense-in-depth: read LBA 1 (Primary GPT header) and verify `lba` lies
+	 * strictly in primary or backup GPT metadata ([1, first_usable - 1] or
+	 * [last_usable + 1, alt_lba]), never in any usable partition block.
+	 */
+	int error = ufs_read_blocks_locked(1u, 1u);
+	if (error == 0) {
+		const uint8_t *hdr = (const uint8_t *)(su.dma + DMA_BOUNCE);
+		struct nami_gpt_header_info gpt;
+		error = nami_blkdev_parse_gpt_header(hdr, UFS_BLOCK, &gpt);
+		if (error == 0) {
+			uint64_t alt_lba = 0;
+			memcpy(&alt_lba, hdr + 32, sizeof(alt_lba));
+			bool in_pri = (gpt.first_usable_lba >= 3u &&
+			    lba >= 1u && lba < gpt.first_usable_lba);
+			bool in_bak = (gpt.last_usable_lba >= gpt.first_usable_lba &&
+			    alt_lba > gpt.last_usable_lba &&
+			    lba > gpt.last_usable_lba && lba <= alt_lba);
+			if (!in_pri && !in_bak) {
+				printf("SWEET UFS GPT: refusing write at lba 0x%llx (outside GPT metadata: "
+				    "usable 0x%llx..0x%llx alt 0x%llx)\n",
+				    (unsigned long long)lba,
+				    (unsigned long long)gpt.first_usable_lba,
+				    (unsigned long long)gpt.last_usable_lba,
+				    (unsigned long long)alt_lba);
+				error = EPERM;
+			}
+		} else {
+			printf("SWEET UFS GPT: refusing write at lba 0x%llx (invalid primary GPT: %d)\n",
+			    (unsigned long long)lba, error);
+			error = EPERM;
+		}
+	}
+	if (error == 0) {
+		memcpy((void *)(su.dma + DMA_BOUNCE), buf, UFS_BLOCK);
+		uint8_t cdb[10] = {
+			0x2a, 0,
+			(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+			0, 0, 1, 0
+		};
+		error = ufs_scsi(cdb, sizeof(cdb), UFS_BLOCK, true);
+	}
+	if (error == 0) {
+		error = ufs_sync_cache_locked();
+	}
+	lck_mtx_unlock(&sweet_ufs_lock);
+	return error;
+}
+
 static const struct nami_blkdev_ops ufs_blkdev_ops = {
 	NAMI_OPS_INIT(NAMI_BLKDEV_OPS_ABI_VERSION, struct nami_blkdev_ops),
 	.name                = "ufs",
@@ -2410,6 +2474,7 @@ static const struct nami_blkdev_ops ufs_blkdev_ops = {
 	.write_blocks_polled = ufs_blk_write_polled,
 	.flush_polled        = ufs_blk_flush_polled,
 	.on_ready            = ufs_blk_on_ready,
+	.write_gpt_block     = ufs_blk_write_gpt_block,
 };
 
 static void

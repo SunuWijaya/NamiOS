@@ -100,6 +100,10 @@ public:
     void clear() { words_.clear(); }
     void truncate(size_t n) { if (n < words_.size()) words_.resize(n); }   // (redfin hm-int4) HM_DEADFILL's take-back
     void patch(size_t at, uint32_t word) { if (at < words_.size()) words_[at] = word; }   // (ws-hm-cull) HM_CULL: a draw packet made a CP_NOP
+    // (GPU-51 Perf #5) Copy raw pre-encoded words directly without re-decoding every packet header.
+    void appendRaw(const Stream& other) {
+        if (!other.words_.empty()) words_.insert(words_.end(), other.words_.begin(), other.words_.end());
+    }
     // (ws-hm-int13) a command buffer's stream takes the storage of an earlier one's (recycle / adopt: its capacity, so
     // the stream does not grow from nothing by doubling, a copy of every word so far each time, frame after frame)
     static void recycle(Stream&& s);

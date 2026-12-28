@@ -57,11 +57,15 @@ void nami_gpu_pool_free(uint64_t pa, uint64_t bytes);
  * accelerator service via nami_gpu_caps_set_observer(), and exposed read-only
  * via the `nami.gpu.caps` sysctl. Keeps layer calls strictly one-way.
  */
-#define NAMI_GPU_CAP_UBWC               (1u << 0)  /* hardware UBWC compression */
+#define NAMI_GPU_CAP_UBWC               (1u << 0)  /* Qualcomm hardware UBWC compression */
 #define NAMI_GPU_CAP_XR10               (1u << 1)  /* extended-range 10-bit formats */
 #define NAMI_GPU_CAP_ASTC               (1u << 2)  /* hardware ASTC texture decompression */
 #define NAMI_GPU_CAP_NONUNIFORM_TG      (1u << 3)  /* non-uniform compute threadgroups */
 #define NAMI_GPU_CAP_3D                 (1u << 4)  /* 3D caps (swizzle, cube array, MSAA depth/stencil resolve, layered, multi-viewport) */
+#define NAMI_GPU_CAP_AFBC               (1u << 5)  /* ARM Frame Buffer Compression (Mali / Immortalis) */
+#define NAMI_GPU_CAP_AFRC               (1u << 6)  /* ARM Fixed-Rate Compression */
+#define NAMI_GPU_CAP_DCC                (1u << 7)  /* AMD Delta Color Compression (Exynos Xclipse / RDNA) */
+#define NAMI_GPU_CAP_COHERENT_DMA       (1u << 8)  /* Hardware-coherent GPU DMA (ACE-Lite / CCI / CMN) */
 
 #define NAMI_GPU_NAME_MAX               64
 

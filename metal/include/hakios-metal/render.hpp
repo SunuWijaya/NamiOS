@@ -147,6 +147,7 @@ struct Linkage {
     uint32_t mrtComponents;   // SP_FS_RENDER_COMPONENTS / RB_RENDER_COMPONENTS: 0xf per colour output written
     uint32_t psizeLoc = 0xff; // VPC_VS_PACK.PSIZELOC: the VS's [[point_size]], linked after the position (0xff: none written)
     uint32_t layerLoc = 0xff, viewLoc = 0xff;    // (GPU-44) VPC_VS_LAYER_CNTL's: the VS's [[render_target_array_index]] and [[viewport_array_index]]
+    uint32_t primidLoc = 0xff;                   // (GPU-53) VPC_CNTL_0.PRIMIDLOC: FS [[primitive_id]] (0xff: unread)
     uint32_t clip0Loc = 0xff, clip1Loc = 0xff;   // (GPU-44) VPC_VS_CLIP_CNTL's: clip distances 0 to 3 and 4 to 7, after the point size
 };
 

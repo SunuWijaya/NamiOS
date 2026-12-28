@@ -82,7 +82,9 @@ These rules bind every agent the same way: Claude, Gemini, Antigravity, Codex an
   When you finish, revert what was only for testing (test and debug builds, benchmark switches, `perf on`,
   `pa27 awake on`) and anything that made something worse. **What works and moves us forward stays on the phone**
   (owner, 2026-12-24), above all a build the owner still has to try: do not put the older one back. Say in the
-  checkpoint what you left on, how it was checked and how to undo it, then release the lease. Never reboot under another session's temp state: `pa27` refuses it; ask that session first. Check
+  checkpoint what you left on, how it was checked and how to undo it, then release the lease. Before the task is done, also record
+  it in `state/redfin.toml` (`pa27 keep KEY --manifest FILE`; a flashed image: `pa27 flashed NAME --manifest FILE`).
+  `python3 tools/agent/record-check.py` lists what is missing (SYS-49). Never reboot under another session's temp state: `pa27` refuses it; ask that session first. Check
   `kern.uuid` (`pa27 snap`) before trusting a measurement: someone may have booted another kernel.
 - **Write `pa27`, not `pa`,** in checkpoints, learnings, task files and docs: a bare `pa` copied into a shell runs
   `~/bin/pa`, the iOS 16 tool, which does not check which OS the phone runs.

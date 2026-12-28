@@ -1013,6 +1013,11 @@ bsd_init(void)
 
 #endif /* CONFIG_IMAGEBOOT */
 
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	extern void nami_rtc_restore_offset(void);
+	nami_rtc_restore_offset();
+#endif
+
 	/* set initial time; all other resource data is  already zero'ed */
 	microtime_with_abstime(&kernproc->p_start, &kernproc->p_stats->ps_start);
 

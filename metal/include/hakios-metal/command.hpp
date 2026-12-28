@@ -467,7 +467,11 @@ private:
     bool csOpen_ = false;                  // (GPU-37) HM_CS_BATCH: batched compute encoder open
     uint64_t csLastProg_ = 0;              // (GPU-37) last batched compute program GPU address
     uint32_t csLastShared_ = 0;            // (GPU-37) last batched compute shared memory size (post-pack)
-    std::vector<const Buffer*> csWritten_; // (GPU-49 B22) buffers written by open compute batch (for CP-read hazard flush)
+    struct CsRange { uint64_t lo, hi; };   // (GPU-51 Perf #5) GPU VA interval [lo, hi) for compute hazard tracking
+    std::vector<CsRange> csReadRanges_;    // (GPU-51 Perf #5) intervals read since last compute WFI
+    std::vector<CsRange> csWrittenRanges_; // (GPU-51 Perf #5) intervals written since last compute WFI (and since last closeCompute)
+    std::vector<CsRange> csBatchWritten_;  // (GPU-49 B22 / GPU-51) all intervals written in open compute batch (for CP-read UCHE flush)
+    bool csBarrierPending_ = false;        // (GPU-51 Perf #5) explicit compute memory/fence barrier pending before next dispatch
     std::vector<std::shared_ptr<CommandBuffer>> chainedPre_;   // (GPU-37) HM_CHAIN_PRE: deferred pre-CBs chained into this submit
     Counts counts_;
     bool profile_ = false;
@@ -935,6 +939,10 @@ public:
     // and the GPU's own time for it and for the decode buffers sent before it (CP_ALWAYS_ON_COUNTER stamps, ns; 0 none)
     const render::SyncCensus& syncCensus() const { return census_; }
     void setCensus(bool on) { censusOn_ = on; }
+    // (GPU-51 Perf #9) Opt this command buffer into CP_ALWAYS_ON_COUNTER GPU timestamps when HM_GPU_STAMPS is unset (auto).
+    void setWantGpuStamps(bool on) { wantGpuStamps_ = on; }
+    // (GPU-51 Perf #5) Explicit compute memory/fence barrier (emits WFI + CACHE_INVALIDATE before next compute dispatch).
+    void computeBarrier();
     // (ws-hm-int6) tests: STREAM appended to this buffer's stream as it stands (an open pass stays open)
     bool appendRawForTesting(const pm4::Stream& stream);   // (the census without profiling: a test's, of the stream as it runs unstamped)
     int64_t gpuStampedNanoseconds() const;
@@ -1077,6 +1085,7 @@ private:
     std::atomic<uint64_t> preGpuTicks_{0};   // (ws-hm-perf2) the decode buffers' own GPU time, stamped (preGpuNanoseconds)
     render::SyncCensus census_;
     bool censusOn_ = false;
+    bool wantGpuStamps_ = false;                        // (GPU-51 Perf #9) explicit per-CB GPU timestamp request
     Piece gpuStamps_;                                   // (redfin) the two counter stamps, when gpuStamps_.buffer (until finish)
     uint64_t gpuTicks_[2] = {0, 0};                     // ...as finish read them
     bool unsubmitted_ = false;                          // (redfin) empty: completed in order without the GPU
@@ -1169,11 +1178,16 @@ public:
     bool stableDraws(uint64_t kind, uint32_t ordinal, uint32_t* draws);
 
 
+    // (GPU-51 Perf #9) Mark that a client queried gpuTimes() so subsequent commits emit GPU timestamps in auto mode.
+    void requestStamps() { stampsWanted_.store(true, std::memory_order_relaxed); }
+    bool stampsWanted() const { return stampsWanted_.load(std::memory_order_relaxed); }
+
 private:
     friend class CommandBuffer;
     CommandQueue(Gpu& gpu, uint32_t id);
     void maybeTrim();   // (redfin hm-int4) trim(false) at most once a second
     std::atomic<int64_t> lastTrimNs_{0}, lastPoolUseNs_{0}, lastPrivateUseNs_{0};
+    std::atomic<bool> stampsWanted_{false};
     void submit(std::shared_ptr<CommandBuffer> cb);
     void waiter(const std::shared_ptr<bool>& orphaned);
     // (redfin) the always-on counter (19.2 MHz ticks) against nowNs: a pair read together, again at most every 0.5 s

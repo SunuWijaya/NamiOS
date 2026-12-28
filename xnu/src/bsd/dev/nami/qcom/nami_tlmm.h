@@ -9,16 +9,16 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "nami_bus.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* TLMM CFG pull bits [1:0] */
-#define NAMI_GPIO_PULL_NONE    0u
-#define NAMI_GPIO_PULL_DOWN    1u
-#define NAMI_GPIO_PULL_KEEPER  2u
-#define NAMI_GPIO_PULL_UP      3u
+/*
+ * Pull (NAMI_GPIO_PULL_*) and IRQ trigger (NAMI_GPIO_IRQ_*) constants and the
+ * vendor-neutral nami_gpio_read()/nami_gpio_write() broker live in core/nami_bus.h.
+ */
 
 /* TLMM CFG drive strength bits [8:6] (mA / 2 - 1) */
 #define NAMI_GPIO_DRV_2MA      0u
@@ -30,13 +30,6 @@ extern "C" {
 #define NAMI_GPIO_DRV_14MA     6u
 #define NAMI_GPIO_DRV_16MA     7u
 
-/* IRQ trigger modes for nami_gpio_irq_cfg() */
-#define NAMI_GPIO_IRQ_LEVEL_LOW    0u
-#define NAMI_GPIO_IRQ_LEVEL_HIGH   1u
-#define NAMI_GPIO_IRQ_EDGE_RISING  2u
-#define NAMI_GPIO_IRQ_EDGE_FALLING 3u
-#define NAMI_GPIO_IRQ_EDGE_BOTH    4u
-
 /* Initialize TLMM controller discovery (idempotent, thread context). */
 bool     nami_tlmm_init(void);
 
@@ -46,6 +39,9 @@ bool     nami_tlmm_pin_ready(unsigned pin);
 /* Physical MMIO address of `pin`'s 4 KiB register page (0 if unavailable). */
 uint64_t nami_tlmm_pin_pa(unsigned pin);
 
+/* Resolve a Qualcomm DT pinmux function string (e.g. "qup00", "gpio", "func2") for `pin`. */
+bool     nami_tlmm_resolve_func(unsigned pin, const char *func_name, unsigned *out_func);
+
 /* Raw CFG (+0x0), IO (+0x4), and INTR_CFG (+0x8) accessors. */
 uint32_t nami_gpio_cfg_raw_read(unsigned pin);
 void     nami_gpio_cfg_raw_write(unsigned pin, uint32_t cfg);
@@ -53,11 +49,11 @@ uint32_t nami_gpio_io_raw_read(unsigned pin);
 uint32_t nami_gpio_irq_cfg_raw_read(unsigned pin);
 void     nami_gpio_irq_cfg_raw_write(unsigned pin, uint32_t intr_cfg);
 
-/* Standard pin configuration & data access. */
+/* Standard TLMM pin configuration & direct data access (QcomSoC-internal). */
 bool     nami_gpio_cfg(unsigned pin, unsigned func, unsigned pull, unsigned drive,
     bool out, bool high);
-unsigned nami_gpio_read(unsigned pin);
-void     nami_gpio_write(unsigned pin, bool high);
+unsigned nami_tlmm_gpio_read(unsigned pin);
+void     nami_tlmm_gpio_write(unsigned pin, bool high);
 
 /* Per-pin interrupt control (status/clear/enable are lock-free & IRQ-safe once pin is mapped). */
 bool     nami_gpio_irq_cfg(unsigned pin, unsigned trigger, bool enable);

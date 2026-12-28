@@ -248,9 +248,11 @@ static bool
 match_pinctrl_main(nami_fdt_node_t n, const void *ctx)
 {
 	(void)ctx;
-	return nami_fdt_node_compatible_contains(n, "-pinctrl") &&
+	return (nami_fdt_node_compatible_contains(n, "-pinctrl") ||
+	        nami_fdt_node_compatible_contains(n, "-tlmm")) &&
 	       !nami_fdt_node_compatible_contains(n, "lpi-pinctrl") &&
-	       !nami_fdt_node_compatible_contains(n, "cdc-pinctrl");
+	       !nami_fdt_node_compatible_contains(n, "cdc-pinctrl") &&
+	       !nami_fdt_node_compatible_contains(n, "spmi-gpio");
 }
 
 static bool
@@ -461,16 +463,19 @@ qcom_resolve_pa(nami_pa_id_t id, uint64_t *out_pa)
 		ok = resolve_reg_by_compat("qcom,icnss", 0U, &val);
 		break;
 	case NAMI_PA_QUP0_WRAPPER:
-		ok = find_nth_pa_by_addr(match_compat_exact, "qcom,qupv3-geni-se", 0U, 0U, &val);
+		ok = find_nth_pa_by_addr(match_compat_exact, "qcom,qupv3-geni-se", 0U, 0U, &val) ||
+		     find_nth_pa_by_addr(match_compat_exact, "qcom,geni-se-qup", 0U, 0U, &val);
 		break;
 	case NAMI_PA_BT_UART_SE:
 		ok = resolve_reg_by_compat("qcom,msm-geni-serial-hs", 0U, &val);
 		break;
 	case NAMI_PA_HAPTICS_SE:
-		ok = resolve_parent_reg("ti,drv2624", NULL, &val);
+		ok = resolve_parent_reg("ti,drv2624", NULL, &val) ||
+		     resolve_parent_reg("cirrus,cs40l25a", NULL, &val);
 		break;
 	case NAMI_PA_GCC:
-		ok = find_nth_pa_by_addr(match_compat_prefix, "qcom,gcc-", 0U, 0U, &val);
+		ok = find_nth_pa_by_addr(match_compat_prefix, "qcom,gcc-", 0U, 0U, &val) ||
+		     find_nth_pa_by_addr(match_compat_substr, "-gcc", 0U, 0U, &val);
 		break;
 	case NAMI_PA_CAMCC:
 		ok = find_nth_pa_by_addr(match_compat_substr, "camcc", 0U, 0U, &val);
@@ -613,10 +618,13 @@ qcom_resolve_pa(nami_pa_id_t id, uint64_t *out_pa)
 	}
 	case NAMI_PA_MIC_SE:
 		ok = resolve_parent_reg("realtek,rt5514", "qcom,i2c-geni", &val) ||
-		     resolve_parent_reg("st,st21nfc", "qcom,i2c-geni", &val);
+		     resolve_parent_reg("realtek,rt5514", "qcom,geni-i2c", &val) ||
+		     resolve_parent_reg("st,st21nfc", "qcom,i2c-geni", &val) ||
+		     resolve_parent_reg("st,st21nfc", "qcom,geni-i2c", &val);
 		break;
 	case NAMI_PA_TOUCH_SE:
-		ok = resolve_parent_reg("sec,sec_ts", NULL, &val);
+		ok = resolve_parent_reg("sec,sec_ts", NULL, &val) ||
+		     resolve_parent_reg("st,fts", NULL, &val);
 		break;
 	case NAMI_PA_APSS_WDT:
 		ok = resolve_reg_by_compat("qcom,msm-watchdog", 0U, &val) ||

@@ -430,6 +430,76 @@ int main(void) {{
         with self.assertRaises(nkl.KextLinkError):
             nkl.verify_manifest(blob, expected_base_va=base_va + 0x4000)
 
+    def test_export_sdk_checks_and_filters_headers(self):
+        """SYS-48: no SDK without XNU's headers, none under corecrypto's licence, no private e-mail addresses."""
+        with tempfile.TemporaryDirectory(prefix="nami-kext-sdk-") as td:
+            tmp = Path(td)
+            out = tmp / "sdk"
+            out.mkdir()
+            (out / "keep").write_text("x", encoding="utf-8")
+            with self.assertRaisesRegex(FileNotFoundError, "build a kernel once"):
+                mk_kext.export_nami_kext_sdk(out, xnu_sdk=tmp / "nothing")
+            self.assertTrue((out / "keep").is_file(), "refused export must not touch the target")
+
+            kfw = tmp / "xnu/System/Library/Frameworks/Kernel.framework/Versions/A"
+            for sub in ("PrivateHeaders", "Headers"):
+                (kfw / sub / "net").mkdir(parents=True)
+                (kfw / sub / "net/bpf.h").write_text("/* for someone@%s.com */\n" % "gmail", encoding="utf-8")
+            (kfw / "PrivateHeaders/net/cc.h").write_text("/* Apple's Internal Use License */\n", encoding="utf-8")
+            (tmp / "xnu/usr/include").mkdir(parents=True)
+            (tmp / "xnu/usr/include/TargetConditionals.h").write_text("/* macOS SDK */\n", encoding="utf-8")
+
+            info = mk_kext.export_nami_kext_sdk(out, xnu_sdk=tmp / "xnu")
+            inc = out / "include"
+            self.assertEqual(info["headers"], len(list(inc.rglob("*.h"))))
+            self.assertNotIn("gmail", (inc / "Kernel.framework/PrivateHeaders/net/bpf.h").read_text(encoding="utf-8"))
+            self.assertFalse((inc / "Kernel.framework/PrivateHeaders/net/cc.h").exists())
+            self.assertFalse((inc / "EXTERNAL_HEADERS/corecrypto").exists())
+            self.assertNotIn("macOS SDK */", (inc / "EXTERNAL_HEADERS/TargetConditionals.h").read_text(encoding="utf-8"))
+            for rel in ("README.md", "licenses/LICENSE", "licenses/xnu/src/APPLE_LICENSE", "kpi-exports.txt"):
+                self.assertTrue((out / rel).is_file(), rel)
+
+    def test_unpacked_sdk_builds_the_same_kext_on_its_own(self):
+        """SYS-48: an exported SDK, away from the repo and any kernel build, gives byte for byte the same .kext."""
+        try:
+            clang, ld = mk_kext.find_toolchain()
+        except FileNotFoundError:
+            self.skipTest("XNU cross-toolchain not installed")
+        if not mk_kext.default_xnu_sdk().is_dir():
+            self.skipTest("xnu-sdk not built")
+
+        with tempfile.TemporaryDirectory(prefix="nami-kext-sdk-") as td:
+            tmp = Path(td)
+            sdk = tmp / "sdk"
+            mk_kext.export_nami_kext_sdk(sdk)
+            cpp = tmp / "sdkprobe.cpp"
+            cpp.write_text(
+                '''
+#include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
+#include "nami_kext.h"
+NAMI_KEXT_META("sdkprobe", "1.0.0");
+class NamiSdkProbe : public IOService {
+	OSDeclareDefaultStructors(NamiSdkProbe)
+public:
+	bool start(IOService *provider) override;
+};
+OSDefineMetaClassAndStructors(NamiSdkProbe, IOService)
+bool NamiSdkProbe::start(IOService *provider) { return IOService::start(provider); }
+''',
+                encoding="utf-8",
+            )
+            env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "XNU_CLANG": str(clang), "XNU_LD": str(ld)}
+            for src in (SAMPLE_KEXT_SRC, cpp):
+                ours, theirs = tmp / f"{src.stem}-repo.kext", tmp / f"{src.stem}-sdk.kext"
+                mk_kext.compile_kext([src], ours)
+                r = subprocess.run(
+                    [sys.executable, str(sdk / "tools" / "mk-nami-kext.py"), "-o", str(theirs), str(src)],
+                    capture_output=True, text=True, env=env, cwd=tmp, check=False,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(theirs.read_bytes(), ours.read_bytes(), src.name)
+
     def test_compile_sample_kext_and_reject_private_source(self):
         """End-to-end compile of sample_kext with mk-nami-kext.py + negative private-symbol compile."""
         try:
@@ -795,7 +865,7 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
         )
 
         # Verify all 5 device packs are thin name-only manifests with zero inline [[kext]] blocks
-        expected_devices = {"redfin": 17, "bramble": 15, "barbet": 15, "sunfish": 13, "flame": 12}
+        expected_devices = {"redfin": 17, "bramble": 15, "barbet": 14, "sunfish": 14, "flame": 10}
         sync = bdk.check_all_devices_kexts_sync(repo_root=REPO_ROOT)
         self.assertEqual(sync["registry_count"], 17)
         by_dev = {d["device"]: d for d in sync["devices"]}
@@ -806,11 +876,16 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             self.assertNotIn("kext", cfg, f"devices/{dev}/kexts.toml should not inline [[kext]] blocks")
             self.assertEqual(len(cfg["pack"]["kexts"]), count)
 
-        # Sibling devices must not claim Pixel 5-only panel/RT5514 ICs, and flame has no fingerprint sensor
+        # Sibling devices use SOFEF01/NT37280 panels and STMicro FTM5 touch (not S6E3HC2/SecTS);
+        # bramble/barbet/sunfish carry RT5514; barbet uses TAS2562; flame uses CS40L25A/CS35L36 and has no FPC/RT5514.
         for dev in ("bramble", "barbet", "sunfish", "flame"):
             self.assertNotIn("NamiPanelS6E3HC2", by_dev[dev]["kexts"])
-            self.assertNotIn("NamiRT5514", by_dev[dev]["kexts"])
-        self.assertNotIn("NamiFPC", by_dev["flame"]["kexts"])
+            self.assertNotIn("NamiTouchSecTS", by_dev[dev]["kexts"])
+        for dev in ("bramble", "barbet", "sunfish"):
+            self.assertIn("NamiRT5514", by_dev[dev]["kexts"])
+        self.assertNotIn("NamiAmpCS35L41", by_dev["barbet"]["kexts"])
+        for absent in ("NamiFPC", "NamiRT5514", "NamiHapticDRV2624", "NamiAmpCS35L41"):
+            self.assertNotIn(absent, by_dev["flame"]["kexts"])
 
     def test_registry_validation_errors_and_relative_paths(self):
         """SYS-38: Verify kext-dir-relative path resolution, duplicate-name rejection, and missing-dependency rejection."""
@@ -923,8 +998,8 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
 
         bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
         for dev, expected_count, forbidden in (
-            ("sunfish", 13, ("NamiPanelS6E3HC2", "NamiTouchSecTS", "NamiNFCST54J", "NamiRT5514")),
-            ("flame", 12, ("NamiPanelS6E3HC2", "NamiTouchSecTS", "NamiNFCST54J", "NamiFPC", "NamiRT5514")),
+            ("sunfish", 14, ("NamiPanelS6E3HC2", "NamiTouchSecTS", "NamiNFCST54J")),
+            ("flame", 10, ("NamiPanelS6E3HC2", "NamiTouchSecTS", "NamiHapticDRV2624", "NamiAmpCS35L41", "NamiNFCST54J", "NamiFPC", "NamiRT5514")),
         ):
             with tempfile.TemporaryDirectory(prefix=f"nami-kext-{dev}-") as td:
                 summary = bdk.build_device_kexts(

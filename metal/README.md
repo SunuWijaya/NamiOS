@@ -10,55 +10,66 @@ see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 | `plugin/` | Modular Objective-C Metal bundle (`HMPlugin*.m` + `Info.plist`; builds `NamiMetal.bundle` / `NamiMetalDevice`) |
 | `compiler/` | Mesa 25.0.7 AIR→NIR frontend (`air/`), A6xx `ir3` / Darwin patches, `build-mesa.sh`, `gen-fixtures.sh` |
 | `transport/` | `hakios::metal::Transport` over NativeAdreno ABI (`NativeAdrenoABI.h`, `native_adreno_transport.{hpp,cpp}`) + Linux host fake-GPU e2e tests (`transport/tests/`) |
-| `tests/` | Linux host unit test suite (`a620`, `fake_gpu`, `hm_env_test.c`) |
+| `tests/` | Linux host tests against a fake GPU (`core/fake_gpu.cpp`) |
 | `bench/` | `hmbench`, `blurbench`, `hm-env.default`, `mkmetallib.py`, `mkseed.sh`, `hm-install.sh`, `build.sh` |
 | `tools/` | Host & on-device compiler/sweep/seed tools (`hm-seed.cpp`, `drawbench.cpp`, `sweep.cpp`, `probe.cpp`, `kernels/`) |
 | `build.sh` & `Makefile` | Host test runner + iOS arm64 static library, probe, and Metal plugin bundle build |
 
-## Quick test & build
+## Test and build
 
 ```sh
-make -C metal test CHIP=a620                      # core host unit tests (no iOS SDK needed)
-make -C metal/transport/tests all CHIP=a620       # NativeAdreno transport + end-to-end FakeGpu tests
-pa27 build metal-mesa task/<ID>                   # full MESA=1 host tests + iOS arm64 bundle build
+make -C metal test                       # the driver core
+make -j4 -C metal/transport/tests all    # commands, compute and drawing through the kernel interface, against a fake GPU
 ```
 
-## The chips
+This needs only a C++ compiler, no Apple SDK, and takes a few minutes the first time. Tests of the shader compiler itself need Mesa and are
+skipped here; the `metal-mesa` build below runs them. The driver for the phone is built with
+[`tools/agent/localbuild/build.sh`](../tools/agent/localbuild/README.md), from committed code:
 
-`a6xx::ChipInfo` (`include/hakios-metal/a6xx.hpp`) has a row for the A635 (upstream's phone, unchanged) and the
-A620 (Mesa FD620 = a6xx_base + a6xx_gen1). The row is picked when a `Gpu` is made, from the chip id the transport
-reports (our kernel: 0x06020000, xnu/patches/0904). On the A620: no SP_CS_CNTL_0/1 or HLSQ_CS_CTRL_REG1 (gen4 only), no LRZ
-feedback mask, no early preamble, a 64-group program preload cap, RB_CCU_CNTL 0x08000000 (sysmem) / 0x3e400000 (GMEM),
-FD620's magic registers, PC/VFD_POWER_CNTL 0, 2048 fibers on 1 SP for private memory (4096 for the wave layout: probe F2), CP_WAIT_FOR_ME before
-indirect draws. Open: the cubic sampler filter is not refused on the A620 yet (A620 has no `has_tex_filter_cubic`), and
-RB_RENDER_CNTL is a plain register write (Mesa uses CP_REG_WRITE where `has_cp_reg_write`).
+```sh
+tools/agent/localbuild/build.sh hmesa REF          # Mesa and the shader compiler: first time, or after a change in compiler/
+tools/agent/localbuild/build.sh metal-mesa REF     # host tests, then NamiMetal.bundle in the result's bench/ folder
+```
+
+`tests/fixtures/a620/*_air.hpp` holds the compiler's expected output for the Adreno 620; `compiler_test` and stage 6 of the on-phone
+probe compare against it. `tools/check-a6xx.py` needs a header that Mesa generates and is not part of these runs.
+
+On the phone, `hm3dtest` draws real scenes through Metal and checks the pixels ([docs/tools.md](../docs/tools.md)).
+
+## Supported GPUs
+
+`ChipInfo` in [`include/hakios-metal/a6xx_compute.hpp`](include/hakios-metal/a6xx_compute.hpp) has one row per GPU. The driver picks it from
+the chip ID that the kernel reports.
+
+| GPU | Chip ID | State |
+|---|---|---|
+| Adreno 620 (Pixel 5, 4a 5G, 5a) | `0x0602xxxx` | Verified on the Pixel 5 |
+| Adreno 618 (Pixel 4a) | `0x060108xx` | Values from Mesa, never run on a phone here |
+| Adreno 640 (Pixel 4) | `0x060400xx` | Values from Mesa, never run on a phone here |
+| Adreno 635 | `0x060305xx` | HakiOS's own GPU, not run here |
+
+**To add one,** copy the nearest row, take the values from Mesa's `freedreno_devices.py` and the GPU memory size from Linux'
+`a6xx_catalog.c`, and add the same chip to `xnu/src/bsd/dev/nami/qcom/nami_a6xx_catalog.h`. Wrong register values can hang the GPU, so try
+a new row on an image booted from RAM.
+
+The Adreno 620 differs from the 635 in ways that shape this driver: no LRZ feedback, no early preamble, no cubic texture filter in
+hardware, and 64 instruction groups of program preload. Early depth rejection (LRZ) is on by default; `HM_LRZ=0` turns it off.
 
 ## Cache maintenance
 
-Our kernel does none, and the A620 does not snoop. Driver-made buffers are write-combined for the CPU and need none.
-Imported pages (IOSurfaces, request 0x7e; userptr, 0x7d) keep the caller's cacheable mapping, so the transport does
-`dc civac` over each imported buffer a submission names, right before the submission, and again over each one named
-as written once its fence is seen to pass (WAIT_FENCE, CPU_PREP). It is correct but slow on large
-surfaces.
+These GPUs do not see the CPU's caches, so somebody has to write them back and discard them.
 
-## Host tests (no SDK needed)
-
-    make -C metal test CHIP=a620                  # core host unit tests (A620; omit CHIP for A635 + A620)
-    make -C metal/transport/tests all CHIP=a620   # transport_test + e2e: command, compute, and render suites
-                                                  # through NativeAdreno transport -> fake service -> FakeGpu
-
-MESA=1 (in-process compiler): localbuild `pa27 build hmesa REF` (`metal/compiler/build-mesa.sh`: Mesa 25.0.7 + AIR
-front end, host + iOS arm64 static libs, A620 fixtures via `gen-fixtures.sh`) then `pa27 build metal-mesa REF`.
-`metal/tests/fixtures/a620/*_air.hpp` = the host `ir3_compiler`'s output for chip `0x06020000` (`namespace kernels::a620`);
-`compiler_test` and probe stage 6 compare with them on the A620.
-
-`tools/check-a6xx.py` needs Mesa's generated a6xx.xml.h and is not part of these runs.
+- **Buffers the driver makes** are write-combined and need nothing.
+- **IOSurfaces** are the kernel's job. `nami.gpu.surf_coh` is 2 by default: the kernel cleans a surface before the GPU uses it, but only if the CPU
+  wrote to it, and `IOSurfaceLock` waits for the GPU and then discards the CPU's stale copy. 1 does the same without waiting for the GPU.
+  With 0 the driver does it all for every submission, which is correct but slow. `nami.gpu.surf_coh_stats` shows how much was skipped.
+- **Other memory shared with an app** keeps the app's cached mapping, and the driver cleans it around each submission.
 
 ## On the phone
 
 The kernel's IOAccelerator (`NamiAccelerator`, registry name `IOAcceleratorES`) names the plug-in: `MetalPluginName` =
 `NamiMetal`, class `NamiMetalDevice`. Metal.framework loads `/System/Library/Extensions/NamiMetal.bundle` in every process
-that uses Metal. There is one driver and no dispatcher: SweetMetal2, `m2shim` and their crash fallback are gone (SYS-10),
+that uses Metal. There is one driver and no fallback,
 so a driver that crashes in backboardd or SpringBoard has nothing to fall back to. Try a new build on a RAM-booted image.
 
 `plugin/HMPluginEnv.m` + `hm_env_parse.h` set each process up before the core reads its settings:
@@ -85,8 +96,8 @@ start with `HakiosMetal[process pid ...]`: tools parse that tag.
 
 Several processes at once: each opens its own client (IOAcceleratorES type 0x4147) with its own 4 GiB GPU window (64
 windows) and buffers from the one kernel pool. All submit to the one ring, so another process's earlier work (a surface it
-drew) is ordered before ours. A surface made elsewhere is imported as the caller's own pages and cleaned/invalidated around
-submissions ("Cache maintenance" above). The stage cache writes `.tmp` + rename, so nobody reads half a file.
+drew) is ordered before ours. A surface made elsewhere is imported as the caller's own pages
+("Cache maintenance" above). The stage cache writes `.tmp` + rename, so nobody reads half a file.
 
 ## hmbench and blurbench (`bench/`)
 
@@ -94,7 +105,7 @@ submissions ("Cache maintenance" above). The stage cache writes `.tmp` + rename,
 W3 40 textured blended quads, W4 200 small draws, W5 and up full-screen layers (see the top of `hmbench.m`). It loads
 `/System/Library/Extensions/NamiMetal.bundle`; `HMB_BUNDLE=PATH` tries another build without installing it. Lines:
 `RESULT dev wl draws enc_us us/draw commit_us done_ms gpu_ms fps1 fps3 checksum`. `blurbench` times QuartzCore's narrow blur
-passes the same way. (`--device m2v` was iOS 16's driver; it needs `HMB_M2V_BUNDLE`.)
+passes the same way.
 
 - It makes the device as Metal.framework does (NSBundle, `-initWithAcceleratorPort:`), then sends what `MTLAddDevice` would:
   `initLimits`, `initGPUFamilySupport`, `initFeatureQueries`.
@@ -125,7 +136,7 @@ subclass 0xA6 (debugid `0x21A6xxxx`, code << 2), recorded by `sweettrace`; `incl
 | Bit | What |
 |---|---|
 | 1 | CP_ALWAYS_ON_COUNTER at each Metal encoder's start and end (end after CP_WAIT_FOR_IDLE; with a GMEM pass open, at its close), one queue buffer a command buffer. Completion: code 1 HM_ENC (start/end ticks, `kind<<56 \| seq<<16 \| encoder`, label FNV-1a), code 2 HM_LABEL (once a hash), code 3 HM_CB (the existing per-CB stamps, seq, kernel fence), code 7 HM_CAL (GPU ticks, mach_absolute_time, transport ns) at each calibration. GPUStartTime/GPUEndTime (and kernelStart/EndTime) become the GPU's own times. |
-| 2 | code 4 HM_PASS as each draw pass closes: sysmem/GMEM, bins, samples, size, colour count, depth/stencil, load/store bits (LRZ always 0: not used). |
+| 2 | code 4 HM_PASS as each draw pass closes: sysmem/GMEM, bins, samples, size, colour count, depth/stencil, load/store bits. |
 | 4 | code 5 HM_SHADER for each stage/kernel compileStage/compileAir hands out (ir3 stats when compiled now, bit 63 set; Kernel fields for cache/memo hits). |
 | 8 | the counters in sysctl `nami.gpu.gpuperf_regs` (`G:C@slot=0xLO ...`, at most 15, re-read once a second) read with each stamp; code 6 HM_CTR deltas (index in bits 56-63, `~0` unused). |
 

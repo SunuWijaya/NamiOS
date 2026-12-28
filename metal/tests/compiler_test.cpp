@@ -978,27 +978,23 @@ TEST(compiler_link_refuses_what_the_first_draw_does_not_serve) {
     m->stage.depthRegid = 0;   // a stage writing depth links: the draw gives its register to the depth test
     CHECK(link(vs, m) != nullptr);
     m = copyOf(fs);
-    m->stage.stencilRefRegid = 4;
-    CHECK(link(vs, m) == nullptr);
-    expectRefusal(why, "the fragment stage tri_flat_fs writes a stencil reference: no stencil attachment is served");
+    m->stage.stencilRefRegid = 4;   // (GPU-53) stencil-ref output now links cleanly
+    CHECK(link(vs, m) != nullptr);
     m = copyOf(fs);
-    m->stage.sampleMaskRegid = 4;
-    CHECK(link(vs, m) == nullptr);
-    expectRefusal(why, "the fragment stage tri_flat_fs writes a sample mask: no multisampling is served");
+    m->stage.sampleMaskRegid = 4;   // (GPU-53) sample-mask output now links cleanly
+    CHECK(link(vs, m) != nullptr);
     m = copyOf(fs);
     m->stage.fbRead = 1;   // a framebuffer fetch is the draw's to serve now (its slot is checked there): the pipeline links
     CHECK(link(vs, m) != nullptr);
     m = copyOf(fs);
-    m->stage.perSamp = 1;
-    CHECK(link(vs, m) == nullptr);
-    expectRefusal(why, "the fragment stage tri_flat_fs runs per sample: no multisampling is served");
+    m->stage.perSamp = 1;   // (GPU-53) per-sample fragment stage now links cleanly
+    CHECK(link(vs, m) != nullptr);
     m = copyOf(fs);
     m->stage.dualSrcBlend = 1;   // links: the draw takes the second colour as the blend's second source
     CHECK(link(vs, m) != nullptr);
     m = copyOf(fs);
-    m->stage.readsPrimid = 1;
-    CHECK(link(vs, m) == nullptr);
-    expectRefusal(why, "the fragment stage tri_flat_fs reads the primitive id: not served");
+    m->stage.readsPrimid = 1;   // (GPU-53) primitive_id fragment input now links cleanly
+    CHECK(link(vs, m) != nullptr);
     m = copyOf(fs);
     m->stage.numSamplerPrefetch = 1;   // a prefetch links: the draw writes its command (and judges its slots there)
     CHECK(link(vs, m) != nullptr);
@@ -2950,4 +2946,149 @@ TEST(packed_seed_sharded_cache_and_fn_cache_work) {
     char rmCmd[256];
     std::snprintf(rmCmd, sizeof(rmCmd), "rm -rf %s", base);
     CHECK(std::system(rmCmd) == 0);
+}
+
+// (GPU-53) End-to-end AIR -> NIR -> ir3 compilation for fragment [[primitive_id]], get_sample_position() /
+// get_num_samples(), and texture_buffer_1d read/write/get_width.
+TEST(gpu53_air_primid_msaa_and_texture_buffer) {
+    if (!hasCompiler()) return;
+
+    auto assembleIR = [&](const char* name, const char* ll) -> std::vector<uint8_t> {
+        char llPath[128], bcPath[128], cmd[320];
+        std::snprintf(llPath, sizeof(llPath), "/tmp/gpu53_%s.ll", name);
+        std::snprintf(bcPath, sizeof(bcPath), "/tmp/gpu53_%s.bc", name);
+        FILE* f = std::fopen(llPath, "wb");
+        if (f == nullptr) return {};
+        std::fwrite(ll, 1, std::strlen(ll), f);
+        std::fclose(f);
+        std::snprintf(cmd, sizeof(cmd), "llvm-as %s -o %s", llPath, bcPath);
+        if (std::system(cmd) != 0) {
+            std::remove(llPath);
+            std::remove(bcPath);
+            return {};
+        }
+        std::vector<uint8_t> bc;
+        if (FILE* bf = std::fopen(bcPath, "rb")) {
+            std::fseek(bf, 0, SEEK_END);
+            const long sz = std::ftell(bf);
+            std::fseek(bf, 0, SEEK_SET);
+            if (sz > 0) {
+                bc.resize(size_t(sz));
+                if (std::fread(bc.data(), 1, bc.size(), bf) != bc.size()) bc.clear();
+            }
+            std::fclose(bf);
+        }
+        std::remove(llPath);
+        std::remove(bcPath);
+        return bc;
+    };
+    auto compileIR = [&](const char* name, const char* ll, std::string* why) -> std::shared_ptr<CompiledStage> {
+        std::vector<uint8_t> bc = assembleIR(name, ll);
+        if (bc.empty()) return nullptr;
+        return compileStage(bc.data(), bc.size(), why);
+    };
+
+    // 1. Fragment shader reading [[primitive_id]] + calling air.get_sample_position + air.get_num_samples.
+    const char* msaaPrimLl =
+        "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\n"
+        "target triple = \"air64-apple-ios16.0.0\"\n"
+        "declare <2 x float> @air.get_sample_position.v2f32(i32) local_unnamed_addr\n"
+        "declare i32 @air.get_num_samples.i32() local_unnamed_addr\n"
+        "define <4 x float> @gpu53_prim_msaa_fs(i32 %pid, i32 %sid) local_unnamed_addr {\n"
+        "entry:\n"
+        "  %sp = tail call <2 x float> @air.get_sample_position.v2f32(i32 %sid)\n"
+        "  %ns = tail call i32 @air.get_num_samples.i32()\n"
+        "  %px = extractelement <2 x float> %sp, i32 0\n"
+        "  %py = extractelement <2 x float> %sp, i32 1\n"
+        "  %pf = uitofp i32 %pid to float\n"
+        "  %nf = uitofp i32 %ns to float\n"
+        "  %v0 = insertelement <4 x float> undef, float %px, i32 0\n"
+        "  %v1 = insertelement <4 x float> %v0, float %py, i32 1\n"
+        "  %v2 = insertelement <4 x float> %v1, float %pf, i32 2\n"
+        "  %v3 = insertelement <4 x float> %v2, float %nf, i32 3\n"
+        "  ret <4 x float> %v3\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.fragment = !{!2}\n"
+        "!0 = !{i32 2, i32 5, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 3, i32 0, i32 0}\n"
+        "!2 = !{ptr @gpu53_prim_msaa_fs, !3, !5}\n"
+        "!3 = !{!4}\n"
+        "!4 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\"}\n"
+        "!5 = !{!6, !7}\n"
+        "!6 = !{i32 0, !\"air.primitive_id\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"pid\"}\n"
+        "!7 = !{i32 1, !\"air.sample_id\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"sid\"}\n";
+    std::string why;
+    auto fs = compileIR("prim_msaa_fs", msaaPrimLl, &why);
+    if (fs == nullptr) {
+        std::printf("       gpu53_prim_msaa_fs compile failed: %s\n", why.c_str());
+    }
+    CHECK(fs != nullptr);
+    if (fs != nullptr) {
+        CHECK_EQ(fs->stage.readsPrimid, 1);
+        CHECK(fs->stage.sampleIdRegid != a6xx::kRegidNone);
+        CHECK_EQ(fs->stage.perSamp, 1);
+        CHECK(fs->listing.find("rgetpos") != std::string::npos);
+        // Link against tri_flat_vs (no extra VS outputs needed for primid!).
+        std::shared_ptr<CompiledStage> vs = compileStage(bitcodeOf("tri_flat_vs").data(), bitcodeOf("tri_flat_vs").size(), &why);
+        CHECK(vs != nullptr);
+        if (vs != nullptr) {
+            auto prog = linkProgram(vs, fs, PixelFormat::kRGBA8Unorm, &why);
+            CHECK(prog != nullptr);
+            if (prog != nullptr) {
+                CHECK(prog->program.link.primidLoc != 0xff);
+                CHECK_EQ(prog->program.link.cnt, 1u);   // only position from VS; primid comes from VFD/PC
+            }
+        }
+    }
+
+    // 2. Compute kernel using texture_buffer_1d read, write, and get_width.
+    const char* tbLl =
+        "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\n"
+        "target triple = \"air64-apple-ios16.0.0\"\n"
+        "%struct._texture_buffer_1d_t = type opaque\n"
+        "declare <4 x float> @air.read_texture_buffer_1d.v4f32(ptr addrspace(1), i32) local_unnamed_addr\n"
+        "declare void @air.write_texture_buffer_1d.v4f32(ptr addrspace(1), i32, <4 x float>) local_unnamed_addr\n"
+        "declare i32 @air.get_width_texture_buffer_1d(ptr addrspace(1)) local_unnamed_addr\n"
+        "define void @gpu53_texbuf_cs(ptr addrspace(1) %src, ptr addrspace(1) %dst, i32 %tid) local_unnamed_addr {\n"
+        "entry:\n"
+        "  %w = tail call i32 @air.get_width_texture_buffer_1d(ptr addrspace(1) %src)\n"
+        "  %ok = icmp ult i32 %tid, %w\n"
+        "  br i1 %ok, label %do, label %done\n"
+        "do:\n"
+        "  %v = tail call <4 x float> @air.read_texture_buffer_1d.v4f32(ptr addrspace(1) %src, i32 %tid)\n"
+        "  tail call void @air.write_texture_buffer_1d.v4f32(ptr addrspace(1) %dst, i32 %tid, <4 x float> %v)\n"
+        "  br label %done\n"
+        "done:\n"
+        "  ret void\n"
+        "}\n"
+        "!air.version = !{!0}\n"
+        "!air.language_version = !{!1}\n"
+        "!air.kernel = !{!2}\n"
+        "!0 = !{i32 2, i32 5, i32 0}\n"
+        "!1 = !{!\"Metal\", i32 3, i32 0, i32 0}\n"
+        "!2 = !{ptr @gpu53_texbuf_cs, !3, !4}\n"
+        "!3 = !{}\n"
+        "!4 = !{!5, !6, !7}\n"
+        "!5 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.arg_type_name\", !\"texture_buffer<float, access::read>\", !\"air.arg_name\", !\"src\"}\n"
+        "!6 = !{i32 1, !\"air.texture\", !\"air.location_index\", i32 1, i32 1, !\"air.write\", !\"air.arg_type_name\", !\"texture_buffer<float, access::write>\", !\"air.arg_name\", !\"dst\"}\n"
+        "!7 = !{i32 2, !\"air.thread_position_in_grid\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"tid\"}\n";
+    {
+        std::vector<uint8_t> bc = assembleIR("texbuf_cs", tbLl);
+        CHECK(!bc.empty());
+        if (!bc.empty()) {
+            auto cs = compileAir(bc.data(), bc.size(), &why);
+            if (cs == nullptr) {
+                std::printf("       gpu53_texbuf_cs compile failed: %s\n", why.c_str());
+            }
+            CHECK(cs != nullptr);
+            if (cs != nullptr) {
+                CHECK_EQ(cs->kernel.textures[0].kind, kTexSampled);
+                CHECK_EQ(cs->kernel.textures[0].dim, kTexDimBuf);
+                CHECK_EQ(cs->kernel.textures[1].kind, kTexImage);
+                CHECK_EQ(cs->kernel.textures[1].dim, kTexDimBuf);
+            }
+        }
+    }
 }

@@ -111,8 +111,7 @@ static uint32_t keys_irq_intid;
 #define KEYS_IRQ_STATUS  0x104u
 #define KEYS_IRQ_CLEAR   0x108u
 
-extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
-extern void sweet_spi_mask(uint32_t intid, bool masked);
+/* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
 extern int sweet_power_external_refresh(void);
 
 enum { KSRC_PWR, KSRC_USBIN, KSRC_RTC, KSRC_COUNT };
@@ -211,7 +210,7 @@ keys_src_arm(int src)
 static void
 keys_irq(__unused void *arg)
 {
-	sweet_spi_mask(keys_irq_intid, true);
+	nami_kpi_irq_set_mask(keys_irq_intid, true);
 	keys_irqs++;
 	__atomic_store_n(&keys_irq_flag, 1u, __ATOMIC_RELEASE);
 	thread_wakeup(&keys_sleep_chan);
@@ -270,7 +269,7 @@ keys_irq_service(void)
 		}
 	}
 	if (keys_irq_intid != 0) {
-		sweet_spi_mask(keys_irq_intid, !keys_irq_live);
+		nami_kpi_irq_set_mask(keys_irq_intid, !keys_irq_live);
 	}
 	if (plug) {
 		(void)sweet_power_external_refresh();
@@ -324,7 +323,8 @@ keys_irq_init(void)
 	keys_src[KSRC_USBIN].live = keys_src[KSRC_USBIN].present && keys_src_arm(KSRC_USBIN);
 	keys_wr(keys_pdc, KEYS_PDC_CFG(keys_pdc_pin), (cfg & ~7u) | KEYS_PDC_HIGH);
 	keys_wr(keys_pdc, KEYS_PDC_ENABLE, en | (1u << keys_pdc_pin));
-	keys_irq_live = sweet_spi_attach(keys_irq_intid, false, keys_irq, NULL);
+	keys_irq_live = (nami_kpi_irq_attach(keys_irq_intid,
+	    NAMI_IRQ_LEVEL_HIGH | NAMI_IRQ_WAKE_SOURCE | NAMI_IRQ_WAKE_PWRKEY, keys_irq, NULL) == 0);
 	printf("SWEET KEYS: irq: %s intid %u, usbin %d, pdc cfg %#x enable %#x\n", keys_irq_live ? "live" : "NO SPI",
 	    keys_irq_intid, keys_src[KSRC_USBIN].live, keys_rd(keys_pdc, KEYS_PDC_CFG(keys_pdc_pin)),
 	    keys_rd(keys_pdc, KEYS_PDC_ENABLE));
@@ -409,7 +409,7 @@ bool
 sweet_keys_syssleep_arm(void)
 {
 	if (keys_irq_live && keys_irq_intid != 0) {
-		sweet_spi_mask(keys_irq_intid, false);
+		nami_kpi_irq_set_mask(keys_irq_intid, false);
 	}
 	return keys_irq_live;
 }

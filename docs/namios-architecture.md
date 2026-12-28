@@ -1,36 +1,48 @@
-# NamiOS Architecture & Modularity Blueprint (`SYS-10`)
+# NamiOS architecture
 
-**NamiOS** (`namios`, code prefix `nami` / `Nami` / `NAMI`) is the clean, modular multi-device Darwin/iOS 27+ bring-up platform evolved from `ios27-redfin` (Pixel 5 / SM7250).
+NamiOS runs iOS 27.3 on Android phones with **one boot shim and one kernel for every phone**. Everything specific to a phone is data,
+and everything specific to a chip is a driver that can be left out.
 
-The repository reorganizes and renames `ios27-redfin` in place (preserving full commit history, `xnu-12377.121.6-base` rebaseability, and `CREDITS.md` attribution to `ios-sweet`, `ios-flame`, `ios-redfin`, `HakiOS`, `Project Relish`, and `Mesa`). `~/ios-redfin` (iOS 16.7.16) remains untouched and separate.
+It grew out of `ios27-redfin`, the Pixel 5 port, and was renamed in place on 26 December 2026, with its history and attributions
+([CREDITS.md](../CREDITS.md)). The iOS 16 port, `ios-redfin`, is a separate project.
 
-## 1. Canonical Identity & Naming
+## 1. From power-on to Home Screen
 
-| Layer | Legacy (`ios-sweet` / `ios27-redfin`) | **NamiOS** |
+```text
+Android bootloader ──► shim/            finds RAM and screen in the Linux device tree (FDT), draws the bootfish,
+                         │              then hands over: FDT, Apple device tree (ADT), kernel, kexts
+                         ▼
+                       XNU base kernel  reads /chosen/nami-board (device.toml) and the FDT,
+                         │              checks the kexts, runs their entry points
+                         ▼
+                       drivers          register with core/ and publish the services iOS looks for
+                         ▼
+                       iOS 27.3         launchd, backboardd, SpringBoard; draws through NamiMetal.bundle
+```
+
+## 2. Layers
+
+| Layer | Where | Knows about |
 |---|---|---|
-| **Project / Repo** | `ios27-redfin` | `NamiOS` (`namios`) |
-| **XNU machine config** | `MACHINE_CONFIG=SWEET`, `MASTER.arm64.sweet.MacOSX`, `ARM64_BOARD_CONFIG_SWEET` | `MACHINE_CONFIG=NAMI`, `MASTER.arm64.nami.MacOSX` + layered guards (`CONFIG_NAMI` core, `CONFIG_NAMI_QCOM` SoC, `CONFIG_BOARD_<DEV>` board) |
-| **Kernel binary** | `kernel.development.sweet` | `kernel.release.nami` / `kernel.development.nami` (coordinated with `KRN-20`) |
-| **XNU driver tree** | Flat `bsd/dev/sweet_*` + `flame_*` + `redwood_*` | `xnu/src/bsd/dev/nami/{core,qcom,periph}/`, `osfmk/platform/nami/`, `iokit/Kernel/arm/nami/` |
-| **Sysctl namespace** | 469 flat `kern.sweet_*` | Structured top-level **`nami.*`** (`nami.gpu.*`, `nami.display.*`, `nami.power.*`, `nami.sched.*`, `nami.ufs.*`, `nami.net.*`, `nami.cam.*`, `nami.audio.*`, `nami.debug.*`) |
-| **IOKit classes** | `SweetFramebuffer`, `SweetAccelerator`, `RedwoodWLAN`, … | `NamiFramebuffer`, `NamiAccelerator`, `NamiWLAN`, … *(stock Apple match names such as `IOAcceleratorES`, `IOMobileFramebuffer`, `AppleM2ScalerCSCDriver` stay untouched)* |
-| **Adreno Metal driver** | `phone/hmetal/{upstream,bench/plugin,redfin,mesa}` | Top-level standalone **`metal/`** (`core/`, `plugin/`, `compiler/`, `transport/`, `tests/`, `bench/`, `tools/`) → **`NamiMetal.bundle`** *(MIT-attributed to HakiOS / OOSEX GANG & Mesa/Freedreno)* |
-| **Userland CLI & shims** | `sweetctl`, `sweetfpcd`, `SweetFPS.dylib`, `SweetHaptics.dylib` | `namictl`, `namifpcd`, `NamiFPS.dylib`, `NamiHaptics.dylib`, `userland/shims/` |
-| **Device packs** | Hardcoded across `SWEET.h`, `soc-args.py`, `installer/catalog.py`, `state/redfin.toml` | Self-contained `devices/<codename>/` (`device.toml`, board/FDT config, firmware & ADT manifests) |
-| **Boot-args** | ~42 opt-in bitmask flags | Working subsystems default ON from board/DT config; boot-args reserved for overrides & debugging |
+| **Core** | `xnu/src/bsd/dev/nami/core/`, `osfmk/platform/nami/`, general `iokit/Kernel/arm/nami/` | iOS and XNU: compatibility with iOS 27, read/write APFS, scheduling, the interfaces drivers plug into. No chip, no phone |
+| **SoC drivers** | `bsd/dev/nami/qcom/`, `iokit/Kernel/arm/nami/qcom/` | Blocks of a Qualcomm chip. Tables hold what differs between SoCs |
+| **Peripheral drivers** | `bsd/dev/nami/periph/` | One separate chip each: panel, touch, amplifier, haptics, NFC, fingerprint, charger |
+| **Device packs** | `devices/<codename>/` | One phone, as data: memory, screen, boot image format, features, kexts |
+| **Metal driver** | `metal/` | Adreno 6xx. Asks the kernel what the GPU can do (`nami.gpu.caps`) |
 
-## 2. Four-Layer Portability Architecture
+**Where hardware facts come from.** The kernel has no board facts built in. `devices/<codename>/device.toml` is packed into
+`/chosen/nami-board` of the Apple device tree and always wins. The live FDT fills every address, interrupt and SMMU stream ID that is
+missing there. Drivers ask with `nami_soc_{pa,irq,stream}()` and `nami_fdt_*`. `sysctl nami.board` shows the sources, what is
+missing (`nami.board.missing`) and where the two disagree (`nami.board.fdt_diff`). `tools/soc-args.py` applies the same rules on a PC.
 
-To allow porting NamiOS to additional Qualcomm Snapdragon / Adreno devices (`bramble`, `barbet`, `sunfish`, `flame`, `coral`, and non-Pixel SM7xxx/SM8xxx phones):
+**Which SoCs.** The Qualcomm drivers have tables for SM7250, SM7150 and SM8150, and pins and serial clocks can be overridden from
+`device.toml`. The core is ready for other vendors: up to 16 CPUs in four clusters, GICv3 and v4, entry at EL2, boot header v4,
+detection of pointer authentication, hardware-coherent DMA, and the buffer formats of other GPUs. Only SM7250 has run on a phone. The
+rest is checked on a PC and in QEMU.
 
-1. **Core Darwin / iOS Compat Layer (`core/`)** — SoC- and device-agnostic: non-PAC `arm64e` (`pacstrip`, `fips26`, `sleh.c` trap emulation, Slide Info v5), XNU-to-iOS-27 ABI bridge, R/W APFS, 24 MHz timebase virtualization, AMFI/KeyStore/ACM, Apple-facing IOKit facades backed by clean internal ops tables, and iOS 27 userland shims.
-2. **Qualcomm SoC Family Drivers (`qcom/`)** — board-agnostic: compiled with `--generic` (`tools/gen-board.py` emits only the key schema in `nami_board_gen.h`, with zero board facts or fallback). At boot, `shim/loader.c` copies ABL's live Linux FDT into a page-aligned region below `topOfKernelData` (with a 32-byte `NAMIFDT` trailer immediately below `SWEETSHL` `shimlog`, leaving `boot_args` unchanged), and `nami_board_init_dt()` reads both `/chosen/nami-board` (ADT) and the live FDT (`core/nami_fdt.{c,h}`). **Precedence:** `/chosen/nami-board` (`devices/<codename>/device.toml`) always wins over live FDT, and live FDT fills every SoC address, GIC INTID, and SMMU stream ID not explicitly set in `/chosen/nami-board` (and cross-checks keys present in both via `nami.board.fdt_diff` / `nami.board.fdt_counts`). Drivers query `nami_soc_pa`, `nami_soc_irq`, `nami_soc_stream`, and `nami_fdt_*` at runtime; `tools/soc-args.py` mirrors the same FDT selector rules offline. Per-SoC clock/OPP/topology tables live in `soc/<soc>/`.
-3. **Reusable Board Peripherals (`periph/`)** — independent board IC drivers (`cs35l41`, `drv2624`, `st54j`, `fpc`, `sec_ts`, `tcs3701`, `pm7250b`, OLED panels) bound declaratively by each board.
-4. **Declarative Device Packs (`devices/<codename>/`)** — single source of truth for kernel board config, boot shim memory map, ADT generation, `installer/`, and device bench state.
+### 2.1 Who may call whom
 
-### 2.1 Kernel Layer Separation & Adding an Interface (`SYS-12`)
-
-The kernel splits cleanly into **general code** (`bsd/dev/nami/core/`, `osfmk/platform/nami/`, general `iokit/Kernel/arm/nami/`, and Apple's files) and **hardware drivers** (`bsd/dev/nami/qcom/`, `bsd/dev/nami/periph/`, and `iokit/Kernel/arm/nami/qcom/`).
+The kernel splits into **general code** (`bsd/dev/nami/core/`, `osfmk/platform/nami/`, general `iokit/Kernel/arm/nami/`, and Apple's files) and **hardware drivers** (`bsd/dev/nami/qcom/`, `bsd/dev/nami/periph/`, and `iokit/Kernel/arm/nami/qcom/`).
 
 #### Allowed call directions
 
@@ -42,39 +54,38 @@ The kernel splits cleanly into **general code** (`bsd/dev/nami/core/`, `osfmk/pl
 #### Self-registration sections (no central driver call lists)
 
 - **`NAMI_STARTUP_ENTRY(rank, name, fn)`** (`core/nami_startup.{h,c}`, section `__DATA_CONST,__nami_init`): drivers declare their startup entry with a numeric rank; `nami_startup_run()` invokes all entries in ascending rank order once after root storage init.
-- **`NAMI_IOKIT_PUBLISH_ENTRY(name, fn)`** (`core/nami_startup.{h,c}`, section `__DATA_CONST,__nami_iokit_pub`): IOKit hardware drivers register their publish callbacks so general `SweetKeyStore` starts them without naming them.
+- **`NAMI_IOKIT_PUBLISH_ENTRY(name, fn)`** (`core/nami_startup.{h,c}`, section `__DATA_CONST,__nami_iokit_pub`): IOKit hardware drivers register their publish callbacks so general `NamiKeyStore` starts them without naming them.
 - **`NAMI_ROOTDEV_ENTRY(name, fn)`** (`core/nami_startup.{h,c}`, section `__DATA_CONST,__nami_rootdev`): storage drivers register root-device resolvers invoked by `IOFindBSDRoot`.
+- **`NAMI_FDT_RESOLVER_ENTRY(name, fn)`** (`core/nami_fdt.h`, section `__DATA_CONST,__nami_fdt`): a vendor registers how to read its device tree, before virtual memory is up.
 
 #### How to add an interface between general code and a driver
 
-1. **Shape by caller need, not by driver:** add `bsd/dev/nami/core/nami_<area>.{h,c}` with a small `struct nami_<area>_ops` (aim for a handful of functions; never expose driver-private structs). Add `bsd/dev/nami/core/nami_<area>.c` to `xnu/src/bsd/conf/files` (`standard`).
+1. **Shape by caller need, not by driver:** add `bsd/dev/nami/core/nami_<area>.{h,c}` with a small `struct nami_<area>_ops` that starts with `NAMI_ABI_HEADER` (aim for a handful of functions; never expose driver-private structs). Add `bsd/dev/nami/core/nami_<area>.c` to `xnu/src/bsd/conf/files` (`standard`).
 2. **Publish once, default safely:** store the ops pointer with release semantics (`os_atomic_store` / `__atomic_store_n(..., __ATOMIC_RELEASE)`) and read with acquire. When no driver is registered, every helper must return a safe "not present" result (`0`, `ENODEV`, or no-op) and never panic.
-3. **Hot, panic, and sleep paths:** hot paths (`pcb.c`, `sweet_clpc.c`, `SweetSurface{,Coh}.cpp`) must not lock or search — gate behind a plain volatile flag if normally off and do one acquire load of the ops pointer. Panic and sleep hooks (`nami_log`, `nami_sleep`) must not allocate or lock.
+3. **Hot, panic, and sleep paths:** hot paths (`pcb.c`, `nami_clpc.c`, `NamiSurface{,Coh}.cpp`) must not lock or search — gate behind a plain volatile flag if normally off and do one acquire load of the ops pointer. Panic and sleep hooks (`nami_log`, `nami_sleep`) must not allocate or lock.
 4. **Register from the driver:** call `nami_<area>_register(&my_ops)` from the driver's `NAMI_STARTUP_ENTRY` (at a rank earlier than any caller that runs during startup) or from its `IOService::start()`.
 5. **XNU KPIs from drivers:** prefer Apple's public kext exports (`xnu/src/config/*.exports`, e.g. `IOSleep`, `crc32`, `IOMallocData`, `ether_frameout`). When no exported twin exists, add a real (non-inline) wrapper function to `core/nami_kpi.{h,c}` with a comment explaining why and export it in `tools/nami-core.exports`.
-6. **Verify:** run `python3 tools/layer-audit.py --check`, `python3 tools/check-nami-abi.py --check`, and `pa27 kexts --check-sync` (plus `pa27 kexts` after driver edits).
+6. **Verify:** run `python3 tools/layer-audit.py --check`, `python3 tools/check-nami-abi.py --check`, and `python3 tools/build-device-kexts.py --all-devices --check-sync`, and rebuild the kexts you changed.
 
-### 2.2 Modular Drop-In Kext Architecture (`SYS-29`, `SYS-31`, `SYS-33`, `SYS-34`)
+### 2.2 Drop-in kexts
 
-On top of the zero-driver `NAMI_NO_DRIVERS=1` base kernel (which compiles 0 crypto, AMFI, or hardware drivers), NamiOS
-packages all non-base subsystems as **17 independently swappable ARM64 Mach-O `.kext` bundles** declared in
-`devices/<codename>/kexts.toml`, prelinked at image-pack time (`tools/nami-kext-link.py` / `tools/mkpayload.py --kext`),
-and activated in-kernel with strict 16 KiB W^X page permissions (`core/nami_kext.c`, `NAMI_KPI_ABI_VERSION`):
+A base kernel built with `NAMI_NO_DRIVERS=1` contains no driver, no cryptography and no code-signing policy. **17 `.kext` bundles** add
+them: 2 general ones, 7 for Qualcomm blocks and 8 for single chips. They are linked onto the kernel when the boot image is packed, so
+nothing is loaded from disk at boot and storage and display drivers are there from the start. The kernel checks each kext's ABI number and
+maps its code read-only and its data non-executable.
 
-- **2 generic OSS platform kexts (`SYS-33`):** `NamiCoreCrypto.kext` (BearSSL/PRNG via stock `register_crypto_functions()`
-  and `register_and_init_prng()`, erasing all 6 Apple `crypto` file diffs to 0) and `NamiAMFI.kext` (`AppleMobileFileIntegrity`
-  IOService + `NamiEntitlements` + MACF policy).
-- **7 Qualcomm IP-block kexts (`SYS-34`):** `QcomSoC.kext` (0 peer imports), `QcomAdrenoA6xx.kext`, `QcomDisplayMDSS.kext`,
-  `QcomWCN399x.kext`, `QcomAudioADSP.kext`, `QcomModemIPA.kext`, `QcomCameraVenus.kext`.
-- **8 independently optional peripheral-IC kexts (`SYS-34`):** `NamiPanelS6E3HC2.kext` (0 peer imports), `NamiTouchSecTS.kext`,
-  `NamiAmpCS35L41.kext`, `NamiHapticDRV2624.kext`, `NamiNFCST54J.kext`, `NamiFPC.kext`, `NamiPMICQcom.kext`, `NamiRT5514.kext`.
-- **Zero `qcom -> periph` direct calls:** every peripheral callback goes through a versioned `NAMI_ABI_HEADER` ops table
-  in `core/` so any peripheral IC kext can be swapped or omitted for another board without recompiling `qcom/`.
-- **Agent & release commands:** `pa27 kexts --check-sync` (instant manifest sync check), `pa27 kexts [--only NAME]`
-  (compile & prelink-verify kexts from the current worktree), `MKIMAGE_KEXTS=DIR pa27 mkimage ...` (bundle into a RAM-boot
-  image), and `python3 tools/mk-release.py --out DIR --tag TAG --build-kexts` (reproducible zero-proprietary GitHub Release pack).
+The same sources can also be built into one kernel with all drivers, which is what the audits check.
 
-### 2.2 iOS Build Profiles (`SYS-35`)
+- List and dependencies: [kexts/README.md](../kexts/README.md). Building and packing:
+  [building-and-releasing-kexts.md](building-and-releasing-kexts.md).
+- **Upwards,** a driver registers a versioned ops table with `core/`. **Downwards,** a chip driver reaches I²C, SPI, pins and regulators
+  through [`core/nami_bus.h`](../xnu/src/bsd/dev/nami/core/nami_bus.h), and the PMIC through
+  [`core/nami_pmic.h`](../xnu/src/bsd/dev/nami/core/nami_pmic.h). It calls no Qualcomm function, so the same panel or touch kext
+  can work on another vendor's SoC once that has a bus driver. Two exceptions need `QcomSoC`: `NamiFPC` (TrustZone) and
+  `NamiPMICQcom` (Qualcomm's own power chip).
+- `qcom/` does not call `periph/` directly either. `tools/check-nami-abi.py` and `tools/layer-audit.py` check all of this.
+
+### 2.3 iOS build profiles
 
 A few features need a function in iOS userland to answer differently (radio type, GNSS, battery health). The kernel does
 that in memory, one process at a time. **What** to change is code (`core/nami_abp.c`, through `core/nami_ios_profile.c`);
@@ -85,43 +96,29 @@ leaves the feature off (`sysctl nami.board.ios_profile`, klog `NAMI IOS:`).
 Still tied to `24C69` in code: the FairPlayIOKit layout (`NamiFPKext.cpp`, `nami_fp_{imports,fixups}.h`) and the struct
 sizes of a few user clients.
 
-## 3. Cutover Policy
+## 3. Names
 
-The cutover is finished: the boot slot has held a NamiOS image since 26 December 2026 and the repository is `NamiOS`.
-The transitional fallbacks are gone (SYS-10 cleanup): the kernel answers only to `nami.*`, publishes only
-`NamiMetal.bundle` and injects only the `Nami*.dylib` libraries, and `pa27` and the installer know only those names.
+| What | Name |
+|---|---|
+| Kernel configuration | `MACHINE_CONFIG=NAMI`, `kernel.development.nami` |
+| Switches | `nami.<sub>.<leaf>`, for example `nami.gpu.caps` |
+| IOKit classes | `Nami*`, except where iOS looks for an Apple name (`AppleCLCD`, `IOAcceleratorES`) |
+| Driver files | `nami_*.c`, `Nami*.cpp` |
+| Metal driver | `NamiMetal.bundle` |
+| Phone programs | `namictl`, `namifpcd`, `NamiFPS.dylib`, `NamiHaptics.dylib`, `NamiCamera.dylib` |
 
-A few old names stay in the kernel until SYS-04 merges, because its VideoToolbox plug-ins on the phone read them and turn
-hardware video off without them: the sysctls `kern.sweet_venus_{on,kernel,hevc,hevc10}` and the `SweetVenus` base class
-of `NamiVenus`. Source file names, log tags and many comments still say `sweet` / `Sweet`; they are not an interface.
+Rules for new code are in [AGENTS.md](../AGENTS.md), "NamiOS names and architecture". `python3 tools/agent/nami_names.py NAME` translates an
+old name.
 
-Working rules (what to call new things, where new code goes, which old names stay): AGENTS.md "NamiOS names and
-architecture". Every rename is in `tools/agent/nami-names.tsv`; `pa27 names NAME` looks one up.
+Many C symbols, log tags and comments still say `sweet`. They are not an interface and change when someone works on the file. Two old
+names **are** an interface: the sysctls `kern.sweet_venus_{on,kernel,hevc,hevc10}` and the class `SweetVenus`. The video plug-ins on the
+phone look for them and turn hardware video off without them, so they may only change together with `phone/video/` and `phone/camera/`.
 
-## 4. Phased Execution Roadmap
+## 4. How it got here
 
-### Phase 1 — Dead-Code Cleanup & Standalone `metal/` Breakout *(done — `508cb480`)*
-- Strip genuinely dead legacy code:
-  - Remove `xnu/src/bsd/sweet_hfs/` (78 files) and `options SWEET_HFS` (iOS 27 runs natively on in-kernel R/W APFS; brings `bsd/conf/files` back under the 100-line hygiene target).
-  - Remove dead `SweetMetal` (`sweetmtl=1`) / `SweetMetal2` (`sweetmtl=2`) / `m2shim` dispatcher (`m2shim.m`, `m2shim.plist`, `m2shim_test.c`), dead `build_metal2()` in `tools/agent/localbuild/build.sh`, and dead HakiOS upstream stubs (`upstream/src/iokit_transport.cpp`, `upstream/plugin/`).
-  - Keep `bsd/dev/flame_wlan.c` + `bsd/dev/flame_sta.c` (confirmed **live** — driven directly by `sweet_wlan.c` for `en0`); rename cleanly in Phase 3.
-- Promote `phone/hmetal/` → top-level **`metal/`** (`core/`, `include/`, `plugin/`, `transport/`, `compiler/`, `tests/`, `bench/`, `tools/`) via pure `git mv` so `git log --follow` and active `GPU-47..55` branches rebase cleanly with zero unnecessary churn.
-- Update `tools/agent/` (`localbuild/build.sh`, `track.py`, `ctx.py`, `subsystems.toml`, `prof/`, `re/`), `tools/mkios27root-wsl.sh`, `CREDITS.md`, and `README.md`.
-- Verify: `tools/xnu-diff-audit.py --check`, `metal/` host tests (`a620` core + transport + e2e + env), `hmetal-mesa` / `metal-mesa` cross-build, `installer/` tests, and RAM-booted kernel verification on device.
-
-### Phase 2 — Portability Scaffolding & Device Packs *(done — `2106ad9a`)*
-- Introduce `devices/redfin/device.toml` (board descriptor, memory map, ADT/firmware manifest) and decouple `installer/catalog.py` / `installer/builder.py` from hardcoded `redfin` / `d421ap` constants.
-- Graduate `tools/soc-args.py` FDT discovery into structured SoC/board config so Qualcomm drivers stop hardcoding SM7250 MMIO bases and IRQs.
-- Graduate working hardware subsystems to board defaults, shrinking the canonical boot cmdline from ~42 flags to ~6 override/debug flags.
-- Gate bring-up debug servers (`sweet_files.c`, `sweet_poke.c`, `sweet_pmem.c`, `sweet_mem.c`) behind `CONFIG_NAMI_BRINGUP_DEBUG`.
-
-### Phase 3 — Namespace, XNU Layout, `nami.*` Sysctls & `NamiMetal.bundle` Cutover *(done — 3A `dee6301b`, 3B `45871e9a`, 3C `497b7f51`)*
-- Reorganize `xnu/src/` into `bsd/dev/nami/{core,qcom,periph,soc}/`, `osfmk/platform/nami/`, and `iokit/Kernel/arm/nami/`, preserving `xnu-12377.121.6-base` rebaseability.
-- Switch to `MACHINE_CONFIG=NAMI` / `MASTER.arm64.nami.MacOSX` (coordinated with `KRN-20` `RELEASE` switch) and update `tools/xnu-diff-audit.py` guard classifiers.
-- Migrate sysctls to structured top-level **`nami.*`** (`nami.gpu.*`, `nami.display.*`, `nami.power.*`, …) with brief read-only fallback in `pa27`.
-- Rename IOKit classes (`Nami*`), Metal bundle (`NamiMetal.bundle`, `NamiMetalDevice`), userland daemons/tools/shims (`namictl`, `namifpcd`, `NamiFPS.dylib`, `NamiHaptics.dylib`), and installer manifests in lockstep.
-
-### Phase 4 — Polish, Owner Boot-Slot Flash & GitHub Rename *(done: flashed, repository renamed, fallbacks removed)*
-- Separate bench/lab harness files cleanly, archive closed tasks under `tasks/archive/`.
-- Full end-to-end verification + owner flashes first NamiOS boot-slot image; drop transitional `pa27` fallback.
-- Tag `ios27-redfin-pre-namios` and rename GitHub repository `DenialOfGravity/ios27-redfin` → `DenialOfGravity/NamiOS`.
+| When (2026) | What |
+|---|---|
+| 26 December | Dead code removed, `metal/` split out, `nami.*` names, first NamiOS image in the Pixel 5's boot slot, repository renamed (`SYS-10`) |
+| 27 December | No board facts in the kernel, live FDT, one-way layers, versioned interfaces, boot without drivers in QEMU (`SYS-11` to `SYS-28`) |
+| 27–28 December | Drop-in kexts, release packs, central registry, iOS build profiles, fast kext loop (`SYS-29` to `SYS-39`) |
+| 28 December | Device-pack generator, smaller changes to Apple's files, interfaces and boot path for other SoC vendors, bus interface, table-driven pins and clocks (`SYS-41` to `SYS-46`) |

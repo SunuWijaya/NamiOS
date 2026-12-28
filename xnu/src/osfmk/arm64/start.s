@@ -145,8 +145,10 @@ LEXT(reset_vector)
 	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
 	add		x19, x19, EXT(ResetHandlerData)@pageoff
 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
-#if HAS_CLUSTER || defined(SWEET)
-	and		x0, x15, #0xFFFF					// Full Aff1:Aff0 (SWEET: core in Aff1)
+#if defined(ARM64_BOARD_CONFIG_NAMI) || defined(SWEET)
+	and		x0, x15, #0xFFFFFF					// Full Aff2:Aff1:Aff0 (3/4-cluster ARMv8/v9)
+#elif HAS_CLUSTER
+	and		x0, x15, #0xFFFF					// Full Aff1:Aff0
 #else
 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
 #endif
@@ -330,9 +332,11 @@ LEXT(sweet_secondary_entry)
 	orr		x1, x1, #1
 	orr		x1, x1, #8
 	msr		ICC_SRE_EL2, x1
-	/* Known Armv8 SCTLR RES1 bits, M/C/I off, little endian. */
+	/* Known Armv8/v9 SCTLR RES1 bits, M/C/I/BTI/MTE off, little endian; FP on, SVE/SME off. */
 	MOV64	x1, 0x30d00800
 	msr		SCTLR_EL1, x1
+	mov		x1, #(3 << 20)
+	msr		CPACR_EL1, x1
 	isb
 	adrp	x1, Lsweet_secondary_el1@page
 	add		x1, x1, Lsweet_secondary_el1@pageoff
@@ -542,6 +546,10 @@ LEXT(start_first_cpu)
 	mov		x21, #0
 
 #if defined(SWEET)
+	/* Sanitize ARMv9 CPACR_EL1 (FPEN=3, ZEN=0 SVE off, SMEN=0 SME off) on cold boot. */
+	mov		x0, #(3 << 20)
+	msr		CPACR_EL1, x0
+	isb
 	/* Stage 0: white 64x32 band from boot_args.Video, no stack or page tables needed.
 	 * Skipped in quiet boot (kBootFlagsSweetQuiet) or when no framebuffer is passed. */
 	ldr		x0, [x20, BA_BOOT_FLAGS]

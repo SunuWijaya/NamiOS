@@ -35,6 +35,7 @@
  * the first swap on (it still reaches the persistent log; panics draw).
  */
 #include "NamiSurface.h"
+#include "nami_surface.h"
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOSharedDataQueue.h>
 #ifndef kIOTimeOptionsSweetCritical
@@ -2232,6 +2233,11 @@ sweet_dpu_get_caps(void *ctx, struct nami_display_caps *out)
 	out->max_refresh_hz = fb->fHz;
 	out->supported_mods = NAMI_DISP_MOD_LINEAR | NAMI_DISP_MOD_QCOM_UBWC;
 	out->enabled_mods   = NAMI_DISP_MOD_LINEAR | (sweet_ubwc_disp ? NAMI_DISP_MOD_QCOM_UBWC : 0u);
+	/* Qualcomm SM7250 MDP bypass SMMU bank requires scanout buffers below 4 GiB + splash carve-out slot 0. */
+	out->scanout_max_pa   = (1ULL << 32);
+	out->scanout_slot_len = (nami_surface_scan_mod_boot() != 0) ? SWEET_SCAN_SLOT_LEN_UBWC : SWEET_SCAN_SLOT_LEN;
+	out->scanout_align    = 64u;
+	(void)nami_soc_pa(NAMI_PA_MDSS_CARVE, &out->scanout_carve_pa);
 	return true;
 }
 
@@ -2353,8 +2359,8 @@ AppleCLCD::start(IOService *provider)
 	PE_parse_boot_argn("sweetgpu", &gpu, sizeof(gpu));
 	fWantGPU = gpu != 0;
 	uint32_t mapRowBytes = gpu && fRowBytes < SWEET_FB_GPU_ROWBYTES ? SWEET_FB_GPU_ROWBYTES : fRowBytes;
-	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, mapRowBytes, SWEET_FB_FORMAT_BGRA);
-	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+	fSurface = (NamiSurface *)nami_surface_create_physical(fPhys, fWidth, fHeight, mapRowBytes, SWEET_FB_FORMAT_BGRA);
+	fPixels = fSurface != NULL ? nami_surface_kernel_address(fSurface) : 0;
 	fWorkLoop = IOWorkLoop::workLoop();
 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
 		IOLog("SWEET FB: setup failed\n");
@@ -2569,9 +2575,9 @@ AppleCLCD::start(IOService *provider)
 	sweet_fb_instance = this;
 	PE_parse_boot_argn("sweetwakefix", &sweet_wakefix, sizeof(sweet_wakefix));  /* 1264 */
 	if (fHasQcomDpu) {
-		sweet_surface_scan_reserve();   /* 0979: the scanout slots' memory before userland (sweetscanout) */
-		/* SYS-22 / SYS-26: register Qualcomm SDE/DPU backend and linear+UBWC caps. */
+		/* SYS-22 / SYS-26 / SYS-44: register Qualcomm SDE/DPU backend + scanout policy before reserving slots. */
 		nami_dpu_register(&sweet_qcom_dpu_ops, this);
+		nami_surface_scan_reserve();    /* 0979: the scanout slots' memory before userland (sweetscanout) */
 		{
 			uint32_t sc = 0;
 			PE_parse_boot_argn("sweetcorners", &sc, sizeof(sc));
@@ -2583,13 +2589,13 @@ AppleCLCD::start(IOService *provider)
 				sweet_mdp_dither_mode = sd;
 			}
 		}
-		if (sweet_surface_scan_mode() == 1) {
+		if (nami_surface_scan_mode() == 1) {
 			sweet_scan_set(this, true, "boot-arg sweetscanout=1");  /* 0976 */
-		} else if (sweet_surface_scan_mode() == 2) {
+		} else if (nami_surface_scan_mode() == 2) {
 			sweet_scan_auto_armed = true;   /* 1046: on at the first slot surface's swap (AppleCLCD::swap) */
 		}
 		IOLog("SWEET SCANOUT: sweetscanout=%u (1046: 0 off, 1 on at start, 2 = default: on at the first slot swap, "
-		    "3 slots only)%s\n", sweet_surface_scan_mode(), sweet_scan_auto_armed ? ": auto armed" : "");
+		    "3 slots only)%s\n", nami_surface_scan_mode(), sweet_scan_auto_armed ? ": auto armed" : "");
 	} else {
 		/* SYS-26: warm linear framebuffer fallback when no Qualcomm MDSS/DPU is present. */
 		nami_dpu_warm_fb_configure((void *)fPixels, fPhys, fWidth, fHeight, fRowBytes);
@@ -3522,6 +3528,7 @@ AppleCLCD::statShown(uint64_t swapAbs)
 	IOLockLock(fLock);
 	fStShown++;
 	OSAddAtomic64(1, &sweet_fb_frames);    /* 1060 */
+	nami_display_notify_frame_presented(); /* KRN-22 */
 	if (swapAbs != 0 && now > swapAbs) {
 		fStBlitqAbs += now - swapAbs;
 		fStBlitqN++;
@@ -3683,7 +3690,7 @@ AppleCLCD::cpuWrote(NamiSurface *s)
 	for (uint32_t i = 0; i < sizeof(fSeen) / sizeof(fSeen[0]); i++) {
 		if (fSeen[i].s == s && fSeen[i].id == s->id) {
 			bool wrote = fSeen[i].seed != seed &&
-			    (sweet_surf_coh_get() == 0 || !__atomic_load_n(&s->cohClean, __ATOMIC_ACQUIRE));
+			    (nami_surface_coh_mode() == 0 || !__atomic_load_n(&s->cohClean, __ATOMIC_ACQUIRE));
 			fSeen[i].seed = seed;
 			if (logs < 6) {
 				logs++;
@@ -4202,9 +4209,7 @@ sweet_fb_vsync_lock(int on)
 #define MDSS_HW_INTR_STATUS             0x10u
 static uint32_t sweet_mdss_intid;
 #define INTF_TEAR_RD_PTR_IRQ            0x2a4
-extern "C" bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
-extern "C" bool sweet_spi_route_any(uint32_t intid);
-extern "C" void sweet_spi_mask(uint32_t intid, bool masked);
+/* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
 extern "C" uint32_t sweet_vsync_irq;
 uint32_t sweet_vsync_irq;
 extern "C" uint32_t sweet_scan_latch_irq;
@@ -4295,7 +4300,7 @@ sweet_virq_handler(__unused void *arg)
 		if (++sweet_virq_empty_run > 1000) {
 			/* the line stays up with nothing of ours to clear: not our source, give up */
 			sweet_mdp_wr(MDP_INTF1_TEAR_INTR_EN, 0);
-			sweet_spi_mask(sweet_mdss_intid, true);
+			nami_kpi_irq_set_mask(sweet_mdss_intid, true);
 			sweet_vsync_irq = 0;
 		}
 		return;
@@ -4392,7 +4397,7 @@ AppleCLCD::vsyncIrqAction(OSObject *target, void *arg0 __unused, void *arg1 __un
 	uint64_t now = mach_absolute_time(), per = fb->fVsyncAbs;
 	if (timerOwns || per == 0) {
 		/* off / fade / pause / idle: the timer's, as before; quiet the line until a timer tick sees the panel on */
-		sweet_spi_mask(sweet_mdss_intid, true);
+		nami_kpi_irq_set_mask(sweet_mdss_intid, true);
 		sweet_virq_masked = true;
 		sweet_virq_masks++;
 		return kIOReturnSuccess;
@@ -4432,12 +4437,12 @@ sweet_fb_vsync_irq(int mode)
 		}
 		sweet_mdp_wr(MDP_INTF1_TEAR_INTR_EN, 0);
 		sweet_mdp_wr(MDP_INTF1_TEAR_INTR_CLEAR, 0xf);
-		sweet_virq_attached = sweet_spi_attach(sweet_mdss_intid, false, sweet_virq_handler, NULL);
+		sweet_virq_attached = (nami_kpi_irq_attach(sweet_mdss_intid, NAMI_IRQ_LEVEL_HIGH, sweet_virq_handler, NULL) == 0);
 		if (!sweet_virq_attached) {
 			IOLog("SWEET VIRQ: INTID %u not attached\n", sweet_mdss_intid);
 			return 5;       /* EIO */
 		}
-		sweet_virq_any = sweet_spi_route_any(sweet_mdss_intid);
+		sweet_virq_any = (nami_kpi_irq_set_affinity(sweet_mdss_intid, NAMI_IRQ_AFFINITY_ANY) == 0);
 	}
 	if (mode == 1 && !sweet_virq_thread_on) {
 		thread_t th = THREAD_NULL;
@@ -4475,11 +4480,11 @@ sweet_fb_vsync_irq(int mode)
 		sweet_vsync_irq = (uint32_t)mode;
 		sweet_mdp_wr(MDP_INTF1_TEAR_INTR_CLEAR, 0xf);
 		sweet_mdp_wr(MDP_INTF1_TEAR_INTR_EN, MDP_TEAR_INTR_RD_PTR);
-		sweet_spi_mask(sweet_mdss_intid, false);
+		nami_kpi_irq_set_mask(sweet_mdss_intid, false);
 	} else {
 		sweet_vsync_irq = 0;
 		if (sweet_virq_attached) {
-			sweet_spi_mask(sweet_mdss_intid, true);
+			nami_kpi_irq_set_mask(sweet_mdss_intid, true);
 		}
 		sweet_mdp_wr(MDP_INTF1_TEAR_INTR_EN, 0);
 		sweet_mdp_wr(MDP_INTF1_TEAR_INTR_CLEAR, 0xf);
@@ -4507,7 +4512,7 @@ sweet_virq_tick(uint64_t now, uint64_t period, bool panelOn)
 				sweet_virq_masked = false;
 				sweet_mdp_wr(MDP_INTF1_TEAR_INTR_CLEAR, 0xf);   /* no stale edge from the off time */
 				sweet_virq_last = 0;                            /* nor an interval across it */
-				sweet_spi_mask(sweet_mdss_intid, false);
+				nami_kpi_irq_set_mask(sweet_mdss_intid, false);
 			}
 		}
 	}
@@ -6472,7 +6477,7 @@ sweet_mdp_ssplit_test(void)
 	uint32_t dw = sweet_mdp_ds_mode ? SWEET_FB_LOGICAL_W : pw;
 	uint32_t dh = sweet_mdp_ds_mode ? SWEET_FB_LOGICAL_H : ph;
 	uint64_t pa = 0;
-	NamiSurface *held = sweet_surface_scan_copy(0, &pa);
+	NamiSurface *held = (NamiSurface *)nami_surface_scan_copy(0, &pa);
 	if (held != NULL) {
 		sweet_scan_ly ly;
 		bzero(&ly, sizeof(ly));
@@ -6484,7 +6489,7 @@ sweet_mdp_ssplit_test(void)
 		ly.dw = dw;
 		ly.dh = dh;
 		if (!held->ubwcLive && OSDynamicCast(IOBufferMemoryDescriptor, held->memory) != NULL) {
-			uintptr_t va = held->kernelAddress();
+			uintptr_t va = nami_surface_kernel_address(held);
 			if (va != 0) {
 				flush_dcache64((addr64_t)va, (unsigned)((uint64_t)held->bytesPerRow * held->height), FALSE);
 			}
@@ -6561,7 +6566,7 @@ sweet_mdp_dma_test(bool force_linear)
 	uint32_t dw = sweet_mdp_ds_mode ? SWEET_FB_LOGICAL_W : pw;
 	uint32_t dh = sweet_mdp_ds_mode ? SWEET_FB_LOGICAL_H : ph;
 	uint64_t pa = 0;
-	NamiSurface *held = force_linear ? NULL : sweet_surface_scan_copy(0, &pa);
+	NamiSurface *held = force_linear ? NULL : (NamiSurface *)nami_surface_scan_copy(0, &pa);
 	if (held != NULL && held->width == dw && held->height == dh) {
 		sweet_scan_ly ly;
 		bzero(&ly, sizeof(ly));
@@ -6573,7 +6578,7 @@ sweet_mdp_dma_test(bool force_linear)
 		ly.dw = dw;
 		ly.dh = dh;
 		if (!held->ubwcLive && OSDynamicCast(IOBufferMemoryDescriptor, held->memory) != NULL) {
-			uintptr_t va = held->kernelAddress();
+			uintptr_t va = nami_surface_kernel_address(held);
 			if (va != 0) {
 				flush_dcache64((addr64_t)va, (unsigned)((uint64_t)held->bytesPerRow * held->height), FALSE);
 			}
@@ -6629,10 +6634,10 @@ static bool
 sweet_mdp_ca(uint32_t slot)
 {
 	uint64_t pa = 0;
-	NamiSurface *s = sweet_surface_scan_copy(slot, &pa);
+	NamiSurface *s = (NamiSurface *)nami_surface_scan_copy(slot, &pa);
 	if (s == NULL) {
 		/* 0979: an empty slot shows the test pattern from its own memory (does the MDP read this RAM?) */
-		IOMemoryDescriptor *md = sweet_surface_scan_md(slot, &pa);
+		IOMemoryDescriptor *md = (IOMemoryDescriptor *)nami_surface_scan_md(slot, &pa);
 		bool ok = md != NULL && sweet_mdp_pattern(SWEET_FB_LOGICAL_W, SWEET_FB_LOGICAL_H, SWEET_MDP_SURF_STRIDE,
 		    SWEET_FB_LOGICAL_W / 2 + 1, md) && sweet_mdp_scale_regs((uint32_t)pa, SWEET_MDP_SURF_STRIDE, false);
 		OSSafeReleaseNULL(md);
@@ -6654,7 +6659,7 @@ sweet_mdp_ca(uint32_t slot)
 	uint32_t id = s->id, bpr = s->bytesPerRow, seed = s->state != NULL ?
 	    *(volatile uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + 0xc) : 0;
 	if (OSDynamicCast(IOBufferMemoryDescriptor, s->memory) != NULL) {
-		uintptr_t va = s->kernelAddress();
+		uintptr_t va = nami_surface_kernel_address(s);
 		if (va != 0) {
 			flush_dcache64((addr64_t)va, (unsigned)((uint64_t)bpr * s->height), FALSE);
 		}
@@ -7076,7 +7081,7 @@ AppleCLCD::mdpCmd(const char *s, const char *end)
 		bool dmalin = wl == 6 && !strncmp(w, "dmalin", 6);
 		const char *what = ca ? "ca" : dma ? (dmalin ? "dmalin" : "dma") : ssplit ? "ssplit" : scale ? "scale" : "test";
 		uint64_t slot0 = 0;
-		NamiSurface *held = (ca || ssplit || dma) ? NULL : sweet_surface_scan_copy(0, &slot0);
+		NamiSurface *held = (ca || ssplit || dma) ? NULL : (NamiSurface *)nami_surface_scan_copy(0, &slot0);
 		if (held != NULL) {
 			/* 0975: the test pattern would draw over CA's surface in scanout slot 0 (same memory) */
 			IOLog("SWEET MDP: %s: scanout slot 0 (%#llx) holds surface %u: use p mdp ca\n", what, slot0, held->id);
@@ -7929,7 +7934,7 @@ sweet_scan_hold(NamiSurface *s)
 {
 	s->retain();
 	OSIncrementAtomic(&s->displayUse);
-	sweet_surface_publish_use(s);   /* 0983: in use for CA's swap chain */
+	nami_surface_publish_use(s);    /* 0983: in use for CA's swap chain */
 }
 
 static void
@@ -7937,7 +7942,7 @@ sweet_scan_drop(NamiSurface **sp)
 {
 	if (*sp != NULL) {
 		OSDecrementAtomic(&(*sp)->displayUse);
-		sweet_surface_publish_use(*sp);
+		nami_surface_publish_use(*sp);
 		(*sp)->release();
 		*sp = NULL;
 	}
@@ -8628,7 +8633,7 @@ sweet_scan_swap(AppleCLCD *fb, const uint8_t *rec, uint64_t now, uint32_t fence)
 	if (nbits == 1) {
 		uint32_t l = (uint32_t)__builtin_ctz(mask);
 		uint32_t id = l < SWEET_FB_LAYERS ? get32(rec, 0x54 + 4 * l) : 0;
-		s = id != 0 ? sweet_surface_copy(id) : NULL;
+		s = id != 0 ? (NamiSurface *)nami_surface_retain_by_id(id) : NULL;
 		uint32_t lw = fb->fLogicalW ? fb->fLogicalW : SWEET_FB_LOGICAL_W;
 		uint32_t lh = fb->fLogicalH ? fb->fLogicalH : SWEET_FB_LOGICAL_H;
 		if (s != NULL && s->scanSlot != 0 && s->width == lw && s->height == lh &&
@@ -8665,7 +8670,7 @@ sweet_scan_swap(AppleCLCD *fb, const uint8_t *rec, uint64_t now, uint32_t fence)
 			lid[i] = (uint32_t)__builtin_ctz(rem);
 			rem &= ~(1u << lid[i]);
 			sid[i] = lid[i] < SWEET_FB_LAYERS ? get32(rec, 0x54 + 4 * lid[i]) : 0;
-			sv[i] = sid[i] != 0 ? sweet_surface_copy(sid[i]) : NULL;
+			sv[i] = sid[i] != 0 ? (NamiSurface *)nami_surface_retain_by_id(sid[i]) : NULL;
 		}
 		const char *why = NULL;
 		bool all_ok = true;
@@ -9256,7 +9261,7 @@ static void
 sweet_scan_corners(AppleCLCD *fb, NamiSurface *s)
 {
 	uint32_t e = fb->fCornerExt, W = s->width, H = s->height, bpr = s->bytesPerRow;
-	uintptr_t va = s->kernelAddress();
+	uintptr_t va = nami_surface_kernel_address(s);
 	if (e == 0 || fb->fCornerCov == NULL || va == 0 || 2 * e >= W || 2 * e >= H) {
 		return;
 	}
@@ -10343,6 +10348,7 @@ sweet_scan_step_locked(AppleCLCD *fb, uint64_t now)
 			sweet_pt_latch(sweet_scan.flipSwap, now, per);
 		}
 		OSAddAtomic64(1, &sweet_fb_frames);    /* 1060 */
+		nami_display_notify_frame_presented(); /* KRN-22 */
 		fb->wakeFrameLatched();               /* DSP-17 */
 		sweet_scan.stLatched++;
 		sweet_scan.stLatchN++;
@@ -10394,8 +10400,8 @@ sweet_scan_step_locked(AppleCLCD *fb, uint64_t now)
 		if (n < SWEET_SCAN_SLOTS && sweet_scan.seed[n] != seed) {
 			sweet_scan.seed[n] = seed;
 			if (!s->ubwcLive && OSDynamicCast(IOBufferMemoryDescriptor, s->memory) != NULL &&
-			    (sweet_surf_coh_get() == 0 || !__atomic_load_n(&s->cohClean, __ATOMIC_ACQUIRE))) {
-				uintptr_t va = s->kernelAddress();
+			    (nami_surface_coh_mode() == 0 || !__atomic_load_n(&s->cohClean, __ATOMIC_ACQUIRE))) {
+				uintptr_t va = nami_surface_kernel_address(s);
 				if (va != 0) {
 					flush_dcache64((addr64_t)va, (unsigned)((uint64_t)s->bytesPerRow * s->height), FALSE);
 					sweet_scan.stClean++;
@@ -10404,7 +10410,7 @@ sweet_scan_step_locked(AppleCLCD *fb, uint64_t now)
 		}
 	} else if (sAux.nl >= 1 && sAux.nl <= SWEET_SCAN_MAX_LAYERS && sAux.ly[sAux.nl - 1].needClean &&
 	    !s->ubwcLive && OSDynamicCast(IOBufferMemoryDescriptor, s->memory) != NULL) {
-		uintptr_t va = s->kernelAddress();
+		uintptr_t va = nami_surface_kernel_address(s);
 		if (va != 0) {
 			uint64_t clen = s->planeCount >= 2 ? s->allocSize : (uint64_t)s->bytesPerRow * s->height;
 			flush_dcache64((addr64_t)va, (unsigned)clen, FALSE);
@@ -10422,8 +10428,8 @@ sweet_scan_step_locked(AppleCLCD *fb, uint64_t now)
 			if (n0 < SWEET_SCAN_SLOTS && sweet_scan.seed[n0] != seed0) {
 				sweet_scan.seed[n0] = seed0;
 				if (!s0->ubwcLive && OSDynamicCast(IOBufferMemoryDescriptor, s0->memory) != NULL &&
-				    (sweet_surf_coh_get() == 0 || !__atomic_load_n(&s0->cohClean, __ATOMIC_ACQUIRE))) {
-					uintptr_t va = s0->kernelAddress();
+				    (nami_surface_coh_mode() == 0 || !__atomic_load_n(&s0->cohClean, __ATOMIC_ACQUIRE))) {
+					uintptr_t va = nami_surface_kernel_address(s0);
 					if (va != 0) {
 						flush_dcache64((addr64_t)va, (unsigned)((uint64_t)s0->bytesPerRow * s0->height), FALSE);
 						sweet_scan.stClean++;
@@ -10431,7 +10437,7 @@ sweet_scan_step_locked(AppleCLCD *fb, uint64_t now)
 				}
 			}
 		} else if (sAux.ly[ci].needClean && !s0->ubwcLive && OSDynamicCast(IOBufferMemoryDescriptor, s0->memory) != NULL) {
-			uintptr_t va = s0->kernelAddress();
+			uintptr_t va = nami_surface_kernel_address(s0);
 			if (va != 0) {
 				uint64_t clen = s0->planeCount >= 2 ? s0->allocSize : (uint64_t)s0->bytesPerRow * s0->height;
 				flush_dcache64((addr64_t)va, (unsigned)clen, FALSE);
@@ -10538,7 +10544,7 @@ sweet_scan_stats_locked(uint64_t now)
 		return;
 	}
 	sweet_scan.stWin = now;
-	if (sweet_surface_ubwc_boot() != 0) {
+	if (nami_surface_scan_mod_boot() != 0) {
 		sweet_ubwc_stats_locked();      /* 1111 */
 	}
 	if (sweet_mdpmmu_active()) {
@@ -10776,7 +10782,7 @@ sweet_scan_auto(AppleCLCD *fb, const uint8_t *rec)
 	}
 	uint32_t l = (uint32_t)__builtin_ctz(mask);
 	uint32_t id = l < SWEET_FB_LAYERS ? get32(rec, 0x54 + 4 * l) : 0;
-	NamiSurface *s = id != 0 ? sweet_surface_copy(id) : NULL;
+	NamiSurface *s = id != 0 ? (NamiSurface *)nami_surface_retain_by_id(id) : NULL;
 	if (s == NULL) {
 		return;
 	}
@@ -10909,7 +10915,7 @@ sweet_scan_gate_put(int what, int v)
 static void
 sweet_scan_set(AppleCLCD *fb, bool on, const char *why)
 {
-	if (on && sweet_surface_scan_mode() == 0) {
+	if (on && nami_surface_scan_mode() == 0) {
 		IOLog("SWEET SCANOUT: no scanout slots (boot-arg sweetscanout=1 or 2): stays off\n");
 		return;
 	}
@@ -10949,7 +10955,7 @@ sweet_scan_set(AppleCLCD *fb, bool on, const char *why)
 	uint64_t pa = 0;
 	uint32_t held = 0;
 	for (uint32_t n = 0; n < SWEET_SCAN_SLOTS; n++) {
-		NamiSurface *s = sweet_surface_scan_copy(n, &pa);
+		NamiSurface *s = (NamiSurface *)nami_surface_scan_copy(n, &pa);
 		if (s != NULL) {
 			IOLog("SWEET SCANOUT: slot %u PA %#llx: surface %u, display use %d, client use %d\n", n, pa, s->id,
 			    (int)s->displayUse, (int)s->clientUse);
@@ -11561,7 +11567,7 @@ uintptr_t
 AppleCLCD::cpuSource(NamiSurface *s)
 {
 	if (OSDynamicCast(IOBufferMemoryDescriptor, s->memory) != NULL) {
-		return s->kernelAddress();      /* already a cacheable kernel buffer */
+		return nami_surface_kernel_address(s);      /* already a cacheable kernel buffer */
 	}
 	for (uint32_t i = 0; i < 4; i++) {
 		if (fCpuSrc[i].md == s->memory && fCpuSrc[i].map != NULL) {
@@ -11570,7 +11576,7 @@ AppleCLCD::cpuSource(NamiSurface *s)
 	}
 	IOMemoryMap *map = s->memory->map(kIOMapCopybackCache);
 	if (map == NULL) {
-		return s->kernelAddress();
+		return nami_surface_kernel_address(s);
 	}
 	uint32_t k = fCpuSrcNext;
 	fCpuSrcNext = (k + 1) % 4;
@@ -11701,7 +11707,7 @@ AppleCLCD::presentCPU(const uint8_t *rec)
 			layer++;
 		}
 		uint32_t id = layer < SWEET_FB_LAYERS ? get32(rec, 0x54 + 4 * layer) : 0;
-		s = id ? sweet_surface_copy(id) : NULL;
+		s = id ? (NamiSurface *)nami_surface_retain_by_id(id) : NULL;
 		if (s == NULL || s == fSurface || s->memory == NULL) {
 			why = 2;
 		} else if (sweet_is_yuv420_fmt(s->pixelFormat) &&
@@ -12329,7 +12335,7 @@ AppleCLCD::stageYuvLayer(uint32_t idx, NamiSurface *s, uint32_t sx, uint32_t sy,
 			return false;
 		}
 	}
-	uintptr_t srcVa = s->kernelAddress();
+	uintptr_t srcVa = nami_surface_kernel_address(s);
 	if (srcVa == 0) {
 		srcVa = cpuSource(s);
 		if (srcVa == 0) {
@@ -12454,7 +12460,7 @@ AppleCLCD::presentGPU(const uint8_t *rec)
 		return gpu_fallback(1, "layer out of range");
 	}
 	uint32_t id = get32(rec, 0x54 + 4 * layer);
-	NamiSurface *s = id ? sweet_surface_copy(id) : NULL;
+	NamiSurface *s = id ? (NamiSurface *)nami_surface_retain_by_id(id) : NULL;
 	if (s == NULL || s == fSurface || s->memory == NULL) {
 		OSSafeReleaseNULL(s);
 		return gpu_fallback(2, "no surface (or the panel's own)");
@@ -12494,7 +12500,7 @@ AppleCLCD::presentGPU(const uint8_t *rec)
 	}
 	uint32_t dx = 0, dy = 0, dw = 0, dh = 0;
 	/* 0943 (sweetfbx & 2): no cache clean of a surface the CPU has not written (locked) since its last present */
-	uintptr_t clean = (sweet_fbx & SWEET_FBX_NOCLEAN) && !cpuWrote(s) ? 0 : s->kernelAddress();
+	uintptr_t clean = (sweet_fbx & SWEET_FBX_NOCLEAN) && !cpuWrote(s) ? 0 : nami_surface_kernel_address(s);
 	sweet_gpu_present_tag(fPresentingAbs);	/* 0946: SwapEnd -> landed */
 	int rc = sweet_gpu_present(slot, clean, s->offset, s->width, s->height, s->bytesPerRow,
 	    fRowBytes, fCornerRadius, &dx, &dy, &dw, &dh);
@@ -12541,7 +12547,7 @@ AppleCLCD::presentGPULayers(const uint8_t *rec, uint32_t mask)
 			continue;
 		}
 		uint32_t id = get32(rec, 0x54 + 4 * l);
-		NamiSurface *s = id != 0 ? sweet_surface_copy(id) : NULL;
+		NamiSurface *s = id != 0 ? (NamiSurface *)nami_surface_retain_by_id(id) : NULL;
 		if (s == NULL || s == fSurface || s->memory == NULL) {
 			OSSafeReleaseNULL(s);
 			continue;
@@ -12667,7 +12673,7 @@ AppleCLCD::presentGPULayers(const uint8_t *rec, uint32_t mask)
 			g->ubwc_data_pitch = s->ubwcDataPitch;
 			g->kva = 0;
 		} else {
-			g->kva = (sweet_fbx & SWEET_FBX_NOCLEAN) && !cpuWrote(s) ? 0 : s->kernelAddress();
+			g->kva = (sweet_fbx & SWEET_FBX_NOCLEAN) && !cpuWrote(s) ? 0 : nami_surface_kernel_address(s);
 		}
 	}
 	if (why == 0 && nl == 0) {
@@ -12788,7 +12794,7 @@ AppleCLCD::presentLayoutLog(const uint8_t *rec)
 		if (!(mask & (1u << l))) {
 			continue;
 		}
-		NamiSurface *s = id != 0 ? sweet_surface_copy(id) : NULL;
+		NamiSurface *s = id != 0 ? (NamiSurface *)nami_surface_retain_by_id(id) : NULL;
 		uint32_t k = s == NULL ? 1 : (s->width * 31 + s->height) ^ (s->pixelFormat * 7) ^ (s->scanSlot ? 0x100000 : 0) ^
 		    (s->ubwcLive ? 0x200000 : 0) ^ (s == fSurface ? 0x400000 : 0);
 		sig = sig * 1000003ULL ^ k;
@@ -12835,9 +12841,9 @@ AppleCLCD::presentInner(const uint8_t *rec)
 	 * (the last one stays); the direct path shows the next.
 	 */
 	if (!sweet_gpu_ready()) {
-		for (uint32_t l = 0; sweet_surface_ubwc_boot() != 0 && mask != 0 && l < SWEET_FB_LAYERS; l++) {
+		for (uint32_t l = 0; nami_surface_scan_mod_boot() != 0 && mask != 0 && l < SWEET_FB_LAYERS; l++) {
 			uint32_t id = (mask & (1u << l)) ? get32(rec, 0x54 + 4 * l) : 0;
-			NamiSurface *u = id != 0 ? sweet_surface_copy(id) : NULL;
+			NamiSurface *u = id != 0 ? (NamiSurface *)nami_surface_retain_by_id(id) : NULL;
 			bool live = u != NULL && u->ubwcLive;
 			OSSafeReleaseNULL(u);
 			if (live) {
@@ -12921,7 +12927,7 @@ AppleCLCD::presentInner(const uint8_t *rec)
 		if (!(mask & (1u << layer)) || id == 0) {
 			continue;
 		}
-		NamiSurface *s = sweet_surface_copy(id);
+		NamiSurface *s = (NamiSurface *)nami_surface_retain_by_id(id);
 		if (sweet_fb_swaps_logged < 16) {
 			sweet_fb_swaps_logged++;
 			IOLog("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
@@ -12933,7 +12939,7 @@ AppleCLCD::presentInner(const uint8_t *rec)
 			OSSafeReleaseNULL(s);
 			continue;
 		}
-		uintptr_t src = s->kernelAddress();
+		uintptr_t src = nami_surface_kernel_address(s);
 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
 		if (w <= 0 || h <= 0) {
 			w = (int32_t)s->width;
@@ -13147,7 +13153,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 
 	switch (selector) {
 	case kSweetFBGetLayerDefaultSurface:
-		if (fFB->fWantGPU || sweet_surface_scan_mode() != 0) {
+		if (fFB->fWantGPU || nami_surface_scan_mode() != 0) {
 			/*
 			 * DSP-02: never hand the live linear panel buffer (fSurface) back
 			 * to CoreAnimation as a default framebuffer when GPU present or
@@ -13158,7 +13164,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			ret = kIOReturnUnsupported;
 			break;
 		}
-		out[0] = sweet_surface_port_in_task(fFB->fSurface, fTask);
+		out[0] = (mach_port_name_t)nami_surface_port_in_task(fFB->fSurface, fTask);
 		outCount = 1;
 		break;
 	case kSweetFBSwapBegin: {

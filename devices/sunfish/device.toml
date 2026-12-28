@@ -1,10 +1,9 @@
 # NamiOS Experimental Starter Device Pack: Google Pixel 4a ("sunfish", Qualcomm SM7150 / sdmmagpie)
 #
 # STATUS: experimental / unverified on hardware.
-# Uses Qualcomm SM7150 (Snapdragon 730G, Adreno 618, 6 GB RAM, 5.81" 1080x2340 60 Hz OLED, boot
-# header v2). The kernel's Adreno catalog (qcom/nami_a6xx_catalog.h) already includes a structural
-# Adreno 618 row; NamiMetal (metal/include/hakios-metal/a6xx_compute.hpp) will need a kChipA618
-# entry and sweet_ipa.c will need an IPA 4.2 row for cellular data.
+# Uses Qualcomm SM7150 (Snapdragon 730G, Adreno 618, 6 GB RAM, 5.81" 1080x2340 60 Hz SOFEF01 OLED,
+# boot header v2). Adreno 618 (`kChipA618`), IPA 4.2, SM7150 TLMM/GENI tables, and LLCC entries are
+# already wired in-tree (SYS-32, SYS-46).
 #
 # Before booting on a real Pixel 4a:
 #   1. Run `./devices/sunfish/pull-soc.sh` over ADB to pull `/sys/firmware/fdt` and verify SoC resources.
@@ -35,7 +34,7 @@ panic_log_pa = 0x1f9000000
 splash_fb_size = 0x1700000
 
 [display]
-panel = "s6e3fa9"
+panel = "sofef01"
 early_fb_pa = 0x9c000000
 early_fb_size = 0x1700000
 width = 1080

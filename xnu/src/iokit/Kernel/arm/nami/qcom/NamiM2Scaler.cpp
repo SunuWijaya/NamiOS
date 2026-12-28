@@ -24,6 +24,7 @@
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 
 #include "NamiSurface.h"
+#include "nami_surface.h"
 #include "NamiNv12Turn.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
@@ -400,31 +401,23 @@ m2_wait_gpu_fence(NamiSurface *s)
 static void
 m2_clean_surface_poc(NamiSurface *s)
 {
-	uintptr_t va = s->kernelAddress();
+	uintptr_t va = nami_surface_kernel_address(s);
 	uint64_t len = s->memory != NULL ? s->memory->getLength() : 0;
 	if (va == 0 || len == 0) {
 		return;
 	}
-	for (uint64_t off = 0; off < len;) {
-		uint64_t n = (len - off > (1ULL << 30)) ? (1ULL << 30) : (len - off);
-		nami_kpi_clean_poc_dcache((vm_offset_t)(va + off), (size_t)n);
-		off += n;
-	}
+	nami_kpi_dcache_op((uint64_t)va, (size_t)len, NAMI_DCACHE_CLEAN | NAMI_DCACHE_POC);
 }
 
 static void
 m2_flush_surface_poc(NamiSurface *s)
 {
-	uintptr_t va = s->kernelAddress();
+	uintptr_t va = nami_surface_kernel_address(s);
 	uint64_t len = s->memory != NULL ? s->memory->getLength() : 0;
 	if (va == 0 || len == 0) {
 		return;
 	}
-	for (uint64_t off = 0; off < len;) {
-		uint64_t n = (len - off > (1ULL << 30)) ? (1ULL << 30) : (len - off);
-		nami_kpi_flush_poc_dcache((vm_offset_t)(va + off), (size_t)n);
-		off += n;
-	}
+	nami_kpi_dcache_op((uint64_t)va, (size_t)len, NAMI_DCACHE_FLUSH | NAMI_DCACHE_POC);
 }
 
 static inline void
@@ -1085,7 +1078,7 @@ m2_try_hw(NamiSurface *src, const struct m2_surf_geom *sg,
 	m2_flush_surface_poc(dst);
 
 	if ((req->options & (M2_OPT_BORDER_FILL | M2_OPT_ZERO_FILL)) != 0 && ((req->options & M2_OPT_BORDER_FILL) || dstX != 0 || dstY != 0 || dstW != dg->w || dstH != dg->h)) {
-		uint8_t *dstVa = (uint8_t *)dst->kernelAddress();
+		uint8_t *dstVa = (uint8_t *)nami_surface_kernel_address(dst);
 		if (dstVa != NULL) {
 			m2_apply_border_fill(dstVa, dg, req, dstX, dstY, dstW, dstH);
 			m2_flush_surface_poc(dst);
@@ -1316,7 +1309,7 @@ m2_cpu_fallback(NamiSurface *src, const struct m2_surf_geom *sg,
 	m2_wait_gpu_fence(src);
 	m2_wait_gpu_fence(dst);
 
-	uint8_t *dstBase = (uint8_t *)dst->kernelAddress();
+	uint8_t *dstBase = (uint8_t *)nami_surface_kernel_address(dst);
 	if (dstBase == NULL) {
 		return kIOReturnNoMemory;
 	}
@@ -1333,7 +1326,7 @@ m2_cpu_fallback(NamiSurface *src, const struct m2_surf_geom *sg,
 		return kIOReturnSuccess;
 	}
 
-	const uint8_t *srcBase = (const uint8_t *)src->kernelAddress();
+	const uint8_t *srcBase = (const uint8_t *)nami_surface_kernel_address(src);
 	if (srcBase == NULL) {
 		return kIOReturnNoMemory;
 	}
@@ -1965,8 +1958,8 @@ AppleM2ScalerCSCUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 		size_t copyLen = args->structureInputSize < sizeof(req) ? args->structureInputSize : sizeof(req);
 		memcpy(&req, args->structureInput, copyLen);
 
-		NamiSurface *src = sweet_surface_copy(req.srcSurfaceID);
-		NamiSurface *dst = sweet_surface_copy(req.dstSurfaceID);
+		NamiSurface *src = (NamiSurface *)nami_surface_retain_by_id(req.srcSurfaceID);
+		NamiSurface *dst = (NamiSurface *)nami_surface_retain_by_id(req.dstSurfaceID);
 		if (src == NULL || dst == NULL) {
 			OSSafeReleaseNULL(src);
 			OSSafeReleaseNULL(dst);
@@ -1975,14 +1968,14 @@ AppleM2ScalerCSCUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 		}
 
 		/* Pin src/dst backing memory against concurrent IOSurfaceSetPurgeable(Empty) or pressure purge */
-		IOMemoryDescriptor *srcMem = sweet_surface_pin_memory(src);
-		IOMemoryDescriptor *dstMem = sweet_surface_pin_memory(dst);
+		IOMemoryDescriptor *srcMem = (IOMemoryDescriptor *)nami_surface_pin_memory(src);
+		IOMemoryDescriptor *dstMem = (IOMemoryDescriptor *)nami_surface_pin_memory(dst);
 		if (srcMem == NULL || dstMem == NULL) {
 			if (srcMem != NULL) {
-				sweet_surface_unpin_memory(src, srcMem);
+				nami_surface_unpin_memory(src, srcMem);
 			}
 			if (dstMem != NULL) {
-				sweet_surface_unpin_memory(dst, dstMem);
+				nami_surface_unpin_memory(dst, dstMem);
 			}
 			src->release();
 			dst->release();
@@ -1995,8 +1988,8 @@ AppleM2ScalerCSCUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 			IOLog("SWEET M2: unsupported surface geom src(id=%u fmt=%#x %ux%u pl=%u) dst(id=%u fmt=%#x %ux%u pl=%u)\n",
 			    src->id, src->pixelFormat, src->width, src->height, src->planeCount,
 			    dst->id, dst->pixelFormat, dst->width, dst->height, dst->planeCount);
-			sweet_surface_unpin_memory(src, srcMem);
-			sweet_surface_unpin_memory(dst, dstMem);
+			nami_surface_unpin_memory(src, srcMem);
+			nami_surface_unpin_memory(dst, dstMem);
 			src->release();
 			dst->release();
 			__atomic_fetch_add(&m2_st.errs, 1, __ATOMIC_RELAXED);
@@ -2014,8 +2007,8 @@ AppleM2ScalerCSCUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 			srcH16 = maxSrcH16;
 		} else {
 			if (srcX16 >= maxSrcW16 || srcY16 >= maxSrcH16) {
-				sweet_surface_unpin_memory(src, srcMem);
-				sweet_surface_unpin_memory(dst, dstMem);
+				nami_surface_unpin_memory(src, srcMem);
+				nami_surface_unpin_memory(dst, dstMem);
 				src->release();
 				dst->release();
 				__atomic_fetch_add(&m2_st.errs, 1, __ATOMIC_RELAXED);
@@ -2036,8 +2029,8 @@ AppleM2ScalerCSCUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 			dstH = dg.h;
 		}
 		if (dstX >= dg.w || dstY >= dg.h) {
-			sweet_surface_unpin_memory(src, srcMem);
-			sweet_surface_unpin_memory(dst, dstMem);
+			nami_surface_unpin_memory(src, srcMem);
+			nami_surface_unpin_memory(dst, dstMem);
 			src->release();
 			dst->release();
 			__atomic_fetch_add(&m2_st.errs, 1, __ATOMIC_RELAXED);
@@ -2061,8 +2054,8 @@ AppleM2ScalerCSCUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 		} else {
 			__atomic_fetch_add(&m2_st.errs, 1, __ATOMIC_RELAXED);
 		}
-		sweet_surface_unpin_memory(src, srcMem);
-		sweet_surface_unpin_memory(dst, dstMem);
+		nami_surface_unpin_memory(src, srcMem);
+		nami_surface_unpin_memory(dst, dstMem);
 
 		if ((sweet_m2_mode & 4) != 0 && __atomic_fetch_add(&m2_st.verbose_cnt, 1, __ATOMIC_RELAXED) < 64u) {
 			char who[16] = { 0 };

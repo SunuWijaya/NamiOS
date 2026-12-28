@@ -138,6 +138,17 @@ public:
     // (redfin ui90) HM_HEAP: bytes [OFFSET, OFFSET + SIZE) of GEM object HANDLE handed out as a buffer of their own
     // (LIVE) or given back. Nothing to the kernel; the fake GPU holds a slab's accesses to its live blocks
     virtual void noteBlock(uint32_t handle, uint64_t offset, uint64_t size, bool live) { (void)handle, (void)offset, (void)size, (void)live; }
+    // (GPU-51 Perf #9) Optional fast WaitFence returning monotonic fault count inline to skip per-CB GetStatus.
+    virtual int waitFenceWithFaults(uint32_t queue, uint32_t fence, const MsmTimespec& timeout,
+                                    uint64_t* faultsOut, bool* hasFaults) {
+        MsmWaitFence w{};
+        w.fence = fence;
+        w.timeout = timeout;
+        w.queueid = queue;
+        if (hasFaults != nullptr) *hasFaults = false;
+        (void)faultsOut;
+        return call(kWaitFence, &w, sizeof(w));
+    }
 };
 
 // HakiosGPU's user client (Darwin only: src/iokit_transport.cpp). nullptr when there is no such service: no gpu=1,
@@ -247,8 +258,9 @@ public:
                uint32_t* fence);
     static constexpr size_t kMaxSubmitCmds = 16;   // NativeAdrenoAbiMaxBuffers
 
-    // until the fence has passed, or TIMEOUT_NS: 0, ETIMEDOUT, or another errno
-    int wait(uint32_t queue, uint32_t fence, int64_t timeoutNs);
+    // until the fence has passed, or TIMEOUT_NS: 0, ETIMEDOUT, or another errno.
+    // (GPU-51) When faultsOut/hasFaults are non-null and the transport supports inline fault status, populates *faultsOut.
+    int wait(uint32_t queue, uint32_t fence, int64_t timeoutNs, uint64_t* faultsOut = nullptr, bool* hasFaults = nullptr);
 
     // until the GPU is done with the buffer (as Metal's -waitUntilCompleted needs for a buffer the CPU reads next)
     int cpuPrep(const Bo& bo, uint32_t op, int64_t timeoutNs);
@@ -346,6 +358,8 @@ private:
     uint32_t queues_ = 0;
     std::atomic<uint64_t> allocated_{0};
     void release(Bo& bo);
+    int submitRuns(uint32_t queue, const Bo& commands, const std::pair<uint32_t, uint32_t>* runs, size_t nRuns,
+                   const std::vector<BoUse>& uses, uint32_t* fence);
     std::unique_ptr<Transport> t_;
     uint64_t id_ = [] { static std::atomic<uint64_t> next{1}; return next.fetch_add(1, std::memory_order_relaxed); }();
     UbwcConfig ubwc_;

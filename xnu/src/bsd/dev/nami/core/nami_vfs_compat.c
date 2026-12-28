@@ -13,28 +13,68 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/namei.h>
+#include <sys/filedesc.h>
+#include <sys/file_internal.h>
+#include <sys/stat.h>
 #include <sys/vnode_internal.h>
 #include <sys/mount_internal.h>
 #include <sys/proc_internal.h>
 #include <sys/kauth.h>
 #include <sys/uio_internal.h>
+#include <sys/mman_private.h>
+#include <sys/sysproto.h>
+#include <sys/fsctl.h>
 #include <sys/xattr.h>
 #include <sys/fcntl.h>
 #include <sys/stdio.h>
+#include <security/audit/audit.h>
+#include <bsm/audit_kevents.h>
+#if CONFIG_MACF
+#include <security/mac.h>
+#include <security/mac_framework.h>
+#endif
 #include <kern/kalloc.h>
 #include <libkern/OSAtomic.h>
 #include <pexpert/pexpert.h>
+#include "nami_vfs_compat.h"
 
 #if CONFIG_PROTECT
 #include <sys/cprotect.h>
 #include <sys/content_protection.h>
 #endif
 
-extern int sweet_renameat_internal(vfs_context_t ctx, int fromfd, user_addr_t from,
-    int tofd, user_addr_t to, enum uio_seg segflg, u_int flags);
+extern bool sweet_dsc_redirect(user_addr_t path, int flags, char *out, size_t outlen);
+extern void sweet_dsc_result(const char *path, int error);
+extern bool sweet_mg_stale(user_addr_t path, int flags);
 
-int sweet_rename_swap(vfs_context_t ctx, int fromfd, user_addr_t from,
-    int tofd, user_addr_t to, u_int flags);
+/*
+ * Returns 0 or positive errno if openat_internal() should finish immediately
+ * with that error; returns -1 to fall through to the normal lookup/open.
+ */
+int
+nami_vfs_openat_compat(vfs_context_t ctx, struct nameidata *ndp,
+    user_addr_t path, int flags, int cmode, struct vnode_attr *vap, int *retval)
+{
+	char alt[160];
+
+	if (sweet_mg_stale(path, flags)) {
+		return ENOENT;
+	}
+	if (sweet_dsc_redirect(path, flags, alt, sizeof(alt))) {
+		NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1,
+		    UIO_SYSSPACE, CAST_USER_ADDR_T(alt), ctx);
+		int error = open1at(ctx, ndp, flags, vap, NULL, NULL, retval,
+		    AT_FDCWD, AUTH_OPEN_NOAUTHFD);
+		sweet_dsc_result(alt, error);
+		if (error == 0) {
+			return 0;
+		}
+		VATTR_INIT(vap);
+		VATTR_SET(vap, va_mode, cmode & ACCESSPERMS);
+	}
+	return -1;
+}
 
 int
 sweet_rename_swap(vfs_context_t ctx, int fromfd, user_addr_t from,
@@ -73,22 +113,22 @@ sweet_rename_swap(vfs_context_t ctx, int fromfd, user_addr_t from,
 
 	u_int ex = flags | RENAME_EXCL;
 	if (error == 0) {
-		error = sweet_renameat_internal(ctx, tofd, CAST_USER_ADDR_T(t),
+		error = renameat_internal(ctx, tofd, CAST_USER_ADDR_T(t),
 		    tofd, CAST_USER_ADDR_T(tmp), UIO_SYSSPACE, ex);
 	}
 	if (error == 0) {
-		error = sweet_renameat_internal(ctx, fromfd, CAST_USER_ADDR_T(f),
+		error = renameat_internal(ctx, fromfd, CAST_USER_ADDR_T(f),
 		    tofd, CAST_USER_ADDR_T(t), UIO_SYSSPACE, ex);
 		if (error != 0) {
-			(void)sweet_renameat_internal(ctx, tofd, CAST_USER_ADDR_T(tmp),
+			(void)renameat_internal(ctx, tofd, CAST_USER_ADDR_T(tmp),
 			    tofd, CAST_USER_ADDR_T(t), UIO_SYSSPACE, ex);
 		} else {
-			error = sweet_renameat_internal(ctx, tofd, CAST_USER_ADDR_T(tmp),
+			error = renameat_internal(ctx, tofd, CAST_USER_ADDR_T(tmp),
 			    fromfd, CAST_USER_ADDR_T(f), UIO_SYSSPACE, ex);
 			if (error != 0) {
-				(void)sweet_renameat_internal(ctx, tofd, CAST_USER_ADDR_T(t),
+				(void)renameat_internal(ctx, tofd, CAST_USER_ADDR_T(t),
 				    fromfd, CAST_USER_ADDR_T(f), UIO_SYSSPACE, ex);
-				(void)sweet_renameat_internal(ctx, tofd, CAST_USER_ADDR_T(tmp),
+				(void)renameat_internal(ctx, tofd, CAST_USER_ADDR_T(tmp),
 				    tofd, CAST_USER_ADDR_T(t), UIO_SYSSPACE, ex);
 			}
 		}
@@ -195,3 +235,226 @@ sweet_cp_emul_setattr_done(struct vnode_attr *vap)
 	VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
 }
 #endif /* CONFIG_PROTECT */
+
+/*
+ * iOS 27 BSD VFS syscalls added on top of xnu-12377.121.6.
+ */
+int
+fchflagsat(__unused proc_t p, struct fchflagsat_args *uap, __unused int32_t *retval)
+{
+	vnode_t vp;
+	vfs_context_t ctx = vfs_context_current();
+	int error, follow;
+	struct nameidata nd;
+	uint32_t wantparent = 0;
+
+	if (uap->flag & ~(AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH | AT_UNIQUE)) {
+		return EINVAL;
+	}
+#if CONFIG_FILE_LEASES
+	wantparent = WANTPARENT;
+#endif
+	AUDIT_ARG(fd, uap->fd);
+	AUDIT_ARG(fflags, uap->flags);
+	follow = (uap->flag & (AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY)) ? NOFOLLOW : FOLLOW;
+	NDINIT(&nd, LOOKUP, OP_SETATTR, follow | AUDITVNPATH1 | wantparent,
+	    UIO_USERSPACE, uap->path, ctx);
+	if (uap->flag & AT_SYMLINK_NOFOLLOW_ANY) {
+		nd.ni_flag |= NAMEI_NOFOLLOW_ANY;
+	}
+	if (uap->flag & AT_RESOLVE_BENEATH) {
+		nd.ni_flag |= NAMEI_RESOLVE_BENEATH;
+	}
+	if (uap->flag & AT_UNIQUE) {
+		nd.ni_flag |= NAMEI_UNIQUE;
+	}
+	error = nameiat(&nd, uap->fd);
+	if (error) {
+		return error;
+	}
+	vp = nd.ni_vp;
+#if CONFIG_FILE_LEASES
+	vnode_breakdirlease(nd.ni_dvp, false, O_WRONLY);
+	vnode_put(nd.ni_dvp);
+#endif
+	nameidone(&nd);
+	return chflags1(vp, uap->flags, ctx);
+}
+
+int
+guarded_ftruncate_np(proc_t p, struct guarded_ftruncate_np_args *uap, int32_t *retval)
+{
+	guardid_t uguard;
+	vnode_t vp = NULLVP;
+	struct fileproc *fp;
+	bool need_vnode_put = false;
+	int error;
+
+	AUDIT_ARG(fd, uap->fd);
+	if ((error = copyin(uap->guard, &uguard, sizeof(uguard))) != 0) {
+		return error;
+	}
+	if ((error = truncate_validate_common(p, uap->length))) {
+		return error;
+	}
+	if ((error = fp_lookup_guarded(p, uap->fd, uguard, &fp, 0))) {
+		return error;
+	}
+
+	switch (FILEGLOB_DTYPE(fp->fp_glob)) {
+	case DTYPE_PSXSHM:
+		error = pshm_truncate(p, fp, uap->fd, uap->length, retval);
+		goto out;
+	case DTYPE_VNODE:
+		break;
+	default:
+		error = EINVAL;
+		goto out;
+	}
+
+	vp = (vnode_t)fp_get_data(fp);
+
+	if ((fp->fp_glob->fg_flag & FWRITE) == 0) {
+		AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
+		error = EINVAL;
+		goto out;
+	}
+
+	if ((error = vnode_getwithref(vp)) != 0) {
+		goto out;
+	}
+	need_vnode_put = true;
+
+	if (vnode_islnk(vp)) {
+		error = EINVAL;
+		goto out;
+	}
+
+	if (vnode_isappendonly(vp)) {
+		error = EPERM;
+		goto out;
+	}
+
+	AUDIT_ARG(vnpath, vp, ARG_VNODE1);
+
+	error = truncate_internal(vp, uap->length, fp->fp_glob->fg_cred,
+	    vfs_context_current(), false);
+	if (!error) {
+		fp->fp_glob->fg_flag |= FWASWRITTEN;
+	}
+
+out:
+	if (vp && need_vnode_put) {
+		vnode_put(vp);
+	}
+
+	file_drop(uap->fd);
+	return error;
+}
+
+int
+getumask(proc_t p, __unused struct getumask_args *uap, int32_t *retval)
+{
+	proc_fdlock(p);
+	*retval = p->p_fd.fd_cmask;
+	proc_fdunlock(p);
+	return 0;
+}
+
+int
+fsctlat(proc_t p, struct fsctlat_args *uap, __unused int32_t *retval)
+{
+	int error;
+	struct nameidata nd;
+	unsigned int nameiflags;
+	vnode_t vp = NULL;
+	vfs_context_t ctx = vfs_context_current();
+
+	AUDIT_ARG(cmd, (int)uap->cmd);
+	AUDIT_ARG(value32, uap->options);
+	nameiflags = 0;
+	if (uap->cmd == FSIOC_FD_ONLY_OPEN_ONCE) {
+		return EINVAL;
+	}
+	if ((uap->options & (FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY)) == 0) {
+		nameiflags |= FOLLOW;
+	}
+	if (uap->cmd == FSIOC_FIRMLINK_CTL) {
+		nameiflags |= (CN_FIRMLINK_NOFOLLOW | NOCACHE);
+	}
+	NDINIT(&nd, LOOKUP, OP_FSCTL, nameiflags | AUDITVNPATH1,
+	    UIO_USERSPACE, uap->path, ctx);
+	if (uap->options & FSOPT_NOFOLLOW_ANY) {
+		nd.ni_flag |= NAMEI_NOFOLLOW_ANY;
+	}
+	if (uap->options & FSOPT_UNIQUE) {
+		nd.ni_flag |= NAMEI_UNIQUE;
+	}
+
+	if ((error = nameiat(&nd, uap->fd))) {
+		goto done;
+	}
+	vp = nd.ni_vp;
+	nameidone(&nd);
+
+#if CONFIG_MACF
+	error = mac_mount_check_fsctl(ctx, vnode_mount(vp), uap->cmd);
+	if (error) {
+		goto done;
+	}
+#endif
+
+	error = fsctl_internal(p, &vp, uap->cmd, (user_addr_t)uap->data, uap->options, ctx);
+
+done:
+	if (vp) {
+		vnode_put(vp);
+	}
+	return error;
+}
+
+/*
+ * Kernel-internal VFS helpers exported to NamiOS core and drop-in kexts
+ * (NAMI_KPI_ABI_VERSION = 1: preserve exact sweet_vfs_* symbol names).
+ */
+int sweet_vfs_mkdir(const char *path, int mode);
+int sweet_vfs_symlink(const char *target, const char *link);
+int sweet_vfs_unlink(const char *path);
+int sweet_vfs_rename(const char *from, const char *to);
+int sweet_vfs_rmdir(const char *path);
+
+int
+sweet_vfs_mkdir(const char *path, int mode)
+{
+	struct vnode_attr va;
+	VATTR_INIT(&va);
+	VATTR_SET(&va, va_mode, (mode & ACCESSPERMS) & ~0);
+	return mkdir1at(vfs_context_kernel(), CAST_USER_ADDR_T(path), &va, AT_FDCWD, UIO_SYSSPACE);
+}
+
+int
+sweet_vfs_symlink(const char *target, const char *link)
+{
+	return symlinkat_internal(vfs_context_kernel(), CAST_USER_ADDR_T(target), AT_FDCWD,
+	           CAST_USER_ADDR_T(link), UIO_SYSSPACE);
+}
+
+int
+sweet_vfs_unlink(const char *path)
+{
+	return unlink1(vfs_context_kernel(), NULLVP, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
+}
+
+int
+sweet_vfs_rename(const char *from, const char *to)
+{
+	return renameat_internal(vfs_context_kernel(), AT_FDCWD, CAST_USER_ADDR_T(from),
+	           AT_FDCWD, CAST_USER_ADDR_T(to), UIO_SYSSPACE, RENAME_NOFOLLOW_ANY);
+}
+
+int
+sweet_vfs_rmdir(const char *path)
+{
+	return rmdirat_internal(vfs_context_kernel(), AT_FDCWD, CAST_USER_ADDR_T(path),
+	           UIO_SYSSPACE, 0);
+}

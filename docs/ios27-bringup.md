@@ -43,9 +43,9 @@
      advertise `MTLGPUFamilyApple4+` tile shading so CoreAnimation uses render-pass blurs instead of `air.imageblock`.
 
 4. **IOKit & Daemon Updates:**
-   - `SweetFramebuffer.cpp`: `SwapEnd` struct `0x830` (`+0x88` shift on iOS 27.3 `24C69`, vs `+0x48` on Darwin 26 `0x6e0`).
-   - `SweetSurface.cpp`: state page `+0x18` use-count atomics (`u32[2]`).
-   - `SweetACM` / `SweetKeyStore`: AES-256-GCM / HKDF-SHA256 unwrap for `ACMEncryptDataEx` mode 2.
+   - `NamiFramebuffer.cpp`: `SwapEnd` struct `0x830` (`+0x88` shift on iOS 27.3 `24C69`, vs `+0x48` on Darwin 26 `0x6e0`).
+   - `NamiSurface.cpp`: state page `+0x18` use-count atomics (`u32[2]`).
+   - `NamiACM` / `NamiKeyStore`: AES-256-GCM / HKDF-SHA256 unwrap for `ACMEncryptDataEx` mode 2.
    - `redwood_apple80211`: 5528 B scan / 656 B assoc (`u32` auth pair) / 540 B `ASSOC_DONE`.
    - `mediaserverd` is split into `audiomxd`, `cameracaptured`, `mediaplaybackd`, `applecamerad`.
    - On HFS+ root, move `/private/var/staged_system_apps/*.app` into `/Applications` (or use in-kernel APFS for `/private/var`).

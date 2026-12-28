@@ -72,14 +72,18 @@ void ubwcLog(const std::string& line);
 enum class PixelFormat : uint32_t {
     kA8Unorm = 1,
     kB5G6R5Unorm = 40,     // packed in 16 bits, named from the low bits as Gallium names them: B in 0..4, R in 11..15
+    kA1BGR5Unorm = 41,     // (GPU-53) A in 0, B 1..5, G 6..10, R 11..15 (Gallium A1B5G5R5_UNORM)
+    kABGR4Unorm = 42,      // (GPU-53) A in 0..3, B 4..7, G 8..11, R 12..15 (Gallium A4B4G4R4_UNORM)
     kBGR5A1Unorm = 43,     // B in 0..4, G 5..9, R 10..14, A 15 (CoreAnimation backs some layers with it)
     kR8Unorm = 10,
+    kR8UnormSrgb = 11,     // (GPU-53)
     // the integer and signed-normalised colour formats, one to four channels: each one FMT6 to the TP, the RB and the
     // storage path alike (fd6_format_table.c's VTC rows), WZYX; an integer one is read as texture2d<uint> or <int>
     kR8Snorm = 12,
     kR8Uint = 13,
     kR8Sint = 14,
     kR16Snorm = 22,
+    kRG8UnormSrgb = 31,    // (GPU-53)
     kRG8Snorm = 32,
     kRG8Uint = 33,
     kRG8Sint = 34,
@@ -113,10 +117,27 @@ enum class PixelFormat : uint32_t {
     kRG32Float = 105,
     kRGBA16Float = 115,
     kRG11B10Float = 92,
+    kRGB9E5Float = 93,     // (GPU-53) shared-exponent HDR float, sampled only (FMT6_9_9_9_E5_FLOAT)
     kRGB10A2Unorm = 90,    // red in the low 10 bits, alpha in the top 2 (Gallium's R10G10B10A2_UNORM)
-    kBGR10A2Unorm = 94,    // blue in the low 10 bits (B10G10R10A2_UNORM): the same layout, the swap WXYZ    // three unsigned floats packed in 32 bits, red in the low 11 (Gallium's R11G11B10_FLOAT): an HDR target
+    kRGB10A2Uint = 91,     // (GPU-53) red in the low 10 bits, alpha in the top 2 (FMT6_10_10_10_2_UINT)
+    kBGR10A2Unorm = 94,    // blue in the low 10 bits (B10G10R10A2_UNORM): the same layout, the swap WXYZ
     kRGBA32Uint = 123,
     kRGBA32Float = 125,
+    // (GPU-53) BC1-BC7 block-compressed formats (4x4 blocks, 8 or 16 bytes/block, HW-native on A620 TP)
+    kBC1_RGBA = 130,
+    kBC1_RGBA_sRGB = 131,
+    kBC2_RGBA = 132,
+    kBC2_RGBA_sRGB = 133,
+    kBC3_RGBA = 134,
+    kBC3_RGBA_sRGB = 135,
+    kBC4_RUnorm = 140,
+    kBC4_RSnorm = 141,
+    kBC5_RGUnorm = 142,
+    kBC5_RGSnorm = 143,
+    kBC6H_RGBFloat = 150,
+    kBC6H_RGBUfloat = 151,
+    kBC7_RGBAUnorm = 152,
+    kBC7_RGBAUnorm_sRGB = 153,
     kDepth16Unorm = 250,   // (redfin hm-int4) a depth attachment as Depth32Float is, 2 bytes a pixel: Z16 (DEPTH6_16, FMT6_16_UNORM)
     kDepth32Float = 252,   // a depth attachment only: tiled (TILE6_3), since the hardware has no linear depth buffer
     kStencil8 = 253,       // (GPU-44) a stencil attachment of its own: the S8 plane as a texture (FMT6_8_UINT, TILE6_3)
@@ -206,8 +227,19 @@ enum class PixelFormat : uint32_t {
     kASTC_12x12_HDR = 236,
 };
 
-// MTLTextureType (MTLTexture.h). Only k2D is served; the others are named here so a refusal can name them back.
-enum class TextureType : uint32_t { k1D = 0, k1DArray = 1, k2D = 2, k2DArray = 3, k2DMultisample = 4, kCube = 5, kCubeArray = 6, k3D = 7 };
+// MTLTextureType (MTLTexture.h).
+enum class TextureType : uint32_t {
+    k1D = 0,
+    k1DArray = 1,
+    k2D = 2,
+    k2DArray = 3,
+    k2DMultisample = 4,
+    kCube = 5,
+    kCubeArray = 6,
+    k3D = 7,
+    k2DMultisampleArray = 8,
+    kTextureBuffer = 9,
+};
 
 // MTLTextureUsage bits
 constexpr uint32_t kTextureUsageRead = 1;
@@ -238,6 +270,11 @@ struct FormatInfo {
     uint32_t pvrtcBpp = 0;
     // (redfin hmv2) an extended-range format: 1 BGR10_XR, 2 its _sRGB twin, 3 BGRA10_XR, 4 its _sRGB twin; 0 for the rest
     uint8_t xr = 0;
+    // (GPU-53) true for TP-only uncompressed formats (RGB9E5Float: sampled only, not RB or image store)
+    bool sampledOnly = false;
+    // (GPU-53) RB/2D destination swap when it differs from linear TP swap (A1BGR5Unorm: TP WXYZ, RB XYZW)
+    bool hasRbSwap = false;
+    a6xx::a3xx_color_swap rbSwap = a6xx::WZYX;
 };
 // HM_XR (redfin hmv2): 0 the extended-range formats refused, 1 (default) decoded into a copy for each draw, 2 sampled raw
 int xrMode();

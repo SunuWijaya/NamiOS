@@ -74,3 +74,29 @@ Evidence: SYS-04 27 Dec 2026 21:31: kexts for f647d4ac failed on NAMI_PA_CAM_CSI
 ### L18 · 2026-12-27 21:37 · SYS-04/claude · r27-tel08-1 (44737499) · observed
 pa27 kexts prelinks every kext and says VERIFIED even when a driver defines a sysctl that core/ already has: each kext has its own symbol scope, so nothing compares nami.* names across base kernel and kexts. The full-driver build (build.sh xnu REF without NAMI_NO_DRIVERS) links everything together and stops with 'duplicate symbol _sysctl__nami_<node>_<leaf>'. So after adding a nami.* switch to a driver, run the full-driver build before booting a kext image, and look in core/nami_flags.c first: it already holds the switches userland libraries read (camera, Venus, audio).
 Evidence: SYS-04 27 Dec 2026: 247cf077 passed pa27 kexts 17/17 VERIFIED with nami.cam.ife in both nami_flags.c and qcom/nami_ife.c; the full build of the same commit failed in LD kernel.development.nami
+
+### L19 · 2026-12-28 01:18 · SYS-42/antigravity · r27-sys40-1 (517243E1) · observed
+Headers placed in xnu/src/osfmk/arm64/ are not visible to pexpert/arm/*.c compilation units unless explicitly added to EXPORT_MD_LIST in xnu/src/osfmk/arm64/Makefile, because pexpert compiles against staged EXPORT_MD_DIR headers rather than raw osfmk source directories; omitting an entry fails pexpert/arm/{pe_fiq,pe_serial}.o with fatal error: 'arm64/<name>.h' file not found even when osfmk/platform/nami/*.c compiles cleanly.
+Evidence: task/SYS-42 builds/xnu/task_SYS-42-5bec109695-nodrivers/errors.txt vs clean build task_SYS-42-8d26df2429-nodrivers after adding nami_fbcon.h and nami_gic_spi.h to xnu/src/osfmk/arm64/Makefile EXPORT_MD_LIST
+
+### L20 · 2026-12-28 03:58 · SYS-43/antigravity · r27-sys43-1 (1A315FFA) · observed
+Under XNU_KERNEL_PRIVATE=1 (used by monolithic XNU and in-tree kexts), vm_kern_xnu.h redirects kmem_alloc/kmem_free to unexported *_guard helpers, while Apple's xnu/src/config/Unsupported.exports exports _kmem_alloc:_kmem_alloc_external and _kmem_free:_kmem_free_external directly in kernel.development.nami; calling kmem_alloc_external/kmem_free_external avoids custom nami_kpi_kmem_* shims.
+Evidence: SYS-43 (f5b47471): all 17 kexts + NAMI_NO_DRIVERS=1 + full xnu-slot-0 build and prelink cleanly with 0 kpi violations in layer-audit.py
+
+### L21 · 2026-12-28 10:31 · SYS-47/claude · r27-ins03-1 (5F3F5777) · observed
+nami-kext-sdk (tools/mk-nami-kext.py --export-sdk, shipped in releases) holds only the headers of bsd/dev/nami/core, nami_board*.h and kpi-exports.txt. mk-nami-kext.py --sdk DIR then compiles with -nostdinc and only those folders, so every kext stops at the first system header ('stdbool.h' file not found): the SDK alone cannot build a kext. Kernel.framework headers come only from a local kernel build (~/redfin27-build/work/xnu-sdk), which is the default when --sdk is left out.
+Evidence: main d7bcd086: --sdk on an exported SDK fails for tools/tests/sample_kext/nami_sample_kext.c; without --sdk a panel kext compiles and nami-kext-link.py check passes; include_flags_for_tree() in tools/mk-nami-kext.py
+- CONTRADICTED 2026-12-28 10:52 by SYS-48/claude on r27-ins03-1 (5F3F5777): since SYS-48 the exported SDK holds XNU's Kernel.framework headers and compiles kexts alone; SDKs in releases up to v27.3-alpha3 still do not
+
+### L22 · 2026-12-28 10:31 · SYS-47/claude · r27-ins03-1 (5F3F5777) · observed
+make -C metal test without MESA=1 does not link: metal/tests/compiler_test.cpp calls comp::cacheSealed, which metal/core/compiler_cache.cpp defines only under HAKIOS_METAL_MESA. metal/build.sh runs that suite with MESA=1, so the metal-mesa target does not show it. The transport suites (make -C metal/transport/tests all) do not need Mesa.
+Evidence: main d7bcd086: undefined reference to hakios::metal::comp::cacheSealed at compiler_test.cpp:2052; transport_test 23 tests and e2e 262 tests with 0 failed checks
+- CONTRADICTED 2026-12-28 10:52 by SYS-48/claude on r27-ins03-1 (5F3F5777): since SYS-48 cacheSealed is defined outside the HAKIOS_METAL_MESA guard; make -C metal test links and passes (530 tests)
+
+### L23 · 2026-12-28 10:52 · SYS-48/claude · r27-ins03-1 (5F3F5777) · observed
+The XNU headers a kernel build installs in work/xnu-sdk are not all redistributable, so the kext SDK takes only Kernel.framework from there: usr/include/TargetConditionals.h is copied from Apple's macOS SDK (xnu.sh step_xnu-sdk), and EXTERNAL_HEADERS/corecrypto is under Apple's Internal Use License. A kext needs neither: Kernel.framework, the top level of EXTERNAL_HEADERS and an own TargetConditionals.h compile C and IOKit C++ kexts byte-identically; only headers that include corecrypto (libkern/crypto/*, sys/cprotect.h) are lost.
+Evidence: SYS-48 537228d6: test_unpacked_sdk_builds_the_same_kext_on_its_own; per-header clang comparison of 1144 headers, 975 compile with both, 18 only with xnu-sdk
+
+### L24 · 2026-12-28 11:03 · SYS-48/claude · r27-ins03-1 (5F3F5777) · observed
+mk-release.py / pack-oss take NamiMetal.bundle and the phone tools from the builds that state/redfin.toml records as installed on the phone, not the newest ones, so a stale record silently ships old binaries. Before a release, compare NamiMetal's sha256 with the current metal-mesa build, or pass --pf27 a folder that holds only the wanted builds (then the packer falls back to the newest match in builds/{shim,hmetal-mesa,ios27-userland}).
+Evidence: v27.3-alpha3's NamiMetal a968245c = builds/metal-mesa/4703684602 (GPU-47), although GPU-51 and GPU-53 were merged; discover_local_oss_sources() in installer/oss_pack.py

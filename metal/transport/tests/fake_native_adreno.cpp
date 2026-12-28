@@ -53,6 +53,7 @@ std::recursive_mutex gLock;
 bool gFlagsAccepted = false;   // (redfin hm-int5) setSubmitFlagsAccepted
 bool gKcoh = false;            // (redfin xnu 1314) setKernelCoherent
 bool gKcohLockSkipsWhileBusy = false;   // (GPU-48 B7) simulate nami.gpu.surf_coh=1 skip-while-busy
+bool gFastAbi = true;                   // (GPU-51 Perf #9) advertise BoAllocMap + WaitFence inline status
 // one service per installed FakeGpu (tests make several rigs at once); the newest is what IOServiceOpen opens, and a
 // connection is the service's index + 0x4147 << 8
 std::vector<std::unique_ptr<Service>> gServices;
@@ -123,7 +124,8 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         rp->abi_version = NativeAdrenoAbiVersion;
         rp->input_bits = 39;
         rp->output_bits = 36;
-        rp->flags = NativeAdrenoParamsHostImport;
+        rp->flags = NativeAdrenoParamsHostImport |
+                    (gFastAbi ? (NativeAdrenoParamsWaitFenceStatus | NativeAdrenoParamsBoAllocMap) : 0u);
         rp->max_bo_bytes = 1ull << NativeAdrenoAbiMaxBoBytesShift;
         return kIOReturnSuccess;
     }
@@ -163,6 +165,36 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         s.bos[h] = Bo{n.handle, rq->bytes};
         s.counts.allocs++;
         rp->handle = h;
+        return kIOReturnSuccess;
+    }
+    case NativeAdrenoMethodBoAllocMap: {
+        if (!gFastAbi) { s.counts.unsupported++; return kIOReturnUnsupported; }
+        IN(NativeAdrenoAbiBoAllocMap);
+        OUT(NativeAdrenoAbiBoAllocMapReply);
+        if (rq->bytes == 0 || (rq->bytes & 4095) || rq->bytes > (1ull << NativeAdrenoAbiMaxBoBytesShift) || rq->align_log2 < 12 ||
+            rq->align_log2 > 24 || rq->contiguous > 1 || !(rq->permissions & 1) || (rq->permissions & ~3u) || (rq->iova & 4095) ||
+            rq->reserved || rq->writeback > 1 || (rq->shareability != 2 && rq->shareability != 3) ||
+            rq->iova < kWinBase || rq->bytes > kWinSize || rq->iova - kWinBase > kWinSize - rq->bytes) {
+            return kIOReturnBadArgument;
+        }
+        MsmGemNew n{rq->bytes, 0, 0};
+        if (int e = gpu.call(kGemNew, &n, sizeof(n))) return kr(e);
+        if (!gpu.placeAt(n.handle, rq->iova)) {
+            DrmGemClose c{n.handle, 0};
+            gpu.call(kGemClose, &c, sizeof(c));
+            return kIOReturnNoResources;
+        }
+        const uint64_t h = s.nextHandle++;
+        Bo bo{n.handle, rq->bytes};
+        bo.iova = rq->iova;
+        bo.permissions = rq->permissions;
+        s.bos[h] = bo;
+        s.counts.allocMaps++;
+        s.counts.lastMapPermissions = rq->permissions;
+        rp->handle = h;
+        rp->iova = rq->iova;
+        rp->cpu_token = uint32_t(h);
+        rp->cpu_bytes = rq->bytes;
         return kIOReturnSuccess;
     }
     case NativeAdrenoMethodBoImport: {
@@ -319,6 +351,15 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
         gLock.unlock();
         const int e = gpu.call(kWaitFence, &w, sizeof(w));
         gLock.lock();
+        if (e == 0 && gFastAbi && out != nullptr && outSize != nullptr && *outSize >= sizeof(NativeAdrenoAbiWaitFenceReply)) {
+            MsmParam p{};
+            p.param = kParamFaults;
+            gpu.call(kGetParam, &p, sizeof(p));
+            auto* wr = static_cast<NativeAdrenoAbiWaitFenceReply*>(out);
+            wr->faults = p.value;
+            wr->suspends = 0;
+            *outSize = sizeof(NativeAdrenoAbiWaitFenceReply);
+        }
         return kr(e);
     }
     case NativeAdrenoMethodGetTimestamp: {
@@ -328,6 +369,7 @@ IOReturn method(Service& s, uint32_t m, const void* in, size_t inSize, void* out
     }
     case NativeAdrenoMethodGetStatus: {
         OUT(NativeAdrenoAbiStatus);
+        s.counts.statusCalls++;
         MsmParam p{};
         p.param = kParamFaults;
         gpu.call(kGetParam, &p, sizeof(p));
@@ -389,6 +431,7 @@ uint8_t* addSurface(uint32_t id, uint32_t width, uint32_t height, uint32_t rowBy
 void setSubmitFlagsAccepted(bool on) { gFlagsAccepted = on; }
 void setKernelCoherent(bool on) { gKcoh = on; }
 void setKcohLockSkipsWhileBusy(bool on) { gKcohLockSkipsWhileBusy = on; }
+void setFastAbi(bool on) { gFastAbi = on; }
 
 void setSurfaceSeed(uint32_t id, uint32_t seed) {
     std::lock_guard<std::recursive_mutex> g(gLock);

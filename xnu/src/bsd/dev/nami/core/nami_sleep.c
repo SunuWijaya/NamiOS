@@ -14,6 +14,7 @@
 
 static const struct nami_power_supply_ops *_Atomic nami_ps_ops;
 static const struct nami_wake_keys_ops *_Atomic nami_wk_ops;
+static const struct nami_broadcast_timer_ops *_Atomic nami_bc_tmr_ops;
 static const struct nami_syssleep_ops *nami_slp_drivers[NAMI_SLEEP_MAX_DRIVERS];
 static unsigned _Atomic nami_slp_count;
 
@@ -50,6 +51,22 @@ nami_sleep_register_driver(const struct nami_syssleep_ops *ops)
 	nami_slp_drivers[n] = ops;
 	os_atomic_store(&nami_slp_count, n + 1, release);
 	return 0;
+}
+
+int
+nami_broadcast_timer_register(const struct nami_broadcast_timer_ops *ops)
+{
+	if (!NAMI_ABI_CHECK("nami_broadcast_timer_ops", ops, NAMI_BROADCAST_TIMER_OPS_ABI_VERSION)) {
+		return EINVAL;
+	}
+	os_atomic_store(&nami_bc_tmr_ops, ops, release);
+	return 0;
+}
+
+const struct nami_broadcast_timer_ops *
+nami_broadcast_timer_get(void)
+{
+	return os_atomic_load(&nami_bc_tmr_ops, acquire);
 }
 
 int

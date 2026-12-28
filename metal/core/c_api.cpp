@@ -21,7 +21,7 @@ namespace {
 // go on its own thread detaches it instead of joining itself.
 std::atomic<uint64_t> gDeferBusyNs{0}, gDeferJobs{0}, gDeferWaits{0}, gDeferWaitNs{0}, gDeferPosts{0}, gDeferMaxDepth{0};
 int64_t deferNowNs() {
-    return int64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    return int64_t(hakios::metal::prof::now());
 }
 // the scheduling a posting thread runs with, for the deferred thread to take
 struct Sched {
@@ -2554,6 +2554,26 @@ int hakios_metal_cb_gpu_times(hakios_metal_cb* cb, int64_t* start_ns, int64_t* e
     *start_ns = s - cb->cb->committedNs();
     *end_ns = e - cb->cb->committedNs();
     return 0;
+}
+
+void hakios_metal_cb_set_gpu_stamps(hakios_metal_cb* cb, int on) {
+    if (cb == nullptr) return;
+    if (deferring(cb)) {
+        markPosted(cb);
+        cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setWantGpuStamps(on != 0); });
+        return;
+    }
+    cb->cb->setWantGpuStamps(on != 0);
+}
+
+void hakios_metal_cb_compute_barrier(hakios_metal_cb* cb) {
+    if (cb == nullptr) return;
+    if (deferring(cb)) {
+        markPosted(cb);
+        cb->deferrer->post(cb->pending, [cb] { cb->cb->computeBarrier(); });
+        return;
+    }
+    cb->cb->computeBarrier();
 }
 
 // (GPU-10) Zero-idle-cost binary per-call frame capture C API hooks

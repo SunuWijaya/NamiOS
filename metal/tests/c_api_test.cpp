@@ -243,10 +243,10 @@ TEST(c_api_texture_replace_and_read_convert_the_stride) {
     hakios_metal_texture_free(t);
     CHECK(hakios_metal_texture_new(d, 6, 70, 4, 4, 1) == nullptr);   // a cube array of one face
     CHECK(strstr(hakios_metal_error(), "a cube array of 4 x 4 with 1 faces: square faces, 6 a cube") != nullptr);
-    CHECK(hakios_metal_texture_new(d, 8, 70, 4, 4, 1) == nullptr);   // past MTLTextureType
-    CHECK(strstr(hakios_metal_error(), "MTLTextureType is 0 to 7") != nullptr);
-    CHECK(hakios_metal_texture_new(d, 2, 93, 4, 4, 1) == nullptr);   // RGB9E5Float
-    CHECK(strstr(hakios_metal_error(), "pixel format 93: not one of the formats served") != nullptr);
+    CHECK(hakios_metal_texture_new(d, 10, 70, 4, 4, 1) == nullptr);   // past MTLTextureType
+    CHECK(strstr(hakios_metal_error(), "MTLTextureType is 0 to 9") != nullptr);
+    CHECK(hakios_metal_texture_new(d, 2, 999, 4, 4, 1) == nullptr);   // unknown format
+    CHECK(strstr(hakios_metal_error(), "pixel format 999: not one of the formats served") != nullptr);
     CHECK(hakios_metal_texture_new(d, 2, 70, 0, 4, 1) == nullptr);
     CHECK(strstr(hakios_metal_error(), "each side is 1 to 32767") != nullptr);
     // the sampler: Metal's defaults encode to Gallium's words; a mode not served is NULL with the reason
@@ -1487,5 +1487,46 @@ TEST(gpu49_b26_b27_volatile_indirect_lazy_resid_and_usermem_addr) {
     hakios_metal_buffer_free(b1);
 
     hakios_metal_queue_free(q);
+    hakios_metal_close(d);
+}
+
+// (GPU-53) C API coverage for BC1-BC7 format blocks, multisample array textures, texture buffers, and IOSurface buffers.
+TEST(gpu53_c_api_bc_msaa_array_texbuf_and_iosurface_buffer) {
+    hakios_metal_device* d = hakios_metal_open_fake();
+    CHECK(d != nullptr);
+    unsigned bw = 0, bh = 0, bb = 0;
+    CHECK_EQ(hakios_metal_format_block(130, &bw, &bh, &bb), 1);   // BC1_RGBA
+    CHECK(bw == 4 && bh == 4 && bb == 8);
+    CHECK_EQ(hakios_metal_format_block(152, &bw, &bh, &bb), 1);   // BC7_RGBAUnorm
+    CHECK(bw == 4 && bh == 4 && bb == 16);
+    CHECK_EQ(hakios_metal_format_block(93, &bw, &bh, &bb), 1);    // RGB9E5Float
+    CHECK(bw == 1 && bh == 1 && bb == 4);
+
+    hakios_metal_texture* msArr = hakios_metal_texture_new_multisample_array(d, 70, 32, 16, 3, 4, 5);
+    CHECK(msArr != nullptr);
+    if (msArr != nullptr) {
+        CHECK_EQ(hakios_metal_texture_type(msArr), 8u);
+        CHECK_EQ(hakios_metal_texture_samples(msArr), 4u);
+        CHECK_EQ(hakios_metal_texture_depth(msArr), 3u);
+        hakios_metal_texture_free(msArr);
+    }
+
+    hakios_metal_buffer* backing = hakios_metal_buffer_new(d, 65536);
+    CHECK(backing != nullptr);
+    if (backing != nullptr) {
+        hakios_metal_texture* tb = hakios_metal_texture_new_buffer(backing, 9, 125 /* RGBA32Float */, 1024, 1, 3, 0, 1024 * 16);
+        CHECK(tb != nullptr);
+        if (tb != nullptr) {
+            CHECK_EQ(hakios_metal_texture_type(tb), 9u);
+            CHECK_EQ(hakios_metal_texture_width(tb), 1024u);
+            hakios_metal_texture_free(tb);
+        }
+        hakios_metal_buffer_free(backing);
+    }
+
+    // Unknown IOSurface ID fails cleanly (no crash, error message populated).
+    CHECK(hakios_metal_buffer_new_iosurface(d, 999999) == nullptr);
+    CHECK(hakios_metal_error()[0] != '\0');
+
     hakios_metal_close(d);
 }

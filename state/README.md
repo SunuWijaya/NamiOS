@@ -9,7 +9,7 @@ phone and fixes the difference. The phone is not the source of truth any more; t
 
 | request | what it does |
 | --- | --- |
-| `state diff` | one dump of the phone (`phone/tools/sweetstate.sh` over ssh) against the manifest. Last line `state diff: no drift (...)` or `state diff: DRIFT n item(s): ...`. `retired` and `temp` lines are information, not drift |
+| `state diff` | one dump of the phone (`tools/agent/namistate.sh` over ssh) against the manifest. Last line `state diff: no drift (...)` or `state diff: DRIFT n item(s): ...`. `retired` and `temp` lines are information, not drift |
 | `state apply --dry-run` / `state apply` | installs exactly the drifted files/bundles/flags from their `source`, sets drifted sysctls, restarts only the processes those entries name, re-dumps and verifies. Never reboots, never flashes, refuses paths outside `[managed].roots` and anything under `[managed].firmware`. Overwritten files of unknown provenance are first copied to `PF/state/attic/` |
 | `state apply --retire` | also moves the retired paths that are still there into `/var/local/scratch/retired-DATE/` (ask the user first: on 2026-11-14 that was 622 paths, about 1.2 GB of old copies) |
 | `state apply --only-new` | only paths that do not exist yet; nothing overwritten, nothing restarted |
@@ -40,10 +40,10 @@ on the command line: a task tests its own with `git:task/<ID>:state/redfin.toml`
   modem EFS), `volatile` (listed but never compared: logs, status files), `stock` (Apple's own), `firmware`
   (read-only for apply), `secret` (hash only, content never leaves the phone), `nohash` (dump speed).
 - `[sysctl]` NAME = value: boot overrides. state.py writes `/var/local/sweet-sysctl.conf` from it;
-  `phone/boot/sweet-early.sh` (launchd job `org.iosonpixel.sweetearly`, RunAtLoad, root, Nice -20) applies it
-  first thing, writes one console/kernel-log line per value plus whether CommCenter/mediaserverd were already
+  `/var/local/bin/sweet-early.sh` on the phone (launchd job `org.iosonpixel.sweetearly`, RunAtLoad, root, Nice -20; its source is
+  not in this repository) applies it first thing, writes one console/kernel-log line per value plus whether CommCenter/mediaserverd were already
   running, and empties `/var/local/scratch`. Empty since KMV-08: the baseline values are kernel defaults
-  (`[sysctl_expect]`), so nothing races CommCenter, mediaserverd or the GPU at boot. Sources: `phone/boot/`.
+  (`[sysctl_expect]`), so nothing races CommCenter, mediaserverd or the GPU at boot.
 - `[sysctl_expect]` running values that are checked but not written to the conf (defaults, boot-arg results).
 - `[[process]]` name (+ `restart` command; default `psx -k NAME`, launchd restarts the job).
 - `[[file]]`, `[[bundle]]` path, `source` (PF-relative: `builds/<target>/<ref>-<sha10>/...`, `agent/stage/...`,

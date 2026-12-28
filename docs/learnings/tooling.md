@@ -355,3 +355,31 @@ Evidence: r27-sys36-1 SSH check: 'toybox dd' returned exit 127, while 'dd if=/de
 ### L87 · 2026-12-28 00:34 · SYS-07/antigravity · r27-sys07-4 (2699075C) · observed
 pa27 mkimage NAME KERNEL_DIR defaults its 3rd argument (BASE) to pa27 flashed. When pa27 flashed predates the FDT-handover shim (e.g. r27-pwr27-userdata from 12-27 19:24), repacking a newer kernel without an explicit BASE inherits the old shim with no ABL FDT: nami_wlan fails ('no WCN399x regulators found in FDT') and SpringBoard segfaults 3x triggering a userspace reboot that kills dropbear. Always pass a post-SYS-34 base such as r27-tel08-1 (or update pa27 flashed) when running pa27 mkimage.
 Evidence: r27-sys07-3 (same kernel 97316238 on default base r27-pwr27-userdata) hit WLAN FDT failure + SpringBoard signal 11 + userspace reboot; r27-sys07-4 (identical kernel 97316238 on base r27-tel08-1) booted clean with 5 WCN399x rails on (fdt), BT UP, SpringBoard normal, 0 panics/CRASH
+
+### L88 · 2026-12-28 00:58 · SYS-41/antigravity · r27-sys40-1 (2699075C) · observed
+tools/mkpayload.py previously relied on host 'nm' for _sweet_log_ring/_sweet_log_total, which failed on Linux and forced mkimage.py and installer/builder.py to inject no-op nm stubs (leaving ramlog VAs 0 and disabling early-boot RAM log rescue). Parsing the 64-bit Mach-O LC_SYMTAB directly in pure Python resolves both symbols deterministically on Linux and macOS (and falls back to _nami_log_{ring,total}), arming shim/ramlog.c on every image.
+Evidence: tools/tests/test_mkpayload_ramlog.py (4/4 OK) and real task_SYS-07-bfb84fe864 kernel: ring=0xfffffe0007efee98, total=0xfffffe0007efee90 matching KLOG_PA.txt
+
+### L89 · 2026-12-28 00:58 · SYS-41/antigravity · r27-sys40-1 (2699075C) · observed
+AOSP mkbootimg.py with --header_version 2 (used by Pixel 4 flame / Pixel 4a sunfish and other SM8150/SM7150 devices) strictly requires --dtb FILE ('ValueError: DTB image must not be empty') and --pagesize 4096, unlike header_version 3 devices (redfin/bramble). installer/builder.py build_boot_image() accepts --dtb and refuses header_version 2 builds cleanly when no DTB is provided.
+Evidence: installer/tests/test_installer.py::test_sys41_bringup_build_end_to_end_zero_proprietary_files[flame-67108864] (70/70 pytest OK)
+
+### L90 · 2026-12-28 03:03 · INS-03/antigravity · r27-sys40-8 (F8C188F9) · observed
+installer/catalog.py build_cmdline('userdata', enable_touchid=True) on redfin reaches 587 bytes with sweetrebootfb=0 (4 bytes under the 591-byte boot-args cap enforced at installer/builder.py:628), so adding another flag to devices/redfin/device.toml [boot.defaults] without trimming or switching to minimal=True will exceed the limit; also running phone/namictl/build.sh directly on Linux/WSL2 with only ~/redfin27-build/toolchain requires LB_TC=$HOME/redfin27-build/toolchain TC=$HOME/redfin27-build/toolchain PATH=$HOME/redfin27-build/toolchain/lb-bin:$HOME/redfin27-build/toolchain/bin:$PATH because ios-cc and codesign default to ~/redfin-build/toolchain.
+Evidence: task/INS-03 f0986b71: pytest installer/tests/ (70 passed), build_cmdline len=587/591 on redfin+TouchID, phone/namictl/build.sh -> 71328-byte arm64 Mach-O
+
+### L91 · 2026-12-28 04:30 · SYS-44/antigravity · r27-sys44-1 (9D5A607A) · observed
+When running pa27 mkimage from a task worktree (~/wt27/<ID>) that adds new _sweet_* exports to tools/nami-core.exports or updates tools/mkadt.py, mkimage.py defaults REPO and MKPAYLOAD_DIR to ~/ios27-redfin (main), so prelinking rejects new _sweet_* symbols until REPO=$PWD MKPAYLOAD_DIR=$PWD/tools is set; _nami_* symbols are auto-allowed by tools/nami-kext-link.py.
+Evidence: task/SYS-44 (fb1ecbf1): pa27 mkimage r27-sys44-1 failed on _sweet_stall_wdt_setup with default REPO=~/ios27-redfin and succeeded with REPO=/home/rory/wt27/SYS-44 MKPAYLOAD_DIR=/home/rory/wt27/SYS-44/tools
+
+### L92 · 2026-12-28 05:33 · SYS-46/gemini · r27-sys46-2 (0E1C6067) · observed
+Editing headers under xnu/src/bsd/dev/nami/qcom/*.h (not listed in kexts/**/kext.toml sources) makes pa27 merge-check and layer-audit.py --check --kexts classify them as base-kernel changes; rebuild both NAMI_NO_DRIVERS=1 (LB_SUFFIX=-nodrivers) and full-driver xnu-slot-0 (pa27 build xnu <ref>) and RAM-boot with the rebuilt nodrivers base kernel so merge-check and full layer-audit.py --check pass.
+Evidence: SYS-46 r27-sys46-1 merge-check refusal vs r27-sys46-2 pass (commit 6ae3f925)
+
+### L93 · 2026-12-28 05:58 · KRN-21/antigravity · r27-krn21-2 (5F585FA6) · observed
+In tools/agent/mkimage.py, MKIMAGE_RTCOFF=0 suppresses appending sweetrtcoff= from klogs (rtc_offset() returns None), but line 744 only strips/replaces sweetrtcoff= inside 'if rtcoff is not None:'; repacking from a BASE image whose payload cmdline already contains sweetrtcoff= therefore inherits the base's sweetrtcoff= unless an explicit CMDLINE_FILE without sweetrtcoff= is passed.
+Evidence: tools/agent/mkimage.py:743-745; r27-krn21-1 vs r27-krn21-2 .cmdline repacked from r27-sys46-2
+
+### L94 · 2026-12-28 11:23 · SYS-49/claude · r27-krn22-2 (0CF33956) · observed
+pa27 keep KEY --manifest FILE rewrites the whole manifest: it moves blocks and re-wraps comments, so a one-line change to state/redfin.toml becomes a large diff that hides what changed and conflicts with other branches. FILE must be an absolute path (a relative one is resolved elsewhere and raises FileNotFoundError after a traceback). keep also clears the key from temp-overrides.json, which a hand edit does not: run keep, restore the committed file, then edit the one entry (source, sha, note) by hand and run record-check.py.
+Evidence: SYS-49 2026-12-28: pa27 keep file:/System/Library/Extensions/NamiMetal.bundle/NamiMetal gave a 34 KB diff; the hand edit cbb7078c is 3 lines and record-check.py passes

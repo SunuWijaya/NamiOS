@@ -50,11 +50,10 @@ extern void thread_deallocate(thread_t);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
 extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
-extern void sweet_smc(uint64_t x[8]);
+#include "nami_qcom_scm.h"
 extern int sweet_qmp_send(const char *msg);
 extern volatile int sweet_display_off;
-extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
-extern void sweet_spi_mask(uint32_t intid, bool masked);
+/* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
 
 /* Exported by flame_wlan.c */
 extern void flame_wlan_kern_hello(const uint8_t addr[6]);
@@ -886,7 +885,7 @@ wlan_hyp_assign(uint64_t pa, uint64_t size, const uint32_t *src, uint32_t nsrc, 
 	}
 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)scratch_va);
 	if (pn == 0) {
-		nami_kpi_kmem_free(kernel_map, scratch_va, PAGE_SIZE);
+		kmem_free_external(kernel_map, scratch_va, PAGE_SIZE);
 		return -1;
 	}
 	uint64_t t = ptoa_64(pn);
@@ -918,8 +917,8 @@ wlan_hyp_assign(uint64_t pa, uint64_t size, const uint32_t *src, uint32_t nsrc, 
 		7ULL | (1ULL << 4) | (1ULL << 8) | (1ULL << 12),
 		t, sizeof(mem), t + 64, t + 512, 0, 0,
 	};
-	sweet_smc(x);
-	nami_kpi_kmem_free(kernel_map, scratch_va, PAGE_SIZE);
+	nami_qcom_scm_call(x);
+	kmem_free_external(kernel_map, scratch_va, PAGE_SIZE);
 	return x[0] == 0 ? 0 : -1;
 }
 
@@ -1611,7 +1610,7 @@ sw_ce_irq(void *arg)
 {
 	uint32_t c = (uint32_t)(uintptr_t)arg;
 	if (c < CE_COUNT) {
-		sweet_spi_mask(ce_intid[c], true);
+		nami_kpi_irq_set_mask(ce_intid[c], true);
 		os_atomic_or(&sw_irq_pending_mask, 1u << c, release);
 	}
 	os_atomic_inc(&sw_irq_count, relaxed);
@@ -1637,8 +1636,9 @@ sw_ce_irq_attach_once(void)
 			WLOG("ce: missing wlan_ce%u board IRQ, polling", c);
 			continue;
 		}
-		if (sweet_spi_attach(ce_intid[c], false, sw_ce_irq, (void *)(uintptr_t)c)) {
-			sweet_spi_mask(ce_intid[c], true);
+		if (nami_kpi_irq_attach(ce_intid[c],
+		    NAMI_IRQ_LEVEL_HIGH | NAMI_IRQ_WAKE_SOURCE | NAMI_IRQ_WAKE_WLAN, sw_ce_irq, (void *)(uintptr_t)c) == 0) {
+			nami_kpi_irq_set_mask(ce_intid[c], true);
 			mask |= (1u << c);
 		}
 	}
@@ -1652,7 +1652,7 @@ sw_ce_irq_disarm(void)
 {
 	for (uint32_t c = 0; c < CE_COUNT; c++) {
 		if (sw_irq_attached_mask & (1u << c)) {
-			sweet_spi_mask(ce_intid[c], true);
+			nami_kpi_irq_set_mask(ce_intid[c], true);
 		}
 		if (ce_up && ce_host_rx(c)) {
 			ce_wr(c, CE_HOST_IE, 0);
@@ -1692,7 +1692,7 @@ sw_ce_irq_arm(void)
 	os_atomic_store(&sw_irq_pending_mask, 0u, relaxed);
 	for (uint32_t c = 0; c < CE_COUNT; c++) {
 		if (sw_irq_attached_mask & (1u << c)) {
-			sweet_spi_mask(ce_intid[c], false);
+			nami_kpi_irq_set_mask(ce_intid[c], false);
 		}
 	}
 	sw_irq_armed_mask = sw_irq_attached_mask;
@@ -2251,7 +2251,19 @@ static uint32_t sw_my_ip6_n;
 static uint8_t sw_my_ip6_full[2][16];   /* PWR-03: slot 0 = link-local fe80::, slot 1 = global/ULA unicast for NS offload */
 static uint32_t sw_my_ip6_valid;        /* bit 0 = slot 0 valid, bit 1 = slot 1 valid */
 extern uint32_t sweet_syssleep_last_wake(uint32_t *sleep_no);
-extern bool sweet_gic_is_wlan_intid(uint32_t intid);
+static bool
+sw_is_wlan_intid(uint32_t intid)
+{
+	if (intid == 0) {
+		return false;
+	}
+	for (unsigned c = 0; c < sizeof(ce_intid) / sizeof(ce_intid[0]); c++) {
+		if (ce_intid[c] == intid) {
+			return true;
+		}
+	}
+	return false;
+}
 
 static void
 wk_count(const struct sw_wk *w)
@@ -5758,7 +5770,7 @@ sweet_wlan_syssleep(bool enter)
 	lck_mtx_lock(&sw_lock);
 	if (!enter) {
 		uint32_t no;
-		bool wl = sweet_gic_is_wlan_intid(sweet_syssleep_last_wake(&no)) && no != sw_wk_no;
+		bool wl = sw_is_wlan_intid(sweet_syssleep_last_wake(&no)) && no != sw_wk_no;
 		sw_slp_in = false;
 		sw_wk_wakes += wl ? 1 : 0;
 		if (wl && sw_wk_have) {
@@ -6391,9 +6403,9 @@ sweet_wlan_init(void)
 		return;
 	}
 	pool_next = wl_pool_pa;
-	smmu_va = nami_kpi_io_map_unmappable((vm_offset_t)SMMU_PA, SMMU_SIZE, VM_WIMG_IO);
-	wlan_va = nami_kpi_io_map_unmappable((vm_offset_t)WLAN_PA, WLAN_MAP_SIZE, VM_WIMG_IO);
-	pool_va = nami_kpi_io_map_unmappable((vm_offset_t)POOL_PA, POOL_SIZE, VM_WIMG_IO);
+	smmu_va = nami_kpi_io_map(SMMU_PA, SMMU_SIZE, NAMI_IO_MAP_DEVICE);
+	wlan_va = nami_kpi_io_map(WLAN_PA, WLAN_MAP_SIZE, NAMI_IO_MAP_DEVICE);
+	pool_va = nami_kpi_io_map(POOL_PA, POOL_SIZE, NAMI_IO_MAP_DEVICE);
 	if (!smmu_va || !wlan_va || !pool_va) {
 		WLOG("ml_io_map failed (%p %p %p)", (void *)smmu_va, (void *)wlan_va, (void *)pool_va);
 		sw_enabled = 0;

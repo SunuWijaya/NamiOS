@@ -1606,8 +1606,22 @@ SYSCTL_PROC(_nami_power, OID_AUTO, rpmh_sw_state, CTLTYPE_STRING | CTLFLAG_RD | 
 #if CONFIG_NAMI_BRINGUP_DEBUG
 #include "nami_pmem.h"
 #endif
+#include "nami_bus.h"
 #include "nami_sleep.h"
 #include "nami_startup.h"
+
+static int
+qcom_rpmh_vreg_bus_enable(const char *resource_name, uint32_t mv)
+{
+	return sweet_rpmh_vreg_enable(resource_name, (unsigned)mv);
+}
+
+static const struct nami_vreg_ops qcom_rpmh_vreg_ops = {
+	NAMI_OPS_INIT(NAMI_VREG_OPS_ABI_VERSION, struct nami_vreg_ops),
+	.name    = "qcom-rpmh",
+	.enable  = qcom_rpmh_vreg_bus_enable,
+	.disable = NULL,
+};
 
 static const struct nami_syssleep_ops sweet_rpmh_sleep_ops = {
 	NAMI_OPS_INIT(NAMI_SYSSLEEP_OPS_ABI_VERSION, struct nami_syssleep_ops),
@@ -1619,6 +1633,7 @@ static void
 sweet_rpmh_startup(void)
 {
 	nami_sleep_register_driver(&sweet_rpmh_sleep_ops);
+	(void)nami_vreg_register(&qcom_rpmh_vreg_ops);
 #if CONFIG_NAMI_BRINGUP_DEBUG
 	nami_pmem_register_rpmh(sweet_rpmh_vote);
 #endif

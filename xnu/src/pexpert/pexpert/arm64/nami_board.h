@@ -51,21 +51,14 @@ bool nami_board_boot_video(uint64_t *out_pa, uint32_t *out_width, uint32_t *out_
 bool nami_board_dram(uint64_t *out_phys_base, uint64_t *out_mem_size);
 
 /*
- * Audio DSP addresses carry the low 4 bits of the audio SMMU stream ID at bit 32
- * (qcom,smmu-sid-mask 0xf). Derived in one place for sweet_sound.c and sweet_vproxy.c.
+ * Generic string-keyed /chosen/nami-board accessors (SYS-44).
+ * Allow non-Qualcomm SoC/board kexts to read their own [soc.addrs], [soc.irqs],
+ * [soc.streams], and board metadata without editing nami_board_gen.h.
  */
-static inline bool
-nami_audio_sid_bits(uint64_t *out_bits)
-{
-	uint32_t sid = 0;
-	if (!nami_soc_stream(NAMI_STREAM_AUDIO, &sid, NULL)) {
-		return false;
-	}
-	if (out_bits != NULL) {
-		*out_bits = ((uint64_t)(sid & 0xfU)) << 32;
-	}
-	return true;
-}
+bool nami_board_prop_u64(const char *key, uint64_t *out);
+bool nami_board_prop_u32(const char *key, uint32_t *out);
+bool nami_board_prop_u32_pair(const char *key, uint32_t *a, uint32_t *b);
+bool nami_board_prop_str(const char *key, char *buf, size_t cap);
 
 /* Board-configured ADSP AFE RX/TX port, TDM format, pin mux, and external mic codec (SYS-15). */
 #define NAMI_AUDIO_PIN_NONE      0u
@@ -117,10 +110,12 @@ const struct nami_battery_profile *nami_board_battery_profile(void);
 struct nami_cpu_topo;
 const struct nami_cpu_topo *nami_board_fdt_cpu_topo(void);
 int         nami_board_cpu_cluster_type(uint64_t mpidr, uint32_t cpu_id);
+int         nami_board_cpu_tier_index(uint64_t mpidr, uint32_t cpu_id);
 
 bool        nami_sec_hw_pac(void);
 bool        nami_sec_nopac_compat(void);
 uint64_t    nami_sec_isar1(void);
+uint64_t    nami_sec_isar2(void);
 
 const char *nami_board_codename(void);
 const char *nami_board_model(void);

@@ -19,7 +19,7 @@
 namespace fakena {
 
 struct Counts {
-    uint32_t allocs = 0, imports = 0, maps = 0, frees = 0, submits = 0, waits = 0, cpuMaps = 0, queuesMade = 0;
+    uint32_t allocs = 0, allocMaps = 0, imports = 0, maps = 0, frees = 0, submits = 0, waits = 0, cpuMaps = 0, statusCalls = 0, queuesMade = 0;
     uint32_t cleans = 0, invalidates = 0, unsupported = 0;
     uint32_t kcohSubmits = 0, kernelCleans = 0, kernelInvalidates = 0;   // (redfin xnu 1314) setKernelCoherent
     uint32_t flaggedSubmits = 0;   // (redfin hm-int5) submissions with NativeAdrenoAbiSubmit.reserved bit 0 (HM_GATE_FLAG)
@@ -54,6 +54,8 @@ void setSubmitFlagsAccepted(bool on);
 void setKernelCoherent(bool on);
 // (GPU-48 B7) Simulate nami.gpu.surf_coh=1 where IOSurfaceLock returns 0 without invalidating while a job still runs
 void setKcohLockSkipsWhileBusy(bool on);
+// (GPU-51 Perf #9) Toggle NativeAdrenoParamsWaitFenceStatus + NativeAdrenoParamsBoAllocMap (default true; false simulates older kernel)
+void setFastAbi(bool on);
 int surfaceRefs(uint32_t id);   // references the transport holds (lookups not yet released)
 
 // What the GPU's copy of an import holds now (its FakeGpu buffer), for a test to tell a clean from none

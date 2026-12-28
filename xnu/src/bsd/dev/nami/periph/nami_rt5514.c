@@ -13,12 +13,9 @@
 #include <pexpert/arm64/nami_board.h>
 #include <sys/systm.h>
 #include "nami_audio.h"
+#include "nami_bus.h"
 #include "nami_fdt.h"
-#include "nami_geni.h"
 #include "nami_startup.h"
-#include "nami_tlmm.h"
-
-#include "nami_audio.h"
 
 #define RT_SAY(...)             printf("NAMI RT5514: " __VA_ARGS__)
 
@@ -43,7 +40,8 @@
 #define RT_DEVICE_ID            0x10ec5514u
 #define RT_AD_AD_MUTE           (1u << 7)
 
-static struct nami_geni_bus *rt_bus;
+static nami_i2c_bus_t *rt_bus;
+static uint64_t rt_se_pa;
 static bool rt_found, rt_is_p;
 static uint8_t rt_i2c_addr;
 static uint32_t rt_reset_pin;
@@ -60,9 +58,15 @@ static bool
 rt_bus_init(void)
 {
 	if (!rt_bus) {
-		rt_bus = nami_geni_i2c_open_se(NAMI_PA_MIC_SE, 100u, true);
+		uint64_t se_pa = rt_se_pa;
+		if (se_pa == 0) {
+			(void)nami_soc_pa(NAMI_PA_MIC_SE, &se_pa);
+		}
+		if (se_pa != 0) {
+			rt_bus = nami_i2c_open_by_fdt_pa(se_pa, 100u, NAMI_I2C_OPEN_LATCH_FAIL);
+		}
 	}
-	return nami_geni_bus_ready(rt_bus);
+	return nami_i2c_ready(rt_bus);
 }
 
 static int
@@ -70,7 +74,7 @@ rt_raw_read(uint32_t reg, uint32_t *val)
 {
 	uint8_t tx[4] = { (uint8_t)(reg >> 24), (uint8_t)(reg >> 16), (uint8_t)(reg >> 8), (uint8_t)reg };
 	uint8_t rx[4] = { 0 };
-	int err = nami_geni_i2c_xfer(rt_bus, rt_i2c_addr, tx, 4, rx, 4);
+	int err = nami_i2c_write_read(rt_bus, rt_i2c_addr, tx, 4, rx, 4);
 
 	if (!err) {
 		*val = ((uint32_t)rx[0] << 24) | ((uint32_t)rx[1] << 16) | ((uint32_t)rx[2] << 8) | rx[3];
@@ -85,7 +89,7 @@ rt_raw_write(uint32_t reg, uint32_t val)
 		(uint8_t)(reg >> 24), (uint8_t)(reg >> 16), (uint8_t)(reg >> 8), (uint8_t)reg,
 		(uint8_t)(val >> 24), (uint8_t)(val >> 16), (uint8_t)(val >> 8), (uint8_t)val,
 	};
-	int err = nami_geni_i2c_xfer(rt_bus, rt_i2c_addr, tx, 8, NULL, 0);
+	int err = nami_i2c_write_read(rt_bus, rt_i2c_addr, tx, 8, NULL, 0);
 
 	if (err) {
 		RT_SAY("codec write %#x <- %#x FAILED (%d)\n", reg, val, err);
@@ -129,7 +133,9 @@ rt_reset_gpio(bool high)
 	if (!rt_has_reset_pin) {
 		return true;
 	}
-	return nami_gpio_cfg(rt_reset_pin, 0, NAMI_GPIO_PULL_NONE, NAMI_GPIO_DRV_2MA, true, high);
+	return nami_gpio_config(rt_reset_pin,
+	    NAMI_GPIO_DIR_OUT | (high ? NAMI_GPIO_OUT_HIGH : NAMI_GPIO_OUT_LOW),
+	    NAMI_GPIO_PULL_NONE, 2u, 0u) == 0;
 }
 
 static bool
@@ -162,7 +168,7 @@ rt5514_init(uint32_t initial_gain)
 	}
 	(void)rt_raw_read(RT_MAP | RT_VENDOR_ID1, &id1);
 	RT_SAY("codec at %#x: VENDOR_ID2 %#x VENDOR_ID1 %#x (err %d, SE irq %#x)\n",
-	    rt_i2c_addr, id2, id1, err, nami_geni_bus_last_irq(rt_bus));
+	    rt_i2c_addr, id2, id1, err, nami_i2c_last_status(rt_bus));
 	if (err || id2 != RT_DEVICE_ID) {
 		RT_SAY("no ALC5513/RT5514 answered at %#x\n", rt_i2c_addr);
 		return false;
@@ -303,6 +309,13 @@ nami_rt5514_startup(void)
 		nami_fdt_node_t n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "realtek,rt5514");
 		if (n != NAMI_FDT_NODE_INVALID && nami_fdt_node_enabled(n)) {
 			fdt_present = true;
+			nami_fdt_node_t parent = nami_fdt_parent(n);
+			if (parent != NAMI_FDT_NODE_INVALID) {
+				uint64_t pa = 0;
+				if (nami_fdt_get_reg(parent, 0, &pa, NULL) && pa != 0) {
+					rt_se_pa = pa;
+				}
+			}
 			uint64_t addr = 0;
 			if (nami_fdt_get_child_addr(n, 0u, &addr) && addr > 0 && addr <= 0x7fu) {
 				rt_i2c_addr = (uint8_t)addr;

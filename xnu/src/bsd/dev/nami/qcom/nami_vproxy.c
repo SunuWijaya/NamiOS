@@ -69,6 +69,7 @@
 extern kern_return_t thread_terminate(thread_t thread);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
+#include "nami_qcom_audio.h"
 #include "nami_gpu.h"
 
 bool sweet_vproxy_prepare(int mode, uint32_t opts);
@@ -372,7 +373,7 @@ sweet_vproxy_prepare(int mode, uint32_t opts)
 			SAY("FALLBACK: no GPU-pool memory below 4 GB for the proxy's buffers\n");
 			return false;
 		}
-		px.va = nami_kpi_io_map_unmappable(px.pa, MEM_BYTES, VM_WIMG_WCOMB);
+		px.va = nami_kpi_io_map(px.pa, MEM_BYTES, NAMI_IO_MAP_WCOMB);
 		if (px.va == 0) {
 			SAY("FALLBACK: the proxy's buffers cannot be mapped\n");
 			return false;

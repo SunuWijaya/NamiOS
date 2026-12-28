@@ -32,6 +32,7 @@ enum {
     NativeAdrenoMethodBoCpuUnmap = 14,
     NativeAdrenoMethodGetDeviceInfo = 15,
     NativeAdrenoMethodBoImport = 16,
+    NativeAdrenoMethodBoAllocMap = 17,
     NativeAdrenoAbiMetadataBytes = 64,
     NativeAdrenoAbiMaxQueues = 8
 };
@@ -43,7 +44,9 @@ struct NativeAdrenoAbiParams {
     uint64_t max_bo_bytes;
 };
 enum {
-    NativeAdrenoParamsHostImport = 1  /* BoImport pins the caller's own pages (an IOSurface's) as a BO */
+    NativeAdrenoParamsHostImport       = 1,  /* BoImport pins the caller's own pages (an IOSurface's) as a BO */
+    NativeAdrenoParamsWaitFenceStatus  = 2,  /* GPU-51: WaitFence writes NativeAdrenoAbiWaitFenceReply when outSize allows */
+    NativeAdrenoParamsBoAllocMap       = 4   /* GPU-51: NativeAdrenoMethodBoAllocMap allocates + maps + returns CPU token */
 };
 struct NativeAdrenoAbiBoAlloc {
     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
@@ -52,6 +55,24 @@ struct NativeAdrenoAbiBoAlloc {
 };
 struct NativeAdrenoAbiBoAllocReply {
     uint64_t handle;              /* opaque to userspace, nonzero */
+};
+/* GPU-51: combined BoAlloc + BoMap + BoCpuMap token in a single IOKit round-trip. */
+struct NativeAdrenoAbiBoAllocMap {
+    uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
+    uint32_t align_log2;          /* 12..24 */
+    uint32_t contiguous;          /* 1 requires one raw physical span */
+    uint64_t iova;                /* 4KiB aligned, inside the mounted aperture */
+    uint32_t permissions;         /* bit0 read, bit1 write; read required */
+    uint32_t writeback;           /* 0 normal non-coherent, 1 WB/WA */
+    uint32_t shareability;        /* 2 outer, 3 inner */
+    uint32_t reserved;            /* zero */
+};
+struct NativeAdrenoAbiBoAllocMapReply {
+    uint64_t handle;              /* opaque to userspace, nonzero */
+    uint64_t iova;
+    uint32_t cpu_token;           /* clientMemoryForType selector */
+    uint32_t reserved;            /* zero */
+    uint64_t cpu_bytes;           /* bytes the CPU mapping covers */
 };
 /* Pins [address, address + bytes) of the CALLING task and makes it a BO (reply: NativeAdrenoAbiBoAllocReply). The pages stay wired
  * until BoFree; they keep the caller's own CPU mapping and cache mode, so the caller cleans its caches before GPU use and invalidates
@@ -151,6 +172,11 @@ struct NativeAdrenoAbiWaitFence {
     uint64_t fence;
     uint64_t timeout_ns;          /* 0 polls once */
 };
+/* GPU-51: optional WaitFence reply (when NativeAdrenoParamsWaitFenceStatus is advertised). */
+struct NativeAdrenoAbiWaitFenceReply {
+    uint64_t faults;              /* monotonic; matches NativeAdrenoAbiStatus.faults */
+    uint64_t suspends;            /* monotonic; matches NativeAdrenoAbiStatus.suspends */
+};
 struct NativeAdrenoAbiTimestamp {
     uint64_t ticks;               /* GPU always-on counter value */
 };
@@ -201,6 +227,8 @@ struct NativeAdrenoAbiDeviceInfo {
 static_assert(sizeof(NativeAdrenoAbiDeviceInfo) == 64, "ABI device info layout");
 static_assert(sizeof(NativeAdrenoAbiParams) == 24, "ABI params layout");
 static_assert(sizeof(NativeAdrenoAbiBoAlloc) == 16, "ABI alloc layout");
+static_assert(sizeof(NativeAdrenoAbiBoAllocMap) == 40, "ABI alloc-map layout");
+static_assert(sizeof(NativeAdrenoAbiBoAllocMapReply) == 32, "ABI alloc-map reply layout");
 static_assert(sizeof(NativeAdrenoAbiBoMap) == 32, "ABI map layout");
 static_assert(sizeof(NativeAdrenoAbiBoImport) == 16, "ABI import layout");
 static_assert(sizeof(NativeAdrenoAbiSubmitBuffer) == 24, "ABI buffer layout");
@@ -212,6 +240,7 @@ static_assert(sizeof(NativeAdrenoAbiQueue) == 8, "ABI queue layout");
 static_assert(sizeof(NativeAdrenoAbiQueueReply) == 8, "ABI queue reply layout");
 static_assert(sizeof(NativeAdrenoAbiMetadata) == 80, "ABI metadata layout");
 static_assert(sizeof(NativeAdrenoAbiWaitFence) == 16, "ABI wait layout");
+static_assert(sizeof(NativeAdrenoAbiWaitFenceReply) == 16, "ABI wait reply layout");
 static_assert(sizeof(NativeAdrenoAbiTimestamp) == 8, "ABI timestamp layout");
 static_assert(sizeof(NativeAdrenoAbiStatus) == 16, "ABI status layout");
 #endif

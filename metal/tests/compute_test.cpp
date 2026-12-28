@@ -1112,8 +1112,10 @@ TEST(a_dispatch_of_tex_copy_loads_the_texture_table_with_a_zero_slot_0_and_one_z
     if (!s.lastDispatch.samp.empty()) CHECK(allZero(s.lastDispatch.samp[0].dword, 4));
     CHECK_EQ(s.lastDispatch.texConstTable % 64, 0u);
     CHECK_EQ(s.lastDispatch.texSampTable % 16, 0u);
-    CHECK_EQ(s.lastDispatch.texSampTable, s.lastDispatch.texConstTable + (compute::kTableTexSampAt - compute::kTableTexConstAt));
-    CHECK_EQ(s.lastDispatch.iboTable, s.lastDispatch.texConstTable - compute::kTableTexConstAt);
+    CHECK_EQ(s.lastDispatch.iboTable % 64, 0u);
+    // (GPU-51 Perf #5) Compact descriptor layout packs IBO, TEX_CONST, and TEX_SAMP tightly without empty padding.
+    CHECK(s.lastDispatch.texConstTable >= s.lastDispatch.iboTable + 64u * s.lastDispatch.ibos);
+    CHECK(s.lastDispatch.texSampTable >= s.lastDispatch.texConstTable + 64u * s.lastDispatch.textureCount);
 }
 
 TEST(a_kernel_with_a_texture_slot_map_takes_its_texture_from_the_metal_index_the_map_names) {
@@ -1719,5 +1721,137 @@ TEST(gpu49_b22_cs_batch_indirect_flush_and_packed_shared_size) {
         if (ctrl1Vals.size() == 2) {
             CHECK(ctrl1Vals[1] != ctrl1Vals[0]);
         }
+    }
+}
+
+// (GPU-51 Perf #5) Hazard-driven compute WFI: disjoint dispatches omit intermediate WFI & CACHE_INVALIDATE,
+// while RAW/WAW/WAR hazards, explicit computeBarrier(), and HM_HEAP_ALIAS-style shared-Buffer textures insert them.
+TEST(gpu51_compute_hazard_wfi_and_compact_table) {
+    auto countBetweenExecs = [](const std::vector<uint32_t>& w, uint32_t* wfisOut, uint32_t* invsOut, uint32_t* execsOut) {
+        uint32_t execs = 0, wfis = 0, invs = 0;
+        for (size_t i = 0; i < w.size();) {
+            const pm4::Header h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kBad) break;
+            if (h.kind == pm4::Header::kCommand) {
+                if (h.opcode == a6xx::CP_EXEC_CS) {
+                    execs++;
+                } else if (execs == 1) {
+                    if (h.opcode == pm4::kWaitForIdle) wfis++;
+                    if (h.opcode == a6xx::CP_EVENT_WRITE && h.count >= 1 && (w[i + 1] & 0xffu) == a6xx::CACHE_INVALIDATE) invs++;
+                }
+            }
+            i += 1 + h.count;
+        }
+        *wfisOut = wfis;
+        *invsOut = invs;
+        *execsOut = execs;
+    };
+
+    // 1. Disjoint outputs: 0 WFIs and 0 CACHE_INVALIDATEs between dispatch 1 and dispatch 2.
+    {
+        Rig r;
+        auto out1 = buffer(r, 4096, 0), out2 = buffer(r, 4096, 0);
+        auto cb = r.queue->commandBuffer();
+        const uint32_t c1[4] = {0x1111, 0, 0, 0}, c2[4] = {0x2222, 0, 0, 0};
+        CHECK(cb->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{out1.get(), 0}}, c1));
+        CHECK(cb->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{out2.get(), 0}}, c2));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        uint32_t wfis = 0, invs = 0, execs = 0;
+        countBetweenExecs(cb->streamForTesting(), &wfis, &invs, &execs);
+        CHECK_EQ(execs, 2u);
+        CHECK_EQ(wfis, 0u);
+        CHECK_EQ(invs, 0u);
+        CHECK_EQ(r.fake->stats().dispatches, 2u);
+    }
+
+    // 2. WAW hazard (both write same buffer): must emit WFI + CACHE_INVALIDATE between them.
+    {
+        Rig r;
+        auto out = buffer(r, 4096, 0);
+        auto cb = r.queue->commandBuffer();
+        const uint32_t c1[4] = {0x1111, 0, 0, 0}, c2[4] = {0x3333, 0, 0, 0};
+        CHECK(cb->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{out.get(), 0}}, c1));
+        CHECK(cb->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{out.get(), 0}}, c2));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(r.fake->stats().dispatches, 2u);
+        uint32_t wfis = 0, invs = 0, execs = 0;
+        countBetweenExecs(cb->streamForTesting(), &wfis, &invs, &execs);
+        CHECK_EQ(execs, 2u);
+        CHECK(wfis >= 1u);
+        CHECK(invs >= 1u);
+    }
+
+    // 3. Explicit computeBarrier() between disjoint dispatches: must emit WFI + CACHE_INVALIDATE.
+    {
+        Rig r;
+        auto out1 = buffer(r, 4096, 0), out2 = buffer(r, 4096, 0);
+        auto cb = r.queue->commandBuffer();
+        const uint32_t c1[4] = {0xaaaa, 0, 0, 0}, c2[4] = {0xbbbb, 0, 0, 0};
+        CHECK(cb->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{out1.get(), 0}}, c1));
+        cb->computeBarrier();
+        CHECK(cb->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{out2.get(), 0}}, c2));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        uint32_t wfis = 0, invs = 0, execs = 0;
+        countBetweenExecs(cb->streamForTesting(), &wfis, &invs, &execs);
+        CHECK_EQ(execs, 2u);
+        CHECK(wfis >= 1u);
+        CHECK(invs >= 1u);
+    }
+
+    // 4. WAR hazard (dispatch 1 reads buf0 without writing it, dispatch 2 writes buf0): must emit WFI.
+    {
+        Rig r;
+        auto shared = buffer(r, 4096, 0), out1 = buffer(r, 4096, 0);
+        Kernel kRead = kernels::fill_id;
+        kRead.bufferWriteMask = 0ull;   // declares slot 0 read-only for hazard test
+        auto cb = r.queue->commandBuffer();
+        const uint32_t c[4] = {0x4444, 0, 0, 0};
+        CHECK(cb->dispatch(kRead, kGroups16, nullptr, {Binding{shared.get(), 0}, Binding{out1.get(), 0}}, c));
+        CHECK(cb->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{shared.get(), 0}}, c));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        uint32_t wfis = 0, invs = 0, execs = 0;
+        countBetweenExecs(cb->streamForTesting(), &wfis, &invs, &execs);
+        CHECK_EQ(execs, 2u);
+        CHECK(wfis >= 1u);
+    }
+
+    // 5. HM_HEAP_ALIAS safety: two distinct textures over the same underlying heap Buffer must emit WFI + CACHE_INVALIDATE.
+    {
+        Rig r;
+        std::string why;
+        auto heapBuf = newBuffer(*r.gpu, 65536, &why);
+        CHECK(heapBuf != nullptr);
+        TextureDesc td;
+        td.format = PixelFormat::kR32Uint;
+        td.width = 64;
+        td.height = 32;
+        td.usage = kTextureUsageRead | kTextureUsageWrite;
+        auto t1 = Texture::overBuffer(heapBuf, 0, 256, td, &why);
+        auto t2 = Texture::overBuffer(heapBuf, 16384, 256, td, &why);
+        auto src = texture(r, PixelFormat::kR32Uint, 64, 32, kTextureUsageRead);
+        CHECK(t1 != nullptr && t2 != nullptr && src != nullptr);
+        auto cb = r.queue->commandBuffer();
+        const uint32_t g[3] = {8, 4, 1}, l[3] = {8, 8, 1};
+        CHECK(cb->dispatch(texCopyLike(), g, l, bind({}, {t1.get(), src.get()})));
+        CHECK(cb->dispatch(texCopyLike(), g, l, bind({}, {t2.get(), src.get()})));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        uint32_t wfis = 0, invs = 0, execs = 0;
+        countBetweenExecs(cb->streamForTesting(), &wfis, &invs, &execs);
+        CHECK_EQ(execs, 2u);
+        CHECK(wfis >= 1u);
+        CHECK(invs >= 1u);
     }
 }

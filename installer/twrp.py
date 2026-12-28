@@ -201,6 +201,21 @@ dd if="$TMPDIR/boot.img" of="$BOOT_DEV" bs=1048576 conv=fsync 2>/dev/null || {
     abort "Failed to write boot.img to $BOOT_DEV."
 }
 sync
+
+# 8. KRN-22 Option A: reset slot retry count & clear slot-successful via IBootControl HAL
+#    so a newly installed build starts with full tries and earns its mark on a healthy boot.
+SLOT_NUM=0
+[ "$SLOT" = "_b" ] && SLOT_NUM=1
+if command -v bootctl >/dev/null 2>&1; then
+    if bootctl set-active-boot-slot "$SLOT_NUM" >/dev/null 2>&1; then
+        ui_print "- Reset active slot $SLOT (slot $SLOT_NUM) retry count via bootctl."
+    else
+        ui_print "- Note: bootctl set-active-boot-slot $SLOT_NUM returned non-zero (continuing)."
+    fi
+else
+    ui_print "- Note: bootctl not present in recovery; slot retry count unchanged."
+fi
+
 rm -rf "$TMPDIR"
 set_progress 1.00
 

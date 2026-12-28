@@ -48,7 +48,8 @@
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
-extern void sweet_smc(uint64_t x[8]);
+#include "nami_qcom_scm.h"
+#include "nami_surface.h"
 extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
 extern int sweet_rpmh_vote(unsigned client, const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
 extern int sweet_rpmh_find(const char *res, uint32_t *address);
@@ -73,18 +74,7 @@ extern void     sweet_vmmu_k_reset(const char *why);
 extern void     sweet_vmmu_k_detach(void);
 extern void     sweet_vmmu_k_status(uint32_t *maps, uint64_t *bytes, uint32_t *fsr, uint64_t *far, uint32_t *sid);
 
-struct sweet_venus_surf_info {
-	void    *handle;
-	uint8_t *kva;
-	uint32_t width, height, pixel_format, alloc_size, plane_count;
-	struct {
-		uint32_t width, height, bytes_per_row, offset, size;
-	} plane[2];
-};
-extern int  sweet_venus_surf_acquire(uint32_t id, struct sweet_venus_surf_info *out);
-extern void sweet_venus_surf_lock(void *handle, bool read_only);
-extern void sweet_venus_surf_unlock(void *handle, bool read_only);
-extern void sweet_venus_surf_release(void *handle);
+/* Uses nami_surface_cpu_{acquire,lock,unlock,release} from core/nami_surface.h (SYS-43). */
 
 #define SV_SAY(fmt, ...) printf("SWEET VENUS: " fmt, ##__VA_ARGS__)
 #define SV_DBG(fmt, ...) do { if (sv_verbose) printf("SWEET VENUS: " fmt, ##__VA_ARGS__); } while (0)
@@ -614,15 +604,15 @@ sv_map_mmio(void)
 		SV_SAY("missing venus board address, skipping\n");
 		return ENODEV;
 	}
-	sv.gcc   = nami_kpi_io_map_unmappable((vm_offset_t)SV_GCC_PA,   SV_GCC_SZ,   VM_WIMG_IO);
-	sv.efuse = nami_kpi_io_map_unmappable((vm_offset_t)SV_EFUSE_PA, SV_EFUSE_SZ, VM_WIMG_IO);
-	sv.core  = nami_kpi_io_map_unmappable((vm_offset_t)SV_CORE_PA,  SV_CORE_SZ,  VM_WIMG_IO);
-	sv.vcc   = nami_kpi_io_map_unmappable((vm_offset_t)SV_VCC_PA,   SV_VCC_SZ,   VM_WIMG_IO);
-	sv.smmu  = nami_kpi_io_map_unmappable((vm_offset_t)SV_SMMU_PA,  SV_SMMU_SZ,  VM_WIMG_IO);
-	sv.tbu   = nami_kpi_io_map_unmappable((vm_offset_t)SV_TBU_PA,   SV_TBU_SZ,   VM_WIMG_IO);
-	sv.cmddb = nami_kpi_io_map_unmappable((vm_offset_t)SV_CMDDB_PA, SV_CMDDB_SZ, VM_WIMG_IO);
-	sv.fw    = nami_kpi_io_map_unmappable((vm_offset_t)SV_FW_PA,    SV_FW_SZ,    VM_WIMG_IO);
-	sv.qblk  = nami_kpi_io_map_unmappable((vm_offset_t)SV_QBLK_PA,  SV_QBLK_SZ,  VM_WIMG_IO);
+	sv.gcc   = nami_kpi_io_map(SV_GCC_PA,   SV_GCC_SZ,   NAMI_IO_MAP_DEVICE);
+	sv.efuse = nami_kpi_io_map(SV_EFUSE_PA, SV_EFUSE_SZ, NAMI_IO_MAP_DEVICE);
+	sv.core  = nami_kpi_io_map(SV_CORE_PA,  SV_CORE_SZ,  NAMI_IO_MAP_DEVICE);
+	sv.vcc   = nami_kpi_io_map(SV_VCC_PA,   SV_VCC_SZ,   NAMI_IO_MAP_DEVICE);
+	sv.smmu  = nami_kpi_io_map(SV_SMMU_PA,  SV_SMMU_SZ,  NAMI_IO_MAP_DEVICE);
+	sv.tbu   = nami_kpi_io_map(SV_TBU_PA,   SV_TBU_SZ,   NAMI_IO_MAP_DEVICE);
+	sv.cmddb = nami_kpi_io_map(SV_CMDDB_PA, SV_CMDDB_SZ, NAMI_IO_MAP_DEVICE);
+	sv.fw    = nami_kpi_io_map(SV_FW_PA,    SV_FW_SZ,    NAMI_IO_MAP_DEVICE);
+	sv.qblk  = nami_kpi_io_map(SV_QBLK_PA,  SV_QBLK_SZ,  NAMI_IO_MAP_DEVICE);
 	if (!sv.gcc || !sv.efuse || !sv.core || !sv.vcc || !sv.smmu || !sv.tbu ||
 	    !sv.cmddb || !sv.fw || !sv.qblk) {
 		SV_SAY("MMIO mapping failed\n");
@@ -1270,7 +1260,7 @@ sv_hyp_assign_vm(uint64_t pa, uint64_t len, const uint32_t *src, int nsrc,
 	}
 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)sva);
 	if (!pn) {
-		nami_kpi_kmem_free(kernel_map, sva, PAGE_SIZE);
+		kmem_free_external(kernel_map, sva, PAGE_SIZE);
 		return -ENOMEM;
 	}
 	uint64_t t = ptoa_64(pn);
@@ -1289,8 +1279,8 @@ sv_hyp_assign_vm(uint64_t pa, uint64_t len, const uint32_t *src, int nsrc,
 	memcpy(vp + 512, ext, sizeof(ext));
 	flush_dcache64((addr64_t)t, PAGE_SIZE, TRUE);
 	uint64_t x[8] = { SV_SCM_HYP_ASSIGN, 0x1117ULL, t, sizeof(mem), t + 64ULL, t + 512ULL, 0, 0 };
-	sweet_smc(x);
-	nami_kpi_kmem_free(kernel_map, sva, PAGE_SIZE);
+	nami_qcom_scm_call(x);
+	kmem_free_external(kernel_map, sva, PAGE_SIZE);
 	return x[0] == 0 ? 0 : -EIO;
 }
 
@@ -1320,7 +1310,7 @@ sv_np_unassign(void)
 		}
 	}
 	if (sv.np_tbl_va && !sv.np_tbl_assigned) {
-		nami_kpi_kmem_free(kernel_map, sv.np_tbl_va, PAGE_SIZE);
+		kmem_free_external(kernel_map, sv.np_tbl_va, PAGE_SIZE);
 		sv.np_tbl_va = 0;
 		sv.np_tbl_pa = 0;
 	}
@@ -1339,7 +1329,7 @@ sv_np_persist(uint32_t size, uint32_t iova)
 	uint64_t pa = SV_NP_SLOT_PA;
 	(void)sv_hyp_assign(pa, len, SV_VMID_CP_NP, SV_VMID_HLOS, 7);
 
-	vm_offset_t tmp = nami_kpi_io_map_unmappable((vm_offset_t)pa, (vm_size_t)len, VM_WIMG_IO);
+	vm_offset_t tmp = nami_kpi_io_map(pa, (vm_size_t)len, NAMI_IO_MAP_DEVICE);
 	if (!tmp) {
 		return 0;
 	}
@@ -1365,7 +1355,7 @@ sv_np_persist(uint32_t size, uint32_t iova)
 	}
 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)tva);
 	if (!pn) {
-		nami_kpi_kmem_free(kernel_map, tva, PAGE_SIZE);
+		kmem_free_external(kernel_map, tva, PAGE_SIZE);
 		sv_np_unassign();
 		return 0;
 	}
@@ -1724,7 +1714,7 @@ static int64_t
 sv_scm_pil(uint32_t cmd, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *r1)
 {
 	uint64_t x[8] = { SV_SCM_PIL(cmd), arginfo, a, b, c, 0, 0, 0 };
-	sweet_smc(x);
+	nami_qcom_scm_call(x);
 	if (r1) *r1 = x[1];
 	return (int64_t)x[0];
 }
@@ -1742,7 +1732,7 @@ static int
 sv_video_set_state(int st)
 {
 	uint64_t x[8] = { SV_SCM_VID_STATE, 2, (uint64_t)st, 0, 0, 0, 0, 0 };
-	sweet_smc(x);
+	nami_qcom_scm_call(x);
 	SV_DBG("TZ video set state %d -> %lld/0x%llx\n", st, (long long)x[0], x[1]);
 	return (x[0] || x[1]) ? -EIO : 0;
 }
@@ -1915,20 +1905,20 @@ sv_fw_boot(void)
 
 	/* SMMU window bank before auth_and_reset */
 	if (sv_smmu_window_setup() != 0) {
-		nami_kpi_kmem_free(kernel_map, meta_va, meta_alloc);
+		kmem_free_external(kernel_map, meta_va, meta_alloc);
 		return -EIO;
 	}
 	/* clock_config_on_enable_vpu5 */
 	if (sv_wr(SV_WRAP_CGCDIS, 0, "CPU_CGC_DIS") != 0 ||
 	    sv_wr(SV_WRAP_CLKCFG, 0, "CPU_CLOCK_CONFIG") != 0) {
-		nami_kpi_kmem_free(kernel_map, meta_va, meta_alloc);
+		kmem_free_external(kernel_map, meta_va, meta_alloc);
 		return -EIO;
 	}
 
 	uint64_t r1 = 0;
 	(void)sv_scm_pil(7, 1, SV_PAS_VENUS, 0, 0, &r1);
 	int64_t rc = sv_scm_pil(1, 2 | (2ULL << 6), SV_PAS_VENUS, meta_pa, 0, &r1);
-	nami_kpi_kmem_free(kernel_map, meta_va, meta_alloc);
+	kmem_free_external(kernel_map, meta_va, meta_alloc);
 	if (rc || r1) {
 		SV_SAY("PAS init_image failed (%lld/0x%llx)\n", (long long)rc, r1);
 		return -EIO;
@@ -1995,7 +1985,7 @@ sv_fw_boot(void)
 		return -EIO;
 	}
 	uint64_t x[8] = { SV_SCM_MP_VVAR, 4, 0, SV_CP_SIZE, SV_CP_NP_START, SV_CP_NP_SIZE, 0, 0 };
-	sweet_smc(x);
+	nami_qcom_scm_call(x);
 	if (x[0] != 0) {
 		SV_SAY("mem_protect_video_var failed (%lld/0x%llx)\n", (long long)x[0], x[1]);
 		return -EIO;
@@ -3018,8 +3008,8 @@ sv_dec_place_surface(struct sv_vbuf *b, uint32_t *surf_id_out)
 		sv.cred_h = (sv.cred_h + 1u) % SV_MAX_CREDITS;
 		sv.cred_n--;
 
-		struct sweet_venus_surf_info si;
-		if (sweet_venus_surf_acquire(id, &si) != 0) {
+		struct nami_surface_cpu_view si;
+		if (nami_surface_cpu_acquire(id, &si) != 0) {
 			sv_cred_return(id, -EINVAL, (uint32_t)sv.cw, (uint32_t)sv.ch);
 			continue;
 		}
@@ -3033,7 +3023,7 @@ sv_dec_place_surface(struct sv_vbuf *b, uint32_t *surf_id_out)
 		    (uint64_t)si.plane[0].offset + (uint64_t)si.plane[0].bytes_per_row * sv.ch <= si.alloc_size &&
 		    (uint64_t)si.plane[1].offset + (uint64_t)si.plane[1].bytes_per_row * crows <= si.alloc_size);
 		if (!ok) {
-			sweet_venus_surf_release(si.handle);
+			nami_surface_cpu_release(si.handle);
 			sv_cred_return(id, -EINVAL, (uint32_t)sv.cw, (uint32_t)sv.ch);
 			continue;
 		}
@@ -3041,11 +3031,11 @@ sv_dec_place_surface(struct sv_vbuf *b, uint32_t *surf_id_out)
 		size_t c_off = ylen + (size_t)(sv.cy / 2) * st + (size_t)(sv.cx & ~1) * bpx;
 		size_t span = c_off + crows * st;
 		if (span > b->size || sweet_vmmu_k_sync(b->iova, span, 2) != 0) {
-			sweet_venus_surf_release(si.handle);
+			nami_surface_cpu_release(si.handle);
 			sv_cred_return(id, -EIO, 0, 0);
 			return false;
 		}
-		sweet_venus_surf_lock(si.handle, false);
+		nami_surface_cpu_lock(si.handle, false);
 		uint8_t *dy = si.kva + si.plane[0].offset;
 		uint8_t *dc = si.kva + si.plane[1].offset;
 		uint32_t ybpr = si.plane[0].bytes_per_row;
@@ -3061,8 +3051,8 @@ sv_dec_place_surface(struct sv_vbuf *b, uint32_t *surf_id_out)
 				memcpy(dc + r * cbpr, b->kva + c_off + r * st, w_bytes);
 			}
 		}
-		sweet_venus_surf_unlock(si.handle, false);
-		sweet_venus_surf_release(si.handle);
+		nami_surface_cpu_unlock(si.handle, false);
+		nami_surface_cpu_release(si.handle);
 		*surf_id_out = id;
 		sv.n_placed++;
 		return true;
@@ -3694,8 +3684,8 @@ sv_enc_handle_frame(const struct sweet_venus_msg *m)
 	}
 	if (k < 0) return -EAGAIN;
 
-	struct sweet_venus_surf_info si;
-	if (!m->surface || sweet_venus_surf_acquire(m->surface, &si) != 0) {
+	struct nami_surface_cpu_view si;
+	if (!m->surface || nami_surface_cpu_acquire(m->surface, &si) != 0) {
 		sv_enc_indone(m->seq, m->surface, -ENOENT, 0);
 		return 0;
 	}
@@ -3703,7 +3693,7 @@ sv_enc_handle_frame(const struct sweet_venus_msg *m)
 	bool is_nv12 = (si.plane_count == 2 &&
 	    (si.pixel_format == SV_FCC('4', '2', '0', 'v') || si.pixel_format == SV_FCC('4', '2', '0', 'f')));
 	if (!is_nv12) {
-		sweet_venus_surf_release(si.handle);
+		nami_surface_cpu_release(si.handle);
 		sv_enc_indone(m->seq, m->surface, -EINVAL, 0);
 		return 0;
 	}
@@ -3765,10 +3755,10 @@ sv_enc_handle_frame(const struct sweet_venus_msg *m)
 		uint32_t yo = si.plane[0].offset;
 		uint32_t iova = sv.emap[em].iova + yo;
 		uint32_t len = (sv.emap[em].len > yo) ? (sv.emap[em].len - yo) : 0;
-		sweet_venus_surf_lock(si.handle, true);
+		nami_surface_cpu_lock(si.handle, true);
 		int ssync = sweet_vmmu_k_sync(iova, sz < len ? sz : len, 1);
-		sweet_venus_surf_unlock(si.handle, true);
-		sweet_venus_surf_release(si.handle);
+		nami_surface_cpu_unlock(si.handle, true);
+		nami_surface_cpu_release(si.handle);
 		if (ssync != 0) {
 			sv_enc_indone(m->seq, m->surface, -EIO, 0);
 			return 0;
@@ -3783,7 +3773,7 @@ sv_enc_handle_frame(const struct sweet_venus_msg *m)
 		sv.enc_zc++;
 	} else {
 		uint8_t *dst = sv.enc_own[k].kva;
-		sweet_venus_surf_lock(si.handle, true);
+		nami_surface_cpu_lock(si.handle, true);
 		uint32_t w = si.plane[0].width < (uint32_t)sv.w ? si.plane[0].width : (uint32_t)sv.w;
 		uint32_t h = si.plane[0].height < (uint32_t)sv.h ? si.plane[0].height : (uint32_t)sv.h;
 		uint32_t cw = si.plane[1].width * 2u < w ? si.plane[1].width * 2u : w;
@@ -3802,8 +3792,8 @@ sv_enc_handle_frame(const struct sweet_venus_msg *m)
 		} else {
 			for (uint32_t r = 0; r < ch; r++) memcpy(dc + (size_t)r * st, sc + (size_t)r * cb, cw);
 		}
-		sweet_venus_surf_unlock(si.handle, true);
-		sweet_venus_surf_release(si.handle);
+		nami_surface_cpu_unlock(si.handle, true);
+		nami_surface_cpu_release(si.handle);
 		sv_enc_indone(m->seq, m->surface, 0, 0);
 		if (sv_enc_etb_slot(k, 0, 0, 0, ts_us, tag, idr) != 0) {
 			return -EIO;

@@ -292,6 +292,23 @@ nami_cpu_topo_lookup_xnu_type(const struct nami_cpu_topo *topo, uint64_t mpidr, 
 	return -1;
 }
 
+int
+nami_cpu_topo_lookup_tier_index(const struct nami_cpu_topo *topo, uint64_t mpidr, uint32_t cpu_id)
+{
+	if (topo == NULL || !topo->valid) {
+		return -1;
+	}
+	for (uint32_t i = 0; i < topo->num_cpus; i++) {
+		if (topo->cpus[i].mpidr == mpidr) {
+			return (int)topo->cpus[i].tier_index;
+		}
+	}
+	if (cpu_id < topo->num_cpus) {
+		return (int)topo->cpus[cpu_id].tier_index;
+	}
+	return -1;
+}
+
 static const struct nami_cpu_info *
 nami_ct_match_fdt(const struct nami_cpu_topo *fdt_topo, uint64_t mpidr, uint32_t cpu_id)
 {

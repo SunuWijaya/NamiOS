@@ -44,6 +44,7 @@ void     nami_log_read_ring(uint64_t from, void *dst, uint32_t len);
 void     nami_log_set_lastlog(const char *summary);
 uint64_t nami_log_abs_to_ms(uint64_t abs);
 
+void     nami_log_kick(void);
 void     sweet_log_append(const char *c, int size);
 void     sweet_log_kick(void);
 void     sweet_log_mirror_start(void);

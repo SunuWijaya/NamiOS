@@ -114,6 +114,7 @@ hm_ubwc_standin_draws(void)
 			if (k->trial) {
 				buffer->_hmStandinKey = buffer->_hmStandinKey == 0 || buffer->_hmStandinKey == *key ? *key : 1;
 				buffer->_hmStandinUsed = use;
+				hakios_metal_cb_set_gpu_stamps([buffer hakiosCommandBuffer], 1);
 			}
 		}
 		if (!use) {
@@ -554,6 +555,9 @@ HM_REFUSES_OUT_LOUD
 	hakios_metal_cb_set_gmem_off(_cb, hm_gmem_off());
 	hakios_metal_cb_set_gmem_tuned(_cb, (hm_gmem_off() & 8) == 0);   /* metal_gmem_off's 8: GMEM wherever a pass can have it */
 	hakios_metal_cb_set_profile_draws(_cb, hm_fps_draws() || hm_prof_level() >= 3);   /* (ws-hm-sbar) HM_PROF=3 */
+	if (hm_fps_on() || hm_pool_log_on() || hm_prof_level() >= 1 || hm_trace_on() || hm_timeline_on()) {
+		hakios_metal_cb_set_gpu_stamps(_cb, 1);
+	}
 	return self;
 }
 
@@ -786,10 +790,28 @@ HM_REFUSES_OUT_LOUD
 
 /* --- the encoders --- */
 
+- (void)hakiosComputeEncoderEnded
+{
+	_hmComputeCoalesceOpen = YES;
+}
+
+- (void)hakiosCloseComputeCoalesce
+{
+	if (_hmComputeCoalesceOpen) {
+		_hmComputeCoalesceOpen = NO;
+		hm_perf_end(_cb, nil);
+	}
+}
+
 - (id)computeCommandEncoder
 {
 	HMT(HMT_PASS, self);   /* (redfin hm-trace) */
-	hm_perf_begin(_cb, 2);   /* (ws-hm-perf) HM_PERF */
+	if (_hmComputeCoalesceOpen) {
+		/* (GPU-51 G1.5) Coalesce back-to-back compute encoders into the active compute batch (no perf pass split). */
+		_hmComputeCoalesced++;
+	} else {
+		hm_perf_begin(_cb, 2);   /* (ws-hm-perf) HM_PERF */
+	}
 	if (__builtin_expect(hakios_metal_framecap_active(), 0)) {
 		hakios_metal_framecap_cb_event(_cb, 12, 3, 0, 0, 0, NULL, NULL, NULL, NULL, 0);
 	}
@@ -799,20 +821,19 @@ HM_REFUSES_OUT_LOUD
 /* serial and concurrent dispatch are the same thing on one ring that runs a buffer's commands in order */
 - (id)computeCommandEncoderWithDispatchType:(MTLDispatchType)type
 {
-	HMT(HMT_PASS, self);   /* (redfin hm-trace) */
 	(void)type;
 	return [self computeCommandEncoder];
 }
 
 - (id)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)descriptor
 {
-	HMT(HMT_PASS, self);   /* (redfin hm-trace) */
 	(void)descriptor;   /* its sample buffer attachments name counters this GPU does not publish */
 	return [self computeCommandEncoder];
 }
 
 - (id)blitCommandEncoder
 {
+	[self hakiosCloseComputeCoalesce];
 	HMT(HMT_PASS, self);   /* (redfin hm-trace) */
 	hm_perf_begin(_cb, 3);   /* (ws-hm-perf) HM_PERF */
 	if (__builtin_expect(hakios_metal_framecap_active(), 0)) {
@@ -1405,6 +1426,7 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
  * no clearer in the earlier plug-in, and a nil texture in a drawable was what cost it most -- here the nil is said.) */
 - (id)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor
 {
+	[self hakiosCloseComputeCoalesce];
 	HMT(HMT_PASS, self);   /* (redfin hm-trace) */
 	struct hakios_metal_render_pass pass;
 	NamiMetalTexture *texture = nil;
@@ -1474,6 +1496,7 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 /* a parallel encoder splits one pass across threads, each sub-encoder its own object (NamiMetalParallelRenderCommandEncoder) */
 - (id)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor
 {
+	[self hakiosCloseComputeCoalesce];
 	HMT(HMT_PASS, self);   /* (redfin hm-trace) */
 	struct hakios_metal_render_pass pass;
 	NamiMetalTexture *texture = nil;
@@ -2308,12 +2331,12 @@ static struct {
 } hm_pf = { PTHREAD_MUTEX_INITIALIZER };
 
 int64_t
-hm_pf_cont_ns(void)    /* the core's transport clock (iokit_transport.cpp nowNs: mach_continuous_time) */
+hm_pf_cont_ns(void)    /* (GPU-51 Perf #8) matches NativeAdreno::nowNs(): mach_absolute_time() in ns */
 {
 	static mach_timebase_info_data_t tb;
 
 	if (tb.denom == 0) mach_timebase_info(&tb);
-	return (int64_t)(mach_continuous_time() * tb.numer / tb.denom);
+	return (int64_t)((__uint128_t)mach_absolute_time() * tb.numer / tb.denom);
 }
 
 /* a command buffer made: began = before the slot wait, made = after it */
@@ -2558,6 +2581,7 @@ hm_completed(hakios_metal_cb *cb, void *context)
 
 - (void)commit
 {
+	[self hakiosCloseComputeCoalesce];
 	/* (ws-hm-camfix) alive until -commit returns, whatever its completion and the handlers it runs release (Metal's
 	 * guarantee; mediaserverd's Espresso crashed in -hakiosDeliverScheduled on a buffer freed during the commit) */
 	__atomic_add_fetch(&hmGpu16LastCommitStep, 1, __ATOMIC_RELAXED);
@@ -2961,6 +2985,7 @@ hm_sched_complete(void)
 
 - (void)encodeSignalEvent:(id)event value:(uint64_t)value
 {
+	[self hakiosCloseComputeCoalesce];
 	if (![event isKindOfClass:[NamiMetalEvent class]]) {
 		hm_print("refused: a signal of a %s, not an event of this device; the command buffer is failed\n", class_getName(object_getClass(event)));
 		hakios_metal_cb_refuse(_cb, "a signal of an event that is not this device's");
@@ -2972,6 +2997,7 @@ hm_sched_complete(void)
 
 - (void)encodeWaitForEvent:(id)event value:(uint64_t)value
 {
+	[self hakiosCloseComputeCoalesce];
 	if (![event isKindOfClass:[NamiMetalEvent class]]) {
 		hm_print("refused: a wait for a %s, not an event of this device; the command buffer is failed\n", class_getName(object_getClass(event)));
 		hakios_metal_cb_refuse(_cb, "a wait for an event that is not this device's");

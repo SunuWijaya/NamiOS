@@ -733,18 +733,16 @@ sweet_stall_dump_req(int how)
  * SPI (a level interrupt that stays up until a pet) and returns; the bite still comes at 30 s as before.
  */
 #include <pexpert/arm64/nami_board.h>
+#include <arm64/nami_gic_spi.h>
 #define SS_WDT_HZ       32765u
 static uint32_t ss_wdt_intid;
-extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
-extern void sweet_spi_mask(uint32_t intid, bool masked);
-extern bool sweet_spi_route_any(uint32_t intid);
 static volatile uint32_t *ss_wdt;
 static uint32_t ss_barks;
 
 static void
 ss_bark_irq(__unused void *arg)
 {
-	sweet_spi_mask(ss_wdt_intid, true);
+	nami_gic_irq_set_mask(ss_wdt_intid, true);
 	uint64_t now = mach_absolute_time();
 	int me = cpu_number();
 	ss_barks++;
@@ -794,12 +792,12 @@ sweet_stall_wdt_setup(volatile uint32_t *wdt)
 		return;
 	}
 	ss_wdt = wdt;
-	if (!sweet_spi_attach(ss_wdt_intid, false, ss_bark_irq, NULL)) {
+	if (nami_gic_irq_attach(ss_wdt_intid, NAMI_GIC_IRQ_LEVEL_HIGH, ss_bark_irq, NULL) != 0) {
 		printf("SWEET STALL: WDT bark: SPI %u not attached\n", ss_wdt_intid);
 		ss_wdt = NULL;
 		return;
 	}
-	bool any = sweet_spi_route_any(ss_wdt_intid);
+	bool any = nami_gic_irq_set_affinity(ss_wdt_intid, NAMI_GIC_IRQ_AFFINITY_ANY) == 0;
 	wdt[0x10 / 4] = nb;             /* BARK_TIME; BITE_TIME untouched */
 	wdt[0x08 / 4] = en | 2;         /* bark interrupt on; enable bit kept */
 	__asm__ volatile ("dsb sy" ::: "memory");

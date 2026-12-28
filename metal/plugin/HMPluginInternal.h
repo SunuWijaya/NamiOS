@@ -185,7 +185,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (id)newPipelineLibraryWithFilePath:(NSString *)path error:(NSError **)error;
 @end
 
-/* (GPU-44) the capability table's answers (_MTLDevice's own), which HM_3D_CAPS=0 falls back to */
+/* (GPU-44, GPU-53) the capability table's answers (_MTLDevice's own), which HM_3D_CAPS=0 / HM_PARITY_CAPS=0 fall back to */
 @interface _MTLDevice (NamiMetalCaps)
 - (BOOL)supportsBaseVertexInstanceDrawing;
 - (BOOL)supportsTextureSwizzle;
@@ -195,6 +195,27 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (BOOL)supportsLayeredRendering;
 - (BOOL)supportsViewportAndScissorArray;
 - (NSUInteger)maxViewportCount;
+- (BOOL)supports32BitFloatFiltering;
+- (BOOL)supportsSIMDReduction;
+- (BOOL)supportsSIMDShufflesAndBroadcast;
+- (BOOL)supportsSIMDShuffleAndFill;
+- (BOOL)supportsQuadShufflesAndBroadcast;
+- (BOOL)supportsQuadGroup;
+- (BOOL)supportsSIMDGroup;
+- (BOOL)supportsArrayOfTextures;
+- (BOOL)supportsWritableArrayOfTextures;
+- (BOOL)supportsReadWriteTextureArguments;
+- (BOOL)supportsReadWriteTextureArgumentsTier2;
+- (MTLReadWriteTextureTier)readWriteTextureSupport;
+- (NSUInteger)maxComputeTextures;
+- (NSUInteger)maxFragmentTextures;
+- (BOOL)supportsMemorylessRenderTargets;
+- (BOOL)supportsBCTextureCompression;
+- (BOOL)isBCTextureCompressionSupported;
+- (BOOL)supportsTexture2DMultisampleArray;
+- (BOOL)supportsBufferWithIOSurface;
+- (BOOL)supportsProgrammableBlending;
+- (NSUInteger)maxFramebufferStorageBits;
 @end
 
 @interface NamiMetalDevice : _MTLDevice {
@@ -216,6 +237,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 @interface NamiMetalBuffer : _MTLResource {
 	NamiMetalDevice *_device;
 	hakios_metal_buffer *_buffer;
+	IOSurfaceRef _iosurface;                 /* (GPU-53) non-NULL when created via newBufferWithIOSurface: */
 	/* a no-copy buffer's own pages and the block Metal promises to call when the buffer goes (see
 	 * -newBufferWithBytesNoCopy:...) */
 	void (^_deallocator)(void *, NSUInteger);
@@ -231,6 +253,8 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 }
 - (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device length:(NSUInteger)length;
 - (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device existingBuffer:(hakios_metal_buffer *)buf callerBytes:(void *)bytes length:(NSUInteger)length writable:(BOOL)writable;
+- (instancetype)initWithHakiosDevice:(NamiMetalDevice *)device iosurface:(IOSurfaceRef)surface buffer:(hakios_metal_buffer *)buf;
+- (IOSurfaceRef)iosurface;
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (void)hakiosSetCountedHeap:(NamiMetalHeap *)heap bytes:(NSUInteger)bytes;
 - (BOOL)hakiosHasCallerBytes;
@@ -657,6 +681,8 @@ struct hm_standin_kind {
 	int _hmDone, _hmWbDone;                  /* (ws-hm-defer) its completed handlers / write-backs taken (atomic) */
 	int64_t _hmCallerNs;                     /* (ws-hm-defer) hm's time on the caller's thread for it (HM_PROF>=2, atomic) */
 	int32_t _hmSpecSyncMs;                   /* (GPU-23) atomic ms spent in offscreen-RT sync specialisations in this CB */
+	BOOL _hmComputeCoalesceOpen;             /* (GPU-51 G1.5) prior encoder was compute; next compatible compute coalesces */
+	unsigned _hmComputeCoalesced;            /* (GPU-51 G1.5) count of coalesced back-to-back compute encoders in this CB */
 }
 - (instancetype)initWithHakiosQueue:(NamiMetalCommandQueue *)queue;
 - (NamiMetalBuffer *)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
@@ -670,6 +696,8 @@ struct hm_standin_kind {
 - (BOOL)hakiosAddWriteBack:(id)texture blit:(BOOL)blit;   /* (ws-hm-alib) HM_BLIT_WB */
 - (BOOL)hakiosTrackBufferWriteBack:(NamiMetalBuffer *)buffer;
 - (BOOL)hakiosTrackPlaneWritten:(NamiMetalTexture *)texture;
+- (void)hakiosComputeEncoderEnded;       /* (GPU-51 G1.5) */
+- (void)hakiosCloseComputeCoalesce;      /* (GPU-51 G1.5) */
 @end
 
 /* A parallel render encoder: one pass whose draws come from several sub-encoders, filled on any thread in any order and

@@ -65,10 +65,13 @@ LICENSE_FILES = {
     "metal/NOTICE": "Mesa / Freedreno code in NamiMetal.bundle (MIT)",
     "phone/audio/LICENSE.HackiOS": "RedwoodAudio.driver (MIT)",
     "phone/store/LICENSE.GPL-3.0": "namifpcd (GPL-3.0; source: phone/store/sweetfpcd.c and sweetfp.c)",
+    "phone/tools/LICENSE.dash": "dash 0.5.12 shell (BSD-3-Clause)",
+    "phone/tools/LICENSE.dropbear": "Dropbear SSH 2022.83 (MIT)",
+    "phone/tools/LICENSE.toybox": "Toybox 0.8.11 utilities (0BSD)",
     "tools/pacstrip/LICENSE.HakiOS": "pacstrip (MIT)",
 }
 # Allowed in a pack, but their licence texts are not in this repository yet.
-UNLICENSED_BINS = frozenset({"dash", "dropbearmulti", "toybox", "toybox-full"})
+UNLICENSED_BINS: frozenset[str] = frozenset()
 
 # Open-source userland files installed into rootfs (relative to rootfs /); kernel & Metal checked via helpers
 OSS_REQUIRED_COMPONENTS = (

@@ -128,7 +128,7 @@ SYSCTL_PROC(_nami_sched, OID_AUTO, cpu_topology, CTLTYPE_STRING | CTLFLAG_RD | C
     "Runtime and FDT per-CPU MPIDR, cluster, tier, and capacity-dmips-mhz topology");
 SYSCTL_PROC(_nami_sec, OID_AUTO, hw_pac, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nami_sec_hw_pac, "I",
-    "Hardware ARMv8.3+ Pointer Authentication present (ID_AA64ISAR1_EL1.{APA,API,GPA,GPI})");
+    "Hardware ARMv8.3+/v9 Pointer Authentication present (ID_AA64ISAR1_EL1.{APA,API,GPA,GPI} / ID_AA64ISAR2_EL1.{APA3,GPA3})");
 SYSCTL_PROC(_nami_sec, OID_AUTO, nopac_compat, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nami_sec_nopac_compat, "I",
     "Non-PAC arm64e compatibility mode active (1 when !hw_pac or nami.sec.force_nopac=1)");
@@ -154,9 +154,10 @@ nami_board_post_vm_init(void)
 	if (nami_board_missing()[0] != '\0') {
 		printf("NAMI BOARD: missing keys: %s\n", nami_board_missing());
 	}
-	printf("NAMI SEC: hw_pac=%d nopac_compat=%d isar1=0x%llx\n",
+	printf("NAMI SEC: hw_pac=%d nopac_compat=%d isar1=0x%llx isar2=0x%llx\n",
 	    nami_sec_hw_pac() ? 1 : 0, nami_sec_nopac_compat() ? 1 : 0,
-	    (unsigned long long)nami_sec_isar1());
+	    (unsigned long long)nami_sec_isar1(),
+	    (unsigned long long)nami_sec_isar2());
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, nami_board_post_vm_init);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

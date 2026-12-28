@@ -24,8 +24,10 @@
 #include <sys/proc.h>
 #include <kern/kalloc.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
 #include <arm/cpu_number.h>
+#include <os/atomic_private.h>
 #include <libkern/libkern.h>
 #include "nami_kpi.h"
 
@@ -176,25 +178,40 @@ sweet_pmu_resume(void)
 	}
 }
 
+struct pmu_xcall_ctx {
+	int      on;
+	uint32_t sync;
+};
+
 static void
 pmu_xcall_set(void *arg)
 {
+	struct pmu_xcall_ctx *ctx = (struct pmu_xcall_ctx *)arg;
 	unsigned c = (unsigned)cpu_number();
-	int on = (int)(intptr_t)arg;
-	if (c >= PMU_NCPU) {
-		return;
-	}
-	struct pmu_cpu *p = &pmu[c];
-	pmu_program(p, 0);
-	if (on) {
-		bzero(p->sum, sizeof(p->sum));
-		p->lost = 0;
-		bzero(p->slot, sizeof(p->slot));
-		for (unsigned i = 0; i < PMU_SLOTS; i++) {
-			p->slot[i].pid = -1;
+	int on = ctx->on;
+	if (c < PMU_NCPU) {
+		struct pmu_cpu *p = &pmu[c];
+		pmu_program(p, 0);
+		if (on) {
+			bzero(p->sum, sizeof(p->sum));
+			p->lost = 0;
+			bzero(p->slot, sizeof(p->slot));
+			for (unsigned i = 0; i < PMU_SLOTS; i++) {
+				p->slot[i].pid = -1;
+			}
+			pmu_program(p, on);
 		}
-		pmu_program(p, on);
 	}
+	if (os_atomic_dec(&ctx->sync, relaxed) == 0) {
+		thread_wakeup((event_t)&ctx->sync);
+	}
+}
+
+static void
+pmu_broadcast_set(int on)
+{
+	struct pmu_xcall_ctx ctx = { .on = on, .sync = 0 };
+	cpu_broadcast_xcall(&ctx.sync, TRUE, pmu_xcall_set, &ctx);
 }
 
 #include "nami_pmu.h"
@@ -213,9 +230,9 @@ sysctl_sweet_pmu SYSCTL_HANDLER_ARGS
 	}
 	sweet_pmu_on = 0;
 	nami_pmu_set_active(0);
-	nami_kpi_cpu_broadcast_xcall_simple(TRUE, pmu_xcall_set, NULL);
+	pmu_broadcast_set(0);
 	if (value) {
-		nami_kpi_cpu_broadcast_xcall_simple(TRUE, pmu_xcall_set, (void *)(intptr_t)value);
+		pmu_broadcast_set(value);
 		pmu_t0 = mach_absolute_time();
 		sweet_pmu_on = value;
 		nami_pmu_set_active(value);

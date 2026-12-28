@@ -2,33 +2,27 @@
 
 <img src="docs/assets/logo.svg" alt="NamiOS" width="440">
 
-<h3>NamiOS — Generic, Kext-Based Native iOS 27.3 for Qualcomm Snapdragon</h3>
+<h3>Native iOS 27.3 on Android phones: one generic kernel, and every driver a drop-in kext</h3>
 
-[Status](#status) · [Modular & kext design](#modular--kext-design) · [Porting to your device](#porting-to-your-device) · [Building & releasing kexts](#building-creating-and-releasing-kexts) · [Contributing](CONTRIBUTING.md) · [How it works](#how-it-works) · [Architecture](docs/namios-architecture.md) · [Tasks](tasks/INDEX.md) · [Layout](#layout)
+[Status](#status) · [Install](#install-it) · [Port it to your phone](#port-it-to-your-phone) · [Drivers as kexts](#drivers-are-kexts) · [Build](#build-from-source) · [How it works](#how-it-works) · [All docs](docs/README.md) · [Contributing](CONTRIBUTING.md)
 
 <img src="docs/assets/hero.webp" alt="NamiOS running native iOS 27.3: App Library, Home Screen and Control Centre" width="900">
 
 </div>
 
-**NamiOS** is a **generic, kext-based** native port of iOS 27.3 (`24C69`) targeting **Qualcomm Snapdragon** (and
-extensible to other ARM64 devices). It boots a single **board-agnostic ARM64 boot shim and device-agnostic XNU base
-kernel** (`MACHINE_CONFIG=NAMI`, zero hardcoded board facts, proven booting with `0/52` hardware drivers on QEMU `virt`)
-— discovering SoC hardware from the bootloader's live Linux FDT and declarative device packs
-(`devices/<codename>/device.toml`) across strictly layered, versioned **`core/` ← `qcom/` / `periph/` kext
-interconnects** and a standalone Adreno Metal driver (`NamiMetal.bundle`).
+**NamiOS runs iOS 27.3 (`24C69`) directly on the phone's hardware,** without an emulator or virtual machine. It is built from Apple's
+open-source XNU kernel, drivers for Qualcomm Snapdragon chips, and a Metal driver for Adreno GPUs.
 
-| | |
-|---|---|
-| **Target architecture** | Generic ARM64 / Qualcomm Snapdragon (Adreno A6xx, Hexagon ADSP, WCN399x, MPSS/IPA, UFS); current verified reference: Pixel 5 (`redfin` / SM7250); bring-up in progress: POCO F4 / Redmi K40S (`munch` / SM8250-AC) |
-| **Kext architecture** | One-way `core/` ← `qcom/` / `periph/` layering (`call: 0, kpi: 0, qcom→periph: 0`), Apple kext-exported KPIs + `core/nami_kpi`, `36/36` versioned `NAMI_ABI_HEADER` ops tables, **17 modular drop-in `.kext` bundles** (2 generic `NamiCoreCrypto`/`NamiAMFI`, 7 `Qcom*` IP blocks, 8 optional `Nami*` peripheral ICs) prelinked onto a zero-driver `NAMI_NO_DRIVERS=1` base kernel (`SYS-29`/`SYS-31`/`SYS-33`/`SYS-34`) |
-| **iOS build** | iOS 27.3 (`24C69`), declarative iOS persona & ADT hardware overrides (`devices/<codename>/device.toml` → `tools/mkadt.py`) |
-| **Kernel** | Generic XNU `xnu-12377.121.6` + NamiOS (`MACHINE_CONFIG=NAMI`, `0` Apple `crypto` diffs, live FDT + `/chosen/nami-board`, `nami.*` sysctls, `Nami*` IOKit) |
-| **GPU** | **NamiMetal** (`metal/` → `NamiMetal.bundle`, standalone Adreno Metal driver on Mesa 25.0.7) + Adreno A618/A620/A635/A640 catalog & dynamic `NamiGPUCaps` handshake |
-| **Releases** | Zero-proprietary OSS prereleases on [GitHub Releases](https://github.com/DenialOfGravity/NamiOS/releases) (`namios-oss-*.tar.gz`, `namios-kexts-*.tar.gz`, `nami-kext-sdk-*.tar.gz`, `SHA256SUMS`) |
+**It is kext-based.** The kernel is generic: the same for every phone, and without any drivers. Each driver is a separate **kext** (kernel extension, a
+`.kext` file) that you can add, swap or leave out without rebuilding the kernel. A phone is a list of kexts plus a small data file, and the
+rest of the hardware is read at boot from the phone's own device tree. [How the kexts work](#drivers-are-kexts) ·
+[Write and build one](docs/building-and-releasing-kexts.md)
+
+The reference phone is the **Google Pixel 5** (`redfin`), which uses 17 kexts.
 
 > [!WARNING]
-> Work in progress, not a daily driver. No prebuilt images are provided; flashing the wrong partition can brick your
-> device or wipe your data.
+> Work in progress, not a daily driver. There are no ready-made images: you build one from your own iOS and phone files. Writing to the
+> wrong partition can destroy the phone or erase your data.
 
 <div align="center">
 <img src="docs/assets/gallery.webp" alt="NamiOS running Settings, Clock and Touch ID settings" width="900">
@@ -36,174 +30,137 @@ interconnects** and a standalone Adreno Metal driver (`NamiMetal.bundle`).
 
 ## Status
 
-As of 28 December 2026 (verified on the `redfin` / SM7250 reference hardware). Live work and priorities live in
-[tasks/INDEX.md](tasks/INDEX.md) and [docs/devices/redfin.md](docs/devices/redfin.md).
+As of 28 December 2026, on the Pixel 5. Details per part: [docs/devices/redfin.md](docs/devices/redfin.md). Current work:
+[tasks/INDEX.md](tasks/INDEX.md).
 
-### Bring-up: POCO F4 / Redmi K40S (`munch`)
+### Works
 
-Experimental, RAM-only bring-up started 28 December 2026 on SM8250-AC / Snapdragon 870 / Adreno 650.
-
-| Area | Status |
+| | |
 |---|---|
-| **Device pack** | [`devices/munch/`](devices/munch/README.md) is an experimental FDT-first pack selecting 9 existing generic/Qcom kexts |
-| **Boot path** | Boot header v1/gzip packaging and appended-DTB handoff added to the generic shim (host-tested); first `fastboot boot` probe was accepted by ABL, shim/FDT log not yet captured — not yet `verified (driver)` |
-| **Kernel / iOS** | XNU/iOS not booted on munch yet; UFS/DSU rootfs (32 GiB DSU plan), L11R display, FT3658U touch, Adreno 650 Metal, audio, Wi-Fi/BT, modem, sensors and camera remain to be brought up |
+| **Start and storage** | Starts from the boot slot or from RAM, uses all 8 cores, read/write APFS, keeps the clock across restarts |
+| **System and apps** | Lock Screen, Home Screen, Control Centre, widgets, Settings, Safari, Photos, Maps, Notes, Clock, Calendar |
+| **Display and touch** | 90 Hz, touch, brightness slider, Auto-Brightness |
+| **Graphics** | Metal on the Adreno 620, Liquid Glass, 3D wallpapers |
+| **Wi-Fi** | WPA2 networks, reconnects after a restart |
+| **Cellular** | SIM with PIN, VoLTE and 3G calls, SMS, MMS, LTE data |
+| **Touch ID** | Enrolling, unlocking, passcode |
+| **Sound and haptics** | Stereo speakers, microphone, system haptics, Bluetooth music |
+| **Sensors, torch, location** | Motion, compass, pressure, proximity and light sensors, torch, satellite and Wi-Fi positioning |
+| **Video** | H.264 and HEVC in hardware, both playing and recording, video in Safari, HDR |
+| **Apple Account and App Store** | Signing in and out, iCloud menu, iCloud Photos, installing and running App Store apps |
+| **Power** | Charging, battery level, auto-lock, system sleep |
 
-### Working
+### Partly works
 
-| Subsystem | Details |
-|---|---|
-| **Boot & storage** | Boots from the device's boot slot (and RAM-boot via `fastboot`), multi-cluster AMP/SMP, R/W APFS rootfs (`core/nami_blkdev` + UFS), USB Ethernet |
-| **UI & system apps** | Lock Screen, Home Screen, Control Centre, widgets, Settings, Safari, Photos, Maps, Notes, Clock, Calendar |
-| **Display & touch** | 90 Hz OLED scanout (`core/nami_display` + pluggable `core/nami_panel`), touchscreen, brightness slider, Auto-Brightness |
-| **Graphics** | Hardware-accelerated Metal on Adreno A6xx (`NamiMetal.bundle`), Liquid Glass, 3D wallpapers |
-| **Wi-Fi** | WPA2 networks (`core/nami_wlan` + WCN399x) with automatic reconnect after reboot |
-| **Cellular** | Physical SIM + PIN unlock, VoLTE and 3G voice calls, SMS, MMS, LTE mobile data (`core/nami_baseband` + MPSS/IPA) |
-| **Touch ID** | Fingerprint sensor enrollment/unlock and passcode (`core/nami_touchid`) |
-| **Audio & haptics** | Stereo speakers, microphone, system haptics (`core/nami_audio`, `core/nami_haptic`) |
-| **Sensors & flashlight** | Accelerometer, gyroscope, compass, barometer, proximity, ALS, Control Centre torch |
-| **Location** | Hardware GNSS/GPS (GPS, Galileo, GLONASS, BeiDou) and Wi-Fi positioning |
-| **Power** | Charging, battery fuel gauge, auto-lock, CPU idle and Qualcomm AOSS system sleep |
-| **HEIC images** | Single-tile and multi-tile (`>512 px`) HEIC decoding via software VideoToolbox and `AppleM2ScalerCSCDriver` |
-
-### Partial
-
-| Subsystem | Working | Missing / broken |
+| | Works | Missing |
 |---|---|---|
-| **Apple Account & App Store** | Apple Account in Settings (with device list), App Store sign-in, search, downloading/installing apps (`STDRDL` redownloads and free `STDQ` Get), and running downloaded App Store apps via `sapd` + exec-time shim (no modified Apple binaries on disk) | iCloud sync/menus (requires FairPlay Absinthe/SEP) |
-| **Bluetooth** | Pairing and A2DP audio playback | Audio was glitchy in the last hands-on test |
-| **Camera** | Torch; preview, photos (HEIC) and 1080p video with sound from the back (0.5x, 1x, 2x) and front cameras in test builds | Faster preview (now 10-19 fps, processor-rendered) through the hardware image path; heat while filming; hands-on check ([SYS-04](tasks/SYS-04.md)) |
-| **Hardware video** | H.264 and HEVC (8/10-bit) decoding and H.264/HEVC encoding through VideoToolbox, video in Safari, in test builds; source in `phone/video` | Hands-on check ([SYS-04](tasks/SYS-04.md)) |
-| **NFC** | ST54J controller probes and initializes over I2C | `nfcd` / CoreNFC tag reading in iOS ([SYS-06](tasks/SYS-06.md)) |
+| **Camera** | Preview, photos and 1080p video with sound from all three cameras. Since 28 December pictures go through the image hardware: about 25 fps for the main camera, with less than half the CPU load | A hands-on check of picture quality, smoothness and heat ([SYS-40](tasks/SYS-40.md)); photos still use the slower path |
+| **Bluetooth** | Pairing, music | Calls, ringtone and Bluetooth LE accessories are not checked ([SYS-07](tasks/SYS-07.md)) |
+| **NFC** | The chip answers | Reading tags in iOS ([SYS-06](tasks/SYS-06.md)) |
+| **Charging** | Up to 10 W over USB | Fast and wireless charging ([PWR-26](tasks/PWR-26.md)) |
 
-### Open work
+### Next
 
-- **Camera frame rate (hardware NV12 path) and the hands-on check of camera and video** ([SYS-04](tasks/SYS-04.md))
-- **NFC userland (`nfcd` / CoreNFC)** ([SYS-06](tasks/SYS-06.md))
-- **Bluetooth A2DP glitch fixes & HFP/BLE polish** ([SYS-07](tasks/SYS-07.md))
-- **Wi-Fi calling** ([TEL-07](tasks/TEL-07.md)) and **cellular IPv6 / Dual-SIM** ([TEL-09](tasks/TEL-09.md))
-- **Standby battery life** — cutting Wi-Fi wakeups during AOSS sleep ([PWR-03](tasks/PWR-03.md), [PWR-24](tasks/PWR-24.md))
-- **GPU stability, 4x MSAA, and Metal 3/4 gaps** ([GPU-47](tasks/GPU-47.md)–[GPU-55](tasks/GPU-55.md))
-- **CoreAnimation frame pacing** with hardware presentation timestamps ([DSP-18](tasks/DSP-18.md))
+- An installed phone that restarts without a computer ([INS-03](tasks/INS-03.md), [KRN-22](tasks/KRN-22.md))
+- Longer standby: fewer wake-ups from Wi-Fi ([PWR-03](tasks/PWR-03.md))
+- Faster 4x MSAA and more of Metal 3 and 4 ([GPU-52](tasks/GPU-52.md), [GPU-54](tasks/GPU-54.md), [GPU-55](tasks/GPU-55.md))
+- Release build of the kernel, without development checks ([KRN-20](tasks/KRN-20.md))
+- HDR video under controls ([DSP-23](tasks/DSP-23.md)), Wi-Fi calling ([TEL-07](tasks/TEL-07.md)), IPv6 and dual SIM ([TEL-09](tasks/TEL-09.md))
 
-## Modular & kext design
+### Other phones
 
-NamiOS is built around a **generic ARM64/Qualcomm base kernel and a kext-ready driver architecture** so one generic boot
-shim, one generic XNU kernel binary, and pluggable hardware drivers can target many Snapdragon devices without forking
-XNU or hardcoding per-phone constants (`SYS-11`–`SYS-30`):
+| Phone | State |
+|---|---|
+| **POCO F4 / Redmi K40S (`munch`)** | Experimental RAM-only bring-up started 28 December 2026 on SM8250-AC / Snapdragon 870 / Adreno 650. The device pack selects 9 existing generic/Qcom kexts; the first XNU payload boots to the BSD root mount (kernel log captured, `vtimer_intid` live-FDT fix) with UFS root device working. Rootfs (32 GiB DSU plan), L11R display, FT3658U touch, Adreno 650 Metal, audio, Wi-Fi/BT, modem, sensors and camera remain to be brought up: [`devices/munch/README.md`](devices/munch/README.md) |
+| Pixel 4a 5G, Pixel 5a, Pixel 4a, Pixel 4 | A device pack that builds. **Nobody has started one yet**, and their panel and touch drivers are missing |
+| Other Snapdragon phones | `tools/fdt-to-device.py` makes a starter pack from the phone's device tree |
+| Exynos, Tensor, MediaTek | The shim and kernel are prepared and tested in QEMU. No drivers, no Metal |
 
-- **Device-agnostic kernel & declarative board packs (`SYS-11`, `SYS-18`, `SYS-21`):** The default `--generic` build
-  compiles **zero** board-specific hardware facts into the kernel (`tools/gen-board.py` emits only the generic key schema
-  in `nami_board_gen.h`). SoC addresses, GIC INTIDs, SMMU stream IDs, 1/2/3-tier CPU topology (`core/nami_cpu_topo`),
-  runtime `ID_AA64ISAR1_EL1` PAC detection, declarative iOS persona & ADT hardware overrides (`devices/<codename>/device.toml`
-  → `tools/mkadt.py`), and GPU → Metal capability negotiation (`NamiGPUCaps` / `nami.gpu.caps`) are all resolved at boot.
-- **Boot-time live Linux FDT discovery (`SYS-13`, `SYS-19`):** The generic boot shim hands the Android bootloader's live
-  Linux FDT (`NAMIFDT`) to XNU alongside the Apple Device Tree (ADT). Vendor-neutral `core/nami_fdt` parses standard
-  FDT properties while Qualcomm-specific resolvers (`qcom/nami_qcom_fdt.c`) self-register via `__DATA_CONST,__nami_fdt`
-  (zero Qualcomm strings in `core/`), discovering SoC MMIO/IRQs/SMMU streams/OPPs directly from the device's own FDT.
-- **Kext-based one-way layering, KPI hygiene & versioned ABIs (`SYS-12`, `SYS-23`, `SYS-29`, `SYS-31`, `SYS-33`, `SYS-34`):**
-  Kernel code is split into `core/` (generic Darwin/iOS compat, ranked `__nami_init` startup, `nami_log`, `nami_fdt`,
-  ops registries), `qcom/` (reusable Qualcomm IP blocks), and `periph/` (discrete board ICs). Calls go strictly one way
-  (`qcom/`/`periph/` → `core/`, **`call: 0`, `kpi: 0`, `qcom -> periph: 0`** enforced by
-  [`tools/layer-audit.py`](tools/layer-audit.py)). All **36/36** `core/nami_*.h` ops/registration structs embed
-  `NAMI_ABI_HEADER` (`abi_version` + `struct_size`, plus `nami_kpi_abi_version()`), verified by
-  [`tools/check-nami-abi.py`](tools/check-nami-abi.py). Even BearSSL/PRNG (`NamiCoreCrypto.kext`, erasing all 6 Apple
-  `crypto` file diffs to `0`) and AMFI (`NamiAMFI.kext`) load as generic drop-in kexts alongside 7 `Qcom*` IP-block
-  kexts and 8 independently optional `Nami*` peripheral-IC kexts.
-- **Pluggable subsystem interconnects & reusable Qualcomm driver families (`SYS-14`–`SYS-17`, `SYS-20`, `SYS-22`, `SYS-25`–`SYS-27`):**
-  Vendor-neutral core boundaries decouple iOS services from hardware backends — block storage (`core/nami_blkdev`),
-  display scanout modifiers & OLED panel/DPU ops (`core/nami_display`, `core/nami_panel`), camera (`core/nami_camera`),
-  hardware video codecs (`core/nami_video`), Wi-Fi (`core/nami_wlan`), Bluetooth (`core/nami_bt`), and baseband
-  (`core/nami_baseband`) — paired with runtime-catalog / FDT-bound Qualcomm drivers (`rpmh`, SPMI v5/v7, `nami_geni`,
-  `nami_tlmm`, `tsens`, `cpufreq`, Adreno A6xx `qcom/nami_a6xx_catalog.h`, DWC3 USB, version-keyed IPA/MPSS, WCN399x
-  Wi-Fi/BT, ADSP audio, and 9 peripheral ICs/PMICs).
-- **Board-agnostic ARM64 boot shim & per-device bootfish (`SYS-28`):** One compiled `shim/out/Image` binary (zero
-  `R_AARCH64_ABS64` relocations) discovers RAM, `simple-framebuffer` / `cont_splash_region`, and optional Qualcomm
-  peripherals from live FDT with `cntfrq_el0` timing. A shared bootfish catalog
-  ([`nami_bootfish_art.h`](xnu/src/bsd/dev/nami/core/nami_bootfish_art.h)) drives both the shim splash and XNU's
-  swimming animation scaled to any resolution — with per-model species and the default wave-blue NamiOS fish on
-  unrecognized devices.
-- **Proven zero-driver ARM64 boot on QEMU (`SYS-24`):** [`tools/qemu-smoke.py`](tools/qemu-smoke.py) boots a real
-  `NAMI_NO_DRIVERS=1` (`0/52` hardware drivers) kernel + generic shim on `qemu-system-aarch64 -M virt,gic-version=3`
-  through SMP `CPU_ON`, `IOKit`, `AMFI`, `APFS`, and BSD root-wait in ~2.2 s with **0 panics**.
-- **Clean XNU rebaseability & untouched iOS userland:** Changes to Apple's kernel files are kept to minimal hooks
-  audited by [`tools/xnu-diff-audit.py`](tools/xnu-diff-audit.py) against `xnu-12377.121.6-base`, while stock iOS
-  userland binaries stay unmodified on disk.
+## Install it
 
-## Porting to your device
+You need a Pixel 5 with an unlocked bootloader, Linux or WSL2 with 55 GiB free, the iOS 27.3 IPSW for the iPhone 11 Pro, and the
+Pixel 5's stock firmware.
 
-NamiOS ships with declarative device packs under [`devices/`](devices/) (reference `redfin` plus
-FDT-first experimental starters for `bramble`, `barbet`, `sunfish`, `flame`, and `munch`). Any unrecognized ARM64 device automatically gets live FDT
-discovery and the default wave-blue NamiOS bootfish.
+```bash
+git clone https://github.com/DenialOfGravity/NamiOS && cd NamiOS
+./installer/ios27-installer ui        # web page; or "guide" for the command line
+```
 
-1. Pull your device's live Linux FDT (`/sys/firmware/fdt`) with `./devices/<codename>/pull-soc.sh --emit-toml`
-   (or `python3 -I tools/soc-args.py <dtb> --emit-toml`).
-2. Create `devices/<codename>/device.toml` (`[device]`, `[memory]`, `[display]`, `[ios]`, `[boot]`, `[soc]` with
-   `fdt_first = true`), and optionally add a custom fish species to
-   [`nami_bootfish_art.h`](xnu/src/bsd/dev/nami/core/nami_bootfish_art.h).
-3. Verify generic kernel health on QEMU (`python3 tools/qemu-smoke.py`), then pack a RAM-only `fastboot boot` image
-   with `NAMI_DEVICE=<codename> bash shim/build.sh ...` or `NAMI_DEVICE=<codename> ./installer/ios27-installer ...`.
+Put `namios-oss-*.tar.gz` and `namios-kexts-redfin-*.tar.gz` from the same [release](https://github.com/DenialOfGravity/NamiOS/releases) in the
+inputs folder, so you do not have to compile anything. Try the result from RAM before you install it. Releases are made now and then, so the newest
+one can lack things listed above.
 
-Full guide: **[docs/porting-to-your-device.md](docs/porting-to-your-device.md)**. Ready to share your device pack or
-driver upstream (human or AI-assisted)? Follow **[CONTRIBUTING.md](CONTRIBUTING.md)** so your port stays generic and
-never diverges in a dead-end fork.
+Full guide: **[installer/README.md](installer/README.md)**. If it does not start, `ios27-installer report` collects the logs with private data removed.
 
-## Building, creating, and releasing kexts
+## Port it to your phone
 
-Every NamiOS hardware driver sits behind a versioned `core/nami_*.h` ops table (`NAMI_ABI_HEADER`, `36/36` checked by
-[`tools/check-nami-abi.py`](tools/check-nami-abi.py)), sticks to Apple kext-exported KPIs + `core/nami_kpi`
-(`call: 0, kpi: 0` checked by [`tools/layer-audit.py`](tools/layer-audit.py)), and degrades gracefully if its hardware is
-absent.
+```bash
+python3 tools/fdt-to-device.py phone.dtb --codename <codename> --write --check-adt        # make a pack from the phone's device tree
+./installer/ios27-installer --device <codename> build --bringup --output out              # small test image, no Apple files needed
+./installer/ios27-installer --device <codename> flash --mode ram-boot --output out        # start it from RAM
+```
 
-- **Standalone kext compilation & central registry (`kexts/`, `tools/mk-nami-kext.py`, `tools/build-device-kexts.py`):**
-  every drop-in kext is defined once under [`kexts/`](kexts/README.md) (`base/`, `soc/qcom/`, `periph/*/`) and selected
-  by name in thin per-device `devices/<codename>/kexts.toml` manifests (`SYS-38`), then compiled into standard ARM64
-  relocatable Mach-O `.kext` binaries (`ld64 -kext`, C + C++ `OSMetaClass`) with `NAMI_KEXT_META`, `NAMI_OPS_INIT`, and
-  `NAMI_STARTUP_ENTRY`.
-- **17-kext drop-in prelinker, OSS releases & installer pipeline (`SYS-29`, `SYS-31`, `SYS-33`, `SYS-34`):** prelink
-  and bundle standalone `.kext` files or `namios-kexts-*.tar.gz` release archives onto a zero-driver `NAMI_NO_DRIVERS=1`
-  base kernel via `tools/nami-kext-link.py` / `tools/mkpayload.py --kext` — or directly inside
-  [`installer/`](installer/README.md) (`--kexts DIR_OR_TARBALL` CLI & Web UI drag-and-drop) using prebuilt open-source
-  packs from [GitHub Releases](https://github.com/DenialOfGravity/NamiOS/releases) (`tools/mk-release.py`) plus your own
-  Apple IPSW and device firmware, with zero XNU compilation and zero boot-time overhead (verified live on Pixel 5 with
-  all 17 drop-in kexts: `NamiCoreCrypto`, `NamiAMFI`, 7 `Qcom*` IP blocks, and 8 optional `Nami*` peripheral ICs).
+Full guide: **[docs/porting-to-your-device.md](docs/porting-to-your-device.md)**. Please send packs and drivers here instead of keeping a fork. They
+then keep working with every later kernel: [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Full guide & ABI/release checklist: **[docs/building-and-releasing-kexts.md](docs/building-and-releasing-kexts.md)**.
+## Drivers are kexts
+
+The base kernel contains no drivers. The Pixel 5 adds **17 kexts**, which are linked onto the kernel when the boot image is packed:
+
+| Kexts | For | Reuse |
+|---|---|---|
+| 2 general | Cryptography, code signing checks | Every phone |
+| 7 `Qcom*` | Blocks of the Snapdragon chip | Phones with a related Snapdragon |
+| 8 `Nami*` | Single chips on the board, such as panel, touch, amplifier or charger | Any phone with that chip |
+
+- **A new driver** needs a source file, a `kext.toml` and a line in the phone's `kexts.toml`. After a change, rebuilding one kext takes seconds.
+- **Drivers do not depend on the phone.** Panel, touch and audio chips reach their bus through a common interface, not through Qualcomm code.
+- **Mismatches are caught.** Every interface has a version, and a kext that does not fit is refused.
+- **No kernel build needed.** The kext SDK has the headers and tools to compile and check a kext. Releases after `v27.3-alpha3` will include it.
+
+Full guide: **[docs/building-and-releasing-kexts.md](docs/building-and-releasing-kexts.md)**. List of kexts: [kexts/README.md](kexts/README.md).
+
+## Build from source
+
+```bash
+bash tools/agent/localbuild/setup.sh all                                                  # toolchain, once
+NAMI_NO_DRIVERS=1 LB_SUFFIX=-nodrivers tools/agent/localbuild/build.sh xnu main           # base kernel
+python3 tools/build-device-kexts.py --device redfin --out dist/redfin-kexts               # kexts
+python3 tools/qemu-smoke.py                                                               # start the base kernel in QEMU
+```
+
+Full guide, with the packages and Apple SDKs you need first: **[tools/agent/localbuild/README.md](tools/agent/localbuild/README.md)**.
 
 ## How it works
 
-- **Boot shim (`shim/`):** Board-agnostic ARM64 loader run by Android's bootloader in place of a Linux kernel; discovers
-  hardware from live FDT, renders the device's bootfish splash, and hands ABL's live FDT (`NAMIFDT`), the Apple Device
-  Tree (ADT), `boot_args.Video`, and shim log to XNU. Development builds boot from RAM so the flashed boot slot stays as
-  a fallback.
-- **Kernel (`xnu/src/`):** Generic Apple XNU (`MACHINE_CONFIG=NAMI`) organized into `bsd/dev/nami/{core,qcom,periph}/`,
-  `osfmk/platform/nami/`, and `iokit/Kernel/arm/nami/`, configured at boot from live FDT + `/chosen/nami-board`
-  (`devices/<codename>/device.toml`) with a structured top-level `nami.*` sysctl tree. Diff against stock Apple source
-  via `git diff xnu-12377.121.6-base -- xnu/src/`.
-- **PAC handling (`tools/`):** Runtime `ID_AA64ISAR1_EL1` detection (`nami.sec.hw_pac`) distinguishes ARMv8.3+ PAC chips
-  from non-PAC Snapdragon CPUs (Cortex-A76/A55), where `pacstrip` rewrites `arm64e` PAC instructions to `arm64` ahead of
-  time and updates code signatures/HMACs.
-- **Metal (`metal/`):** Standalone Adreno Metal driver (`NamiMetal.bundle`, forked from HakiOS, MIT) translating Apple
-  AIR shaders to Adreno `ir3` through Mesa 25.0.7.
+1. **Boot shim** ([`shim/`](shim)). Android's bootloader starts it in place of Linux. It finds memory and screen in the device tree, shows a small
+   swimming fish, and starts the kernel.
+2. **Kernel** ([`xnu/src/`](xnu/README.md)). Apple's `xnu-12377.121.6` with our additions in separate files; 107 of Apple's files have small
+   changes. It supplies the services that iOS 27.3 expects from an iPhone.
+3. **Kexts** ([`kexts/`](kexts/README.md)). The phone's drivers, already linked onto the kernel in the boot image. The kernel checks each one's
+   version, then starts them in order.
+4. **Pointer authentication** ([`tools/pacstrip/`](tools/pacstrip)). iOS programs use instructions that the Pixel 5's processor lacks. They are rewritten
+   once, when the image is built.
+5. **Metal** ([`metal/`](metal/README.md)). `NamiMetal.bundle` translates Apple's compiled shaders for Adreno GPUs with Mesa's compiler. It began as a
+   fork of HakiOS.
 
-More technical detail is in [docs/namios-architecture.md](docs/namios-architecture.md) and
-[docs/ios27-bringup.md](docs/ios27-bringup.md).
+More: [docs/namios-architecture.md](docs/namios-architecture.md) and [docs/ios27-bringup.md](docs/ios27-bringup.md).
 
-## Layout
+## What is where
 
 | Path | Contents |
 |---|---|
-| [`xnu/`](xnu/README.md) | Generic XNU kernel source (`MACHINE_CONFIG=NAMI`) and strictly layered `nami/{core,qcom,periph}` kext-ready drivers |
-| [`shim/`](shim) | Board-agnostic FDT-driven ARM64 boot shim, live FDT hand-off, and per-device bootfish splash |
-| [`metal/`](metal/README.md) | Standalone Adreno Metal driver (`NamiMetal.bundle`: `core/`, `plugin/`, `compiler/`, `transport/`, `tests/`, `bench/`) |
-| [`phone/`](phone) | Audio HAL, Bluetooth, `NamiHaptics.dylib`, `NamiFPS.dylib`, `namictl`, `namifpcd`, iOS 27 shims, on-device tools |
-| [`kexts/`](kexts/README.md) | Central drop-in kext registry (`base/`, `soc/qcom/`, `periph/*/`) with canonical `kext.toml` definitions (`SYS-38`) |
-| [`devices/`](devices) | Declarative device packs (`device.toml` + thin `kexts.toml` for `redfin`, `bramble`, `barbet`, `sunfish`, `flame`, `munch`) |
-| [`installer/`](installer/README.md) | Device-pack-driven local installer (Web UI + CLI) to package TWRP-flashable ZIPs from your own IPSW/firmware |
-| [`tools/`](tools) | `mk-nami-kext.py`, `build-device-kexts.py`, `nami-kext-link.py`, `mk-release.py`, `gen-board.py`, `layer-audit.py`, `check-nami-abi.py`, `qemu-smoke.py`, `xnu-diff-audit.py`, `soc-args.py`, `pacstrip`, `pa27` |
-| [`state/`](state/README.md) | Tracked device manifest |
-| [`tasks/`](tasks/INDEX.md) | Active tasks (`tasks/`) and archived completed tasks (`tasks/archive/`) |
-| [`docs/`](docs/README.md) | [Architecture](docs/namios-architecture.md), [Porting guide](docs/porting-to-your-device.md), [Kext guide](docs/building-and-releasing-kexts.md), [learnings](docs/learnings/INDEX.md) |
+| [`xnu/`](xnu/README.md) | Kernel source and drivers |
+| [`kexts/`](kexts/README.md) | Which drivers make up which kext |
+| [`devices/`](devices) | One folder of data per phone |
+| [`shim/`](shim) | Boot shim |
+| [`metal/`](metal/README.md) | Metal driver |
+| [`phone/`](phone) | Programs and libraries that run on the phone |
+| [`profiles/`](profiles/README.md) | Data for one iOS build |
+| [`installer/`](installer/README.md) | Builds and installs an image from your files |
+| [`tools/`](docs/tools.md) | Build, check and diagnostic tools |
+| [`docs/`](docs/README.md) | Guides, and [what we learned](docs/learnings/INDEX.md) about iOS and the hardware |
+| [`tasks/`](tasks/INDEX.md), [`state/`](state/README.md) | Open work, and what the maintainer's phone should hold |
 
 ## What is not in this repo
 

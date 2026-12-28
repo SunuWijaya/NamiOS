@@ -56,7 +56,8 @@ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
 extern kern_return_t thread_terminate(thread_t);
 extern int vprintf(const char *fmt, va_list ap);
-extern void sweet_smc(uint64_t x[8]);
+#include "nami_qcom_scm.h"
+#include "nami_surface.h"
 
 void sweet_gpu_init(void);
 #include <pexpert/arm64/nami_board.h>
@@ -174,7 +175,7 @@ gpu_io(uint64_t pa)
 			return (volatile uint32_t *)(gpu_map[i].va + (pa - win));
 		}
 		if (!gpu_map[i].va) {
-			gpu_map[i].va = nami_kpi_io_map_unmappable((vm_offset_t)win, GPU_WIN, VM_WIMG_IO);
+			gpu_map[i].va = nami_kpi_io_map(win, GPU_WIN, NAMI_IO_MAP_DEVICE);
 			gpu_map[i].win = win;
 			return gpu_map[i].va ? (volatile uint32_t *)(gpu_map[i].va + (pa - win)) : NULL;
 		}
@@ -354,7 +355,7 @@ a6_log(const char *fmt, ...)
 			trail_tried = true;
 		}
 		if (trail_pa != 0) {
-			trail = (volatile char *)nami_kpi_io_map_unmappable((vm_offset_t)trail_pa, GPU_TRAIL_SIZE, VM_WIMG_WCOMB);
+			trail = (volatile char *)nami_kpi_io_map(trail_pa, GPU_TRAIL_SIZE, NAMI_IO_MAP_WCOMB);
 		}
 		if (trail != NULL) {
 			const char m[8] = "A6TRAIL";
@@ -387,7 +388,7 @@ a6_log(const char *fmt, ...)
 void
 a6_smc(uint64_t x[8])
 {
-	sweet_smc(x);
+	nami_qcom_scm_call(x);
 }
 
 const uint8_t *
@@ -486,10 +487,9 @@ sweet_gpu_bus_pm_tick(void)
  * with no interrupt at all it goes back to polling by itself. After UniXNU cd1b9757 (whose kernel already
  * idles until the GPU interrupt inside a wait).
  */
-extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
-extern void sweet_spi_mask(uint32_t intid, bool masked);
+/* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
 extern void sweet_scan_gpu_kick(void);          /* SweetFramebuffer.cpp: the scanout thread looks now */
-extern void sweet_surface_gpu_kick(void);       /* 1258: SweetSurface.cpp: the GPU-hold thread looks now */
+/* Uses nami_surface_gpu_kick() from core/nami_surface.h (SYS-43). */
 /*
  * 1040: on by default on redfin (validated on r64u with p gpuirq 1: backboardd wakeups ~5000/s -> ~200/s, 23k IRQs,
  * 113 late, no fallback, no fps loss); boot-arg sweetgpuirq=0 keeps the old polling, p gpuirq 0|1 switches live.
@@ -522,7 +522,7 @@ gpu_irq(__unused void *arg)
 	if (st == 0) {
 		gpu_irq_empty++;
 		if (++gpu_irq_empty_run > 100000) {
-			sweet_spi_mask(gpu_irq_intid, true);    /* nothing to clear and it keeps coming: give up */
+			nami_kpi_irq_set_mask(gpu_irq_intid, true);    /* nothing to clear and it keeps coming: give up */
 			gpu_irq_on = false;
 			thread_wakeup((event_t)&gpu_irq_chan);
 		}
@@ -539,7 +539,7 @@ gpu_irq(__unused void *arg)
 	SWEET_TRACE(SWT_GPU_IRQ, st, a6_fence_read(&gpu), 0, 0);
 	thread_wakeup((event_t)&gpu_irq_chan);
 	sweet_scan_gpu_kick();
-	sweet_surface_gpu_kick();
+	nami_surface_gpu_kick();
 }
 
 static int
@@ -560,7 +560,7 @@ gpu_irq_set(bool on, const char *why)
 		if (gpu_irq_slice_abs == 0) {
 			nanoseconds_to_absolutetime((uint64_t)gpu_irq_slice_us * NSEC_PER_USEC, &gpu_irq_slice_abs);
 		}
-		gpu_irq_attached = sweet_spi_attach(gpu_irq_intid, false, gpu_irq, NULL);
+		gpu_irq_attached = (nami_kpi_irq_attach(gpu_irq_intid, NAMI_IRQ_LEVEL_HIGH, gpu_irq, NULL) == 0);
 		if (!gpu_irq_attached) {
 			a6_log("gpu irq: INTID %u not attached: fence waits poll\n", gpu_irq_intid);
 			return -1;
@@ -574,7 +574,7 @@ gpu_irq_set(bool on, const char *why)
 	gpu_irq_on = on;
 	lck_mtx_unlock(&sweet_gpu_lock);
 	if (gpu_irq_attached) {
-		sweet_spi_mask(gpu_irq_intid, !on);
+		nami_kpi_irq_set_mask(gpu_irq_intid, !on);
 	}
 	thread_wakeup((event_t)&gpu_irq_chan);  /* sleepers go back to polling (off) */
 	a6_log("gpu irq %s (%s): INTID %u, look every %u us\n", on ? "on" : "off", why, gpu_irq_intid, gpu_irq_slice_us);
@@ -671,7 +671,7 @@ sweet_gpu_init(void)
 			if (tail > 0) {
 				sweet_gpu_pool_free(aligned + A6_POOL_SIZE, tail);
 			}
-			vm_offset_t wc = nami_kpi_io_map_unmappable((vm_offset_t)aligned, A6_POOL_SIZE, VM_WIMG_WCOMB);
+			vm_offset_t wc = nami_kpi_io_map(aligned, A6_POOL_SIZE, NAMI_IO_MAP_WCOMB);
 			if (wc != 0) {
 				bzero((void *)wc, A6_POOL_SIZE);
 				__asm__ volatile ("dsb sy" ::: "memory");
@@ -706,7 +706,7 @@ sweet_gpu_init(void)
 			if (tail > 0) {
 				sweet_gpu_pool_free(aligned + A6_PREEMPT_POOL_SIZE, tail);
 			}
-			vm_offset_t wc = nami_kpi_io_map_unmappable((vm_offset_t)aligned, A6_PREEMPT_POOL_SIZE, VM_WIMG_WCOMB);
+			vm_offset_t wc = nami_kpi_io_map(aligned, A6_PREEMPT_POOL_SIZE, NAMI_IO_MAP_WCOMB);
 			if (wc != 0) {
 				bzero((void *)wc, A6_PREEMPT_POOL_SIZE);
 				__asm__ volatile ("dsb sy" ::: "memory");
@@ -737,7 +737,7 @@ sweet_gpu_init(void)
 	{
 		uint64_t p_pa = 0;
 		if (sweet_gpu_pool_alloc_owned_quiet(PT_EXTRA_SIZE, &p_pa, -2, NULL, true) == 0) {
-			vm_offset_t pwc = nami_kpi_io_map_unmappable((vm_offset_t)p_pa, PT_EXTRA_SIZE, VM_WIMG_WCOMB);
+			vm_offset_t pwc = nami_kpi_io_map(p_pa, PT_EXTRA_SIZE, NAMI_IO_MAP_WCOMB);
 			if (pwc != 0) {
 				bzero((void *)pwc, PT_EXTRA_SIZE);
 				__asm__ volatile ("dsb sy" ::: "memory");
@@ -1142,7 +1142,7 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 		if (gpu_slumber_cfg && sweet_display_off && asleep_idle && idle_ms >= 1000 && now >= gpu_prewake_hold_until &&
 		    !back_fence && a6_all_fences_done(&gpu) && gpu.preempt_state == A6_PREEMPT_NONE) {
 			if (gpu_irq_attached && gpu_irq_on) {
-				sweet_spi_mask(gpu_irq_intid, true);
+				nami_kpi_irq_set_mask(gpu_irq_intid, true);
 			}
 			/* GPU-48 B2: mark slumbering and drain any lock-free MMIO timestamp readers BEFORE collapsing GX/CX. */
 			__atomic_store_n(&gpu_slumbering, true, __ATOMIC_RELEASE);
@@ -1156,7 +1156,7 @@ dcvs_thread(void *arg __unused, wait_result_t wr __unused)
 				gpu_ts_unblock_locked();
 				gpu_slumber_err++;
 				if (gpu_irq_attached && gpu_irq_on) {
-					sweet_spi_mask(gpu_irq_intid, false);
+					nami_kpi_irq_set_mask(gpu_irq_intid, false);
 				}
 			}
 		}
@@ -1618,7 +1618,7 @@ sweet_gpu_ensure_awake_locked(void)
 		__atomic_store_n(&gpu_slumbering, false, __ATOMIC_RELEASE);
 		gpu_ts_unblock_locked();
 		if (gpu_irq_attached && gpu_irq_on) {
-			sweet_spi_mask(gpu_irq_intid, false);
+			nami_kpi_irq_set_mask(gpu_irq_intid, false);
 		}
 		a6_log("wake: done in %u ms (slumbers %u wakes %u)\n", gpu_last_wake_ms, gpu_slumber_cnt, gpu_wake_cnt);
 	} else {
@@ -1727,7 +1727,7 @@ gpu_recover_locked(const char *why)
 		gpu_ts_unblock_locked();
 	}
 	a6_fence_force(&gpu);
-	sweet_surface_gpu_kick();       /* GPU-19: kick after a6_recover/a6_fence_force so forced fences are visible */
+	nami_surface_gpu_kick();       /* GPU-19: kick after a6_recover/a6_fence_force so forced fences are visible */
 	progress_fence[0] = gpu.rb[0].fence;
 	progress_fence[1] = gpu.rb[1].fence;
 	progress_abs = mach_absolute_time();
@@ -2578,7 +2578,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
 	}
 	uint64_t t0 = mach_absolute_time();
 	if (kva) {
-		nami_kpi_clean_dcache64((addr64_t)kva, (unsigned)((uint64_t)pitch * h + offset), FALSE);
+		nami_kpi_dcache_op((uint64_t)(uintptr_t)kva, (size_t)((uint64_t)pitch * h + offset), NAMI_DCACHE_CLEAN);
 	}
 	uint64_t t1 = mach_absolute_time();
 
@@ -2753,7 +2753,7 @@ sweet_gpu_present_layers(const struct sweet_gpu_layer *ly, uint32_t nl, uint32_t
 	uint64_t t0 = mach_absolute_time();
 	for (uint32_t i = 0; i < nl; i++) {
 		if (ly[i].kva) {
-			nami_kpi_clean_dcache64((addr64_t)ly[i].kva, (unsigned)((uint64_t)ly[i].pitch * ly[i].h + ly[i].offset), FALSE);
+			nami_kpi_dcache_op((uint64_t)(uintptr_t)ly[i].kva, (size_t)((uint64_t)ly[i].pitch * ly[i].h + ly[i].offset), NAMI_DCACHE_CLEAN);
 		}
 	}
 	uint64_t t1 = mach_absolute_time();

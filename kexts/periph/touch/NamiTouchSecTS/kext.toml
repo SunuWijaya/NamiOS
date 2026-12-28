@@ -9,7 +9,7 @@ status = "verified"
 verified_on = ["redfin"]
 in_tree = true
 generic = false
-depends = ["QcomSoC"]
+depends = []
 description = "Samsung SecTS SPI touchscreen driver"
 sources = [
   "xnu/src/bsd/dev/nami/periph/nami_sects.c",

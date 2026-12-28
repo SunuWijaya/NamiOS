@@ -39,10 +39,9 @@
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
-#include "nami_spmi.h"
+#include "nami_bus.h"
 #include "nami_fdt.h"
-#include "nami_tlmm.h"
-#include "nami_geni.h"
+#include "nami_pmic.h"
 #include "nami_kpi.h"
 
 extern kern_return_t thread_terminate(thread_t);
@@ -74,7 +73,7 @@ int sweet_haptic_drive(unsigned ms, unsigned strength);
 #define DRV_OL_PERIOD_L 0x2f
 
 static struct {
-	struct nami_geni_bus *bus;
+	nami_i2c_bus_t *bus;
 	uint64_t se_pa;
 	uint8_t  addr;
 	bool     has_rst;
@@ -245,7 +244,7 @@ hap_probe_fdt(void)
 	return true;
 }
 
-/* Enable reset/NRST line via shared sweet_spmi (PMIC GPIO) or nami_tlmm (TLMM GPIO). */
+/* Enable reset/NRST line via core/nami_pmic.h (PMIC GPIO) or core/nami_bus.h (SoC GPIO). */
 static bool
 hap_enable_line(void)
 {
@@ -253,21 +252,22 @@ hap_enable_line(void)
 		return true;
 	}
 	if (!hp.rst_is_pmic) {
-		if (!nami_tlmm_pin_ready(hp.rst_pin)) {
-			printf("SWEET HAPTIC: TLMM rst gpio%u unavailable\n", hp.rst_pin);
+		if (!nami_gpio_pin_ready(hp.rst_pin)) {
+			printf("SWEET HAPTIC: GPIO rst gpio%u unavailable\n", hp.rst_pin);
 			return false;
 		}
-		return nami_gpio_cfg(hp.rst_pin, 0, NAMI_GPIO_PULL_NONE, NAMI_GPIO_DRV_2MA, true, true);
+		return nami_gpio_config(hp.rst_pin, NAMI_GPIO_DIR_OUT | NAMI_GPIO_OUT_HIGH,
+		    NAMI_GPIO_PULL_NONE, 2u, 0u) == 0;
 	}
-	(void)nami_spmi_register_range(hp.rst_sid, hp.rst_base, hp.rst_base | 0xffu,
-	    NAMI_SPMI_PERM_READ | NAMI_SPMI_PERM_WRITE_QUIET);
-	if (sweet_spmi_init() != 0) {
-		printf("SWEET HAPTIC: SPMI unavailable\n");
+	(void)nami_pmic_register_range(hp.rst_sid, hp.rst_base, hp.rst_base | 0xffu,
+	    NAMI_PMIC_PERM_READ | NAMI_PMIC_PERM_WRITE_QUIET);
+	if (nami_pmic_init() != 0) {
+		printf("SWEET HAPTIC: PMIC bus unavailable\n");
 		return false;
 	}
 	uint8_t type = 0, sub = 0;
-	if (sweet_spmi_read(hp.rst_sid, hp.rst_base + 0x04u, &type) != 0 ||
-	    sweet_spmi_read(hp.rst_sid, hp.rst_base + 0x05u, &sub) != 0) {
+	if (nami_pmic_read(hp.rst_sid, hp.rst_base + 0x04u, &type) != 0 ||
+	    nami_pmic_read(hp.rst_sid, hp.rst_base + 0x05u, &sub) != 0) {
 		return false;
 	}
 	if (type != 0x10) {
@@ -278,15 +278,15 @@ hap_enable_line(void)
 	/* DIG_OUT_SOURCE_CTL 0x44 = 0x80 (high), MODE_CTL 0x40 = 1 (output), EN_CTL 0x46 = 0x80 */
 	static const struct { uint8_t off, val; } seq[] = { { 0x44, 0x80 }, { 0x40, 0x01 }, { 0x46, 0x80 } };
 	for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
-		if (nami_spmi_write_quiet(hp.rst_sid, hp.rst_base + seq[i].off, seq[i].val) != 0) {
+		if (nami_pmic_write_quiet(hp.rst_sid, hp.rst_base + seq[i].off, seq[i].val) != 0) {
 			printf("SWEET HAPTIC: SPMI write %u:%#x failed\n", hp.rst_sid, hp.rst_base + seq[i].off);
 			return false;
 		}
 	}
 	uint8_t mode = 0, src = 0, en = 0;
-	(void)sweet_spmi_read(hp.rst_sid, hp.rst_base + 0x40u, &mode);
-	(void)sweet_spmi_read(hp.rst_sid, hp.rst_base + 0x44u, &src);
-	(void)sweet_spmi_read(hp.rst_sid, hp.rst_base + 0x46u, &en);
+	(void)nami_pmic_read(hp.rst_sid, hp.rst_base + 0x40u, &mode);
+	(void)nami_pmic_read(hp.rst_sid, hp.rst_base + 0x44u, &src);
+	(void)nami_pmic_read(hp.rst_sid, hp.rst_base + 0x46u, &en);
 	printf("SWEET HAPTIC: PMIC GPIO %u:%#x (subtype %#x) mode %#x out %#x en %#x\n",
 	    hp.rst_sid, hp.rst_base, sub, mode, src, en);
 	return true;
@@ -295,14 +295,14 @@ hap_enable_line(void)
 static int
 drv_read(uint8_t reg, uint8_t *val)
 {
-	return nami_geni_i2c_xfer(hp.bus, hp.addr, &reg, 1, val, 1);
+	return nami_i2c_write_read(hp.bus, hp.addr, &reg, 1, val, 1);
 }
 
 static int
 drv_write(uint8_t reg, uint8_t val)
 {
 	uint8_t b[2] = { reg, val };
-	return nami_geni_i2c_xfer(hp.bus, hp.addr, b, 2, NULL, 0);
+	return nami_i2c_write_read(hp.bus, hp.addr, b, 2, NULL, 0);
 }
 
 static int
@@ -392,20 +392,20 @@ hap_thread(void *arg __unused, wait_result_t wr __unused)
 	hap_sleep(5);
 	uint32_t khz = hp.bus_khz;
 	(void)PE_parse_boot_argn("se9khz", &khz, sizeof(khz));
-	hp.bus = nami_geni_i2c_open_pa(hp.se_pa, khz, true);
+	hp.bus = nami_i2c_open_by_fdt_pa(hp.se_pa, khz, NAMI_I2C_OPEN_LATCH_FAIL);
 	if (!hp.bus) {
 		printf("SWEET HAPTIC: I2C open @%#llx failed\n", (unsigned long long)hp.se_pa);
 		goto out;
 	}
-	if (khz != nami_geni_i2c_get_khz(hp.bus)) {
-		(void)nami_geni_i2c_set_khz(hp.bus, khz);
+	if (khz != nami_i2c_get_khz(hp.bus)) {
+		(void)nami_i2c_set_khz(hp.bus, khz);
 	}
-	hap_se9_khz = nami_geni_i2c_get_khz(hp.bus);
+	hap_se9_khz = nami_i2c_get_khz(hp.bus);
 	uint8_t id = 0xff, st = 0xff;
 	int err = drv_read(DRV_ID, &id);
 	(void)drv_read(DRV_STATUS, &st);
 	printf("SWEET HAPTIC: drv2624 id %#x status %#x (err %d, irq %#x)\n", id, st, err,
-	    nami_geni_bus_last_irq(hp.bus));
+	    nami_i2c_last_status(hp.bus));
 	if (err || (id & 0xf0) != 0x00) {
 		printf("SWEET HAPTIC: no DRV2624 at %#x\n", hp.addr);
 		goto out;
@@ -556,8 +556,8 @@ sysctl_sweet_se9_khz SYSCTL_HANDLER_ARGS
 	}
 	lck_mtx_lock(&sweet_haptic_lock);
 	if (hp.bus != NULL) {
-		(void)nami_geni_i2c_set_khz(hp.bus, (unsigned)value);
-		hap_se9_khz = nami_geni_i2c_get_khz(hp.bus);
+		(void)nami_i2c_set_khz(hp.bus, (unsigned)value);
+		hap_se9_khz = nami_i2c_get_khz(hp.bus);
 		printf("SWEET HAPTIC: SE9 I2C clock set to %u kHz\n", hap_se9_khz);
 	} else {
 		hap_se9_khz = (unsigned)value;

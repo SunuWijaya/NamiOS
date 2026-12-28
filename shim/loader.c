@@ -94,15 +94,14 @@ static int magic_ok(const volatile char *m, const char *want)
 typedef void (*xnu_entry_t)(uint64_t boot_args_pa);
 
 /*
- * redfin: boot image header v3. ABL loads vendor_boot's ramdisk first and appends
- * ours right after it, with no alignment guarantee (the stock one is 30145115
- * bytes, 3 mod 8), so the payload is neither at linux,initrd-start nor aligned.
- * mkpayload.py ends the payload with "SWEETEND" + u64 payload size, so it is found
- * from the end of the initrd; payloads without that are searched for from the
- * start, byte by byte (30 MB of uncached loads). It is used where it lies: only
- * byte loads and copy_wide may touch it.
+ * Android boot image v3/v4: the bootloader loads vendor_boot's ramdisk first,
+ * appends boot/init_boot's ramdisk right after it (with no alignment guarantee),
+ * and on v4 may append bootconfig (up to several KiB) at the very end.
+ * mkpayload.py ends the payload with "SWEETEND"/"NAMIEND" + u64 payload size,
+ * so searching backwards from initrd-end across TRAILER_SLACK finds it in O(1)
+ * even with trailing v4 bootconfig or alignment padding.
  */
-#define TRAILER_SLACK	8192	/* in case ABL rounds the initrd's end up */
+#define TRAILER_SLACK	65536	/* handles ABL rounding + Android v4 bootconfig trailer */
 
 static uintptr_t found_pa;
 

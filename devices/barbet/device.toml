@@ -34,7 +34,7 @@ panic_log_pa = 0x1f9000000
 splash_fb_size = 0x2300000
 
 [display]
-panel = "s6e3fc3"
+panel = "sofef01"
 width = 1080
 height = 2400
 stride = 4320

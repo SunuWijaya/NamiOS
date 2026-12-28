@@ -109,8 +109,8 @@ new code, and do not launch unrelated repo-wide renames inside feature branches)
   change) and on-phone userland paths (`sweet_*_shim.dylib`, `sweetmon`/`sweettrace`/`sweetstate`, `/var/local/sweetctl/`
   — migrate when redeploying that tool/shim, leaving a symlink/fallback during transition).
 - **Keep as-is for now:**
-  - `kern.sweet_venus_{on,kernel,hevc,hevc10}` and the `SweetVenus` base class symbol (inside `NamiVenus.cpp`), until
-    `SYS-04` merges: its video plug-ins read them;
+  - `kern.sweet_venus_{on,kernel,hevc,hevc10}` and the `SweetVenus` base class symbol (inside `NamiVenus.cpp`): the video
+    plug-ins in `phone/video` and `phone/camera` read them, so rename them only together;
   - the Metal core's `hakios-metal` library, `HAKIOS_METAL_*` and `HM_*` settings, and attribution in `CREDITS.md` and `metal/NOTICE`;
 
 **Records keep the names of their day:** learnings, result logs, `tasks/archive/` and dated reports. Translate what you
@@ -137,7 +137,8 @@ Do not call something "working" or "done" at driver level only: write "driver-ve
 - `docs/namios-architecture.md` — NamiOS layers, naming and porting to other phones
 - `docs/ios27-bringup.md` — iOS 27.3 vs 16.7 gap analysis and architecture notes
 - `devices/redfin/device.conf` — subsystem status table
-- `docs/porting-to-your-device.md`, `docs/building-and-releasing-kexts.md` — guides for a new phone and for drivers
+- `docs/porting-to-your-device.md`, `docs/building-and-releasing-kexts.md` — guides for a new phone and for drivers;
+  `tools/agent/localbuild/README.md` — building the kernel, shim and Metal driver
 - `tasks/INDEX.md` — active bring-up roadmap and task list
 - `xnu/README.md` — kernel source & base tag conventions
 - `tools/mcp/README.md` — `redfin27-mcp` Linux-native OAuth 2.1 HTTP MCP server for **remote** agents (port `8788`, wraps `pa27`/`ctx27`); local WSL agents should call `pa27` and repo tools directly

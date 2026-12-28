@@ -36,11 +36,13 @@
 extern "C" {
 #endif
 
-/* Vendor-neutral scanout surface modifiers (SYS-22). */
+/* Vendor-neutral scanout surface modifiers (SYS-22, SYS-43). */
 #define NAMI_DISP_MOD_LINEAR     (1u << 0)  /* universal linear scanout (always supported) */
 #define NAMI_DISP_MOD_QCOM_UBWC  (1u << 1)  /* Qualcomm UBWC compressed scanout */
 #define NAMI_DISP_MOD_ARM_AFBC   (1u << 2)  /* ARM AFBC compressed scanout */
 #define NAMI_DISP_MOD_NV_BLOCK   (1u << 3)  /* NVIDIA block-linear scanout */
+#define NAMI_DISP_MOD_ARM_AFRC   (1u << 4)  /* ARM Fixed-Rate Compression scanout */
+#define NAMI_DISP_MOD_AMD_DCC    (1u << 5)  /* AMD Delta Color Compression scanout (Exynos Xclipse/RDNA) */
 
 #define NAMI_DISP_NAME_MAX       64
 
@@ -59,6 +61,11 @@ struct nami_display_caps {
 	uint32_t max_refresh_hz;                  /* peak panel refresh rate */
 	uint32_t supported_mods;                  /* NAMI_DISP_MOD_* bitmask supported by DPU (LINEAR always set) */
 	uint32_t enabled_mods;                    /* NAMI_DISP_MOD_* bitmask currently enabled by runtime policy */
+	/* Optional scanout memory policy advertised by DPU driver (SYS-44; 0 = platform default / unbounded). */
+	uint64_t scanout_max_pa;                  /* max physical DMA address (0 = IOMMU / unbounded; 1ULL<<32 for 32-bit bypass) */
+	uint64_t scanout_slot_len;                /* bytes per scanout slot (0 = auto-sized from logical/panel geometry) */
+	uint64_t scanout_carve_pa;                /* optional bootloader carve-out PA for slot 0 (0 = none) */
+	uint32_t scanout_align;                   /* required row stride alignment in bytes (0 = default 64 B) */
 };
 
 /* Linear / modifier-tagged frame descriptor for nami_dpu_ops.present_surface() (SYS-26). */
@@ -108,6 +115,8 @@ int      nami_display_register(const struct nami_display_ops *ops);
 void     nami_display_logical_size(uint32_t *w, uint32_t *h);
 void     nami_display_pace_trace_touch(int finger, bool down, bool was, uint64_t now);
 void     nami_display_touch_trace_event(uint64_t irq, uint64_t hid);
+void     nami_display_notify_frame_presented(void);
+uint64_t nami_display_frame_count(void);
 
 int      nami_display_caps_register(const struct nami_display_caps *caps);
 bool     nami_display_caps_get(struct nami_display_caps *out);

@@ -369,11 +369,9 @@ hm_perf_gpu_times(hakios_metal_cb *cb, double committedAt, double *start, double
 		return 1;
 	}
 	if (tb.denom == 0) mach_timebase_info(&tb);
-	/* the core's clock is mach_continuous_time: less the time asleep, mach_absolute_time's */
-	const uint64_t c = mach_continuous_time(), m = mach_absolute_time();
-	const double asleep = c > m ? (double)(c - m) * tb.numer / tb.denom : 0.0;
-	*start = ((double)(cns + a) - asleep) / 1e9;
-	*end = ((double)(cns + b) - asleep) / 1e9;
+	/* (GPU-51 Perf #8) NativeAdreno::nowNs() is now mach_absolute_time() ns, matching hm_now(). */
+	*start = (double)(cns + a) / 1e9;
+	*end = (double)(cns + b) / 1e9;
 	return 1;
 }
 

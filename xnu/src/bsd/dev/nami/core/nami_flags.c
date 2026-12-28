@@ -14,8 +14,8 @@ static int sweet_cam_afdone = 1;
 static int sweet_cam_antiband = 50;
 static int sweet_cam_awb2 = 1;
 static int sweet_cam_flashae2 = 1;
-static int sweet_cam_ife = 0;  /* SYS-04: off until the hardware path is proven on the phone */
-static int sweet_cam_ife_still = 1;
+static int sweet_cam_ife = 1;  /* SYS-40: Titan 175 IFE0 hardware NV12 pixel path */
+static int sweet_cam_ife_still = 0; /* single-IFE0 line width < 4032: keep 12 MP full stills on RAW10 */
 static int sweet_cam_minfps = 24;
 static int sweet_cam_noml = 1;
 static int sweet_cam_tsfix = 1;
@@ -32,9 +32,9 @@ SYSCTL_INT(_nami_cam, OID_AUTO, awb2, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_cam_aw
 SYSCTL_INT(_nami_cam, OID_AUTO, flashae2, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_cam_flashae2, 0,
     "redfin 1680: camera flash AE longer-exposure/dgain tuning (0/1, default 1; replaces camera-flashae2)");
 SYSCTL_INT(_nami_cam, OID_AUTO, ife, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_cam_ife, 0,
-    "redfin 1680: camera IFE NV12 pixel path for moving picture (0/1, default 0; replaces camera-ife)");
+    "SYS-40: camera IFE NV12 pixel path for moving picture (0/1, default 1; replaces camera-ife)");
 SYSCTL_INT(_nami_cam, OID_AUTO, ife_still, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_cam_ife_still, 0,
-    "redfin 1680: camera IFE NV12 pixel path for stills (0/1, default 1; replaces camera-ife-still)");
+    "SYS-40: camera IFE NV12 pixel path for stills (0/1, default 0; replaces camera-ife-still)");
 SYSCTL_INT(_nami_cam, OID_AUTO, minfps, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_cam_minfps, 0,
     "redfin 1680: camera AE minimum frame rate floor (0 or 5-60, default 24; replaces camera-minfps)");
 SYSCTL_INT(_nami_cam, OID_AUTO, noml, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_cam_noml, 0,

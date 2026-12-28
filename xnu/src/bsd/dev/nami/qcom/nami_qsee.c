@@ -40,7 +40,7 @@
 #include "nami_qsee.h"
 #include "nami_kpi.h"
 
-extern void sweet_smc(uint64_t x[8]);
+#include "nami_qcom_scm.h"
 extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 
@@ -239,7 +239,7 @@ qbuf_alloc(struct qbuf *b, vm_size_t size, vm_offset_t align)
 	}
 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)b->va);
 	if (pn == 0) {
-		nami_kpi_kmem_free(kernel_map, b->va, rsz);
+		kmem_free_external(kernel_map, b->va, rsz);
 		bzero(b, sizeof(*b));
 		return EIO;
 	}
@@ -255,7 +255,7 @@ qbuf_free(struct qbuf *b)
 	if (b->va && b->size) {
 		bzero((void *)b->va, b->size);
 		flush_dcache64((addr64_t)b->pa, (unsigned)b->size, TRUE);
-		nami_kpi_kmem_free(kernel_map, b->va, b->size);
+		kmem_free_external(kernel_map, b->va, b->size);
 	}
 	bzero(b, sizeof(*b));
 }
@@ -291,7 +291,7 @@ qsmc(uint64_t x[8])
 	memcpy(in, x, sizeof(in));
 	for (int tries = 0;; tries++) {
 		memcpy(x, in, sizeof(in));
-		sweet_smc(x);
+		nami_qcom_scm_call(x);
 		qsee_stat_smcs++;
 		if ((int64_t)x[0] != SCM_V2_EBUSY || tries >= 33) {
 			break;
@@ -672,7 +672,9 @@ rofd_close_all(void)
 	vfs_context_t ctx = vfs_context_kernel();
 	for (int i = 0; i < RO_NFD; i++) {
 		if (g_rofd[i].used && g_rofd[i].vp) {
-			vnode_close(g_rofd[i].vp, FREAD, ctx);
+			if (vnode_getwithref(g_rofd[i].vp) == 0) {
+				(void)vnode_close(g_rofd[i].vp, FREAD, ctx);
+			}
 		}
 		bzero(&g_rofd[i], sizeof(g_rofd[i]));
 	}
@@ -950,6 +952,7 @@ serve_fs(uint8_t *b, uint32_t sb_len)
 		if (vnode_open(hp, FREAD, 0, 0, &vp, vfs_context_kernel()) != 0) {
 			return fs_ret(b, cmd, fs_fail(LX_ENOENT));
 		}
+		vnode_put(vp);  /* retain usecount only; do not hold iocount across unmount */
 		g_rofd[k].used = 1; g_rofd[k].vp = vp; g_rofd[k].pos = 0;
 		return fs_ret(b, cmd, RO_FD_BASE + k);
 	}
@@ -989,10 +992,14 @@ serve_fs(uint8_t *b, uint32_t sb_len)
 				bzero(b + 4, 0x4e20);
 				int resid = 0;
 				vfs_context_t ctx = vfs_context_kernel();
-				if (vn_rdwr(UIO_READ, g_rofd[k].vp, (caddr_t)(b + 4), (int)cnt, g_rofd[k].pos,
-				    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) == 0) {
-					r = (int32_t)cnt - resid;
-					g_rofd[k].pos += r;
+				if (vnode_getwithref(g_rofd[k].vp) == 0) {
+					if (!vnode_isrecycled(g_rofd[k].vp) &&
+					    vn_rdwr(UIO_READ, g_rofd[k].vp, (caddr_t)(b + 4), (int)cnt, g_rofd[k].pos,
+					    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) == 0) {
+						r = (int32_t)cnt - resid;
+						g_rofd[k].pos += r;
+					}
+					vnode_put(g_rofd[k].vp);
 				}
 			}
 		}
@@ -1020,7 +1027,9 @@ serve_fs(uint8_t *b, uint32_t sb_len)
 			return fs_ret(b, cmd, 0);
 		}
 		if (fd >= RO_FD_BASE && fd < RO_FD_BASE + RO_NFD && g_rofd[fd - RO_FD_BASE].used) {
-			vnode_close(g_rofd[fd - RO_FD_BASE].vp, FREAD, vfs_context_kernel());
+			if (vnode_getwithref(g_rofd[fd - RO_FD_BASE].vp) == 0) {
+				(void)vnode_close(g_rofd[fd - RO_FD_BASE].vp, FREAD, vfs_context_kernel());
+			}
 			g_rofd[fd - RO_FD_BASE].used = 0;
 			g_rofd[fd - RO_FD_BASE].vp = NULLVP;
 			return fs_ret(b, cmd, 0);
@@ -1043,7 +1052,12 @@ serve_fs(uint8_t *b, uint32_t sb_len)
 			k = fd - RO_FD_BASE;
 			struct vnode_attr va;
 			VATTR_INIT(&va); VATTR_WANTED(&va, va_data_size);
-			if (vnode_getattr(g_rofd[k].vp, &va, vfs_context_kernel()) != 0 || !VATTR_IS_SUPPORTED(&va, va_data_size))
+			int ga_err = -1;
+			if (vnode_getwithref(g_rofd[k].vp) == 0) {
+				ga_err = vnode_isrecycled(g_rofd[k].vp) ? EIO : vnode_getattr(g_rofd[k].vp, &va, vfs_context_kernel());
+				vnode_put(g_rofd[k].vp);
+			}
+			if (ga_err != 0 || !VATTR_IS_SUPPORTED(&va, va_data_size))
 				return fs_ret(b, cmd, fs_fail(LX_EIO));
 			int64_t np = wh == 0 ? off : wh == 1 ? (int64_t)g_rofd[k].pos + off : (int64_t)va.va_data_size + off;
 			if (np < 0 || np > 0x7fffffffLL) return fs_ret(b, cmd, fs_fail(LX_EINVAL));
@@ -1073,8 +1087,13 @@ serve_fs(uint8_t *b, uint32_t sb_len)
 			if (fd >= RO_FD_BASE && fd < RO_FD_BASE + RO_NFD && g_rofd[fd - RO_FD_BASE].used) {
 				struct vnode_attr va;
 				VATTR_INIT(&va); VATTR_WANTED(&va, va_data_size);
-				if (vnode_getattr(g_rofd[fd - RO_FD_BASE].vp, &va, vfs_context_kernel()) == 0 &&
-				    VATTR_IS_SUPPORTED(&va, va_data_size)) {
+				int ga_err = -1;
+				if (vnode_getwithref(g_rofd[fd - RO_FD_BASE].vp) == 0) {
+					ga_err = vnode_isrecycled(g_rofd[fd - RO_FD_BASE].vp) ? EIO :
+					    vnode_getattr(g_rofd[fd - RO_FD_BASE].vp, &va, vfs_context_kernel());
+					vnode_put(g_rofd[fd - RO_FD_BASE].vp);
+				}
+				if (ga_err == 0 && VATTR_IS_SUPPORTED(&va, va_data_size)) {
 					return fs_stat_resp(b, cmd, 0, va.va_data_size);
 				}
 			}
@@ -1554,10 +1573,8 @@ sweet_qsee_write_file(const char *dir, const char *tmp, const char *path, const 
 	VATTR_SET(&va, va_mode, 0600);
 	VATTR_SET(&va, va_uid, 0);
 	VATTR_SET(&va, va_gid, 0);
+	VATTR_SET(&va, va_data_size, 0);
 	err = vnode_setattr(vp, &va, ctx);
-	if (!err) {
-		err = nami_kpi_vnode_setsize(vp, 0, 0, ctx);
-	}
 	if (!err) {
 		err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)len, 0, UIO_SYSSPACE, IO_UNIT | IO_SYNC,
 		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));

@@ -38,6 +38,8 @@ enum nami_bt_transport {
 	NAMI_BT_TRANSPORT_USB      = 3,  /* HCI over USB */
 	NAMI_BT_TRANSPORT_SPI      = 4,  /* HCI over SPI */
 	NAMI_BT_TRANSPORT_SDIO     = 5,  /* HCI over SDIO */
+	NAMI_BT_TRANSPORT_PCIE     = 6,  /* HCI over PCIe (e.g. Broadcom/Exynos/Tensor) */
+	NAMI_BT_TRANSPORT_SHM      = 7,  /* HCI over shared memory / IPC (e.g. MediaTek/AoC) */
 };
 
 #define NAMI_BT_NAME_MAX           64

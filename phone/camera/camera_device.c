@@ -3871,7 +3871,7 @@ struct ife_link {
 };
 
 static void
-ife_start(int device, struct ife_link *l)
+ife_start(int device, struct ife_link *l, uint32_t sensor)
 {
 	struct {
 		struct redwood_camera_command c;
@@ -3887,7 +3887,12 @@ ife_start(int device, struct ife_link *l)
 	l->on = true;
 	l->still = still;
 	l->shade = shade;
-	fmt.b = still ? 0xffffffffu : 0xfffffffeu;      /* (ws-cam-ife2) the modes wanted as NV12: mode 0 only with camera-ife-still */
+	/*
+	 * SYS-40: modes wanted as NV12. Back 1x (sensor 1) mode 0 (4032x3024) stays RAW10 unless ife_still=1;
+	 * UW (sensor 3) mode 7 (2328x1746) & mode 3 (2328x1310) and Front (sensor 2) mode 0/1/2 (<= 3280 wide)
+	 * fit single-IFE0 (kernel also enforces width <= 3400 with automatic RAW10 fallback).
+	 */
+	fmt.b = (still || sensor != 1) ? 0xffffffffu : 0xfffffffeu;
 	isp_gamma_knots(g.k);
 	errno = 0;
 	if ((wg = write(device, &g, gn)) != (ssize_t)gn || write(device, &fmt, sizeof(fmt)) != (ssize_t)sizeof(fmt)) {
@@ -4060,9 +4065,11 @@ frames(CMBaseObjectRef o, unsigned generation, int device)
 	bool bin_exp_pending = false;
 	struct ife_link ife = { 0 };
 
-	if (s->camera->sensor == 1 && cam_flag_bool("nami.cam.ife", IFE_FLAG, false, 6)) {
-		ife_start(device, &ife);        /* (ws-cam-ife) */
-		bin_mode = ife.on && bin_mode == ~0u ? 8 : bin_mode;
+	if (cam_flag_bool("nami.cam.ife", IFE_FLAG, false, 6)) {
+		ife_start(device, &ife, s->camera->sensor);        /* (ws-cam-ife / SYS-40: all sensors <= 3400 wide) */
+		if (s->camera->sensor == 1) {
+			bin_mode = ife.on && bin_mode == ~0u ? 8 : bin_mode;
+		}
 	}
 	int bin = bin_mode != ~0u ? BIN_PREVIEW : BIN_OFF;
 	uint64_t bin_ns = 0, bin_since = 0;

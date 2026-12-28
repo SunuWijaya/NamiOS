@@ -18,19 +18,34 @@
 #if defined(SWEET)
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <mach/vm_param.h>
+#include <vm/pmap.h>
 #include <sys/sysctl.h>
 #include "nami_sysctl.h"
 #include "nami_gpu.h"
+#include "nami_surface.h"
 #include "NamiSurface.h"
 
 extern "C" {
 void FlushPoC_DcacheRegion(vm_offset_t va, unsigned length);
 int sweet_surf_coh_stats(char *buf, size_t len);
 void proc_selfname(char *buf, int size);
+boolean_t pmap_valid_page(ppnum_t pn);
+boolean_t pmap_is_modified(ppnum_t pn);
+void pmap_clear_modify(ppnum_t pn);
 }
+
+/* GPU-51 Perf #10: optional dirty-page range tracking for coh_flush() cleans, gated by nami.gpu.coh_dirty. */
+static int nami_gpu_coh_dirty = 0;
+SYSCTL_INT(_nami_gpu, OID_AUTO, coh_dirty, CTLFLAG_RW | CTLFLAG_LOCKED, &nami_gpu_coh_dirty, 0,
+    "NamiOS (GPU-51): dirty-page range coh_flush clean tracking (0 off [default], 1 pmap dirty pages)");
+static int nami_gpu_coh_dirty_min_kb = 64;
+SYSCTL_INT(_nami_gpu, OID_AUTO, coh_dirty_min_kb, CTLFLAG_RW | CTLFLAG_LOCKED, &nami_gpu_coh_dirty_min_kb, 0,
+    "NamiOS (GPU-51): minimum surface size (KiB) for dirty-page coh_flush tracking (default 64)");
 
 static struct {
 	volatile uint64_t cleans, cleanBytes, cleanSkips, marks, invals, invalBytes, lockWaits, lockLate, lockWaitNs, lockBusy;
+	volatile uint64_t dirtyCleans, dirtyPagesTotal, dirtyPagesFlushed, dirtySavedBytes;
 } coh_st;
 
 /* GPU-48 B3: pure-leaf lock serializing per-surface in-flight clean/invalidate waits (never held across coh_flush or fence waits). */
@@ -61,7 +76,17 @@ coh_newer_fence(uint32_t a, uint32_t b)
 }
 
 static void
-coh_flush(NamiSurface *s, volatile uint64_t *nops, volatile uint64_t *nbytes)
+coh_flush_range(uintptr_t va, uint64_t len)
+{
+	for (uint64_t off = 0; off < len;) {
+		uint64_t n = len - off > (1ULL << 30) ? (1ULL << 30) : len - off;
+		FlushPoC_DcacheRegion((vm_offset_t)(va + off), (unsigned)n);
+		off += n;
+	}
+}
+
+static void
+coh_flush(NamiSurface *s, volatile uint64_t *nops, volatile uint64_t *nbytes, bool is_clean)
 {
 	if (s->mapCache == kIOMapWriteCombineCache) {
 		__asm__ volatile ("dsb sy" ::: "memory");
@@ -72,74 +97,243 @@ coh_flush(NamiSurface *s, volatile uint64_t *nops, volatile uint64_t *nbytes)
 	if (va == 0 || len == 0) {
 		return;
 	}
-	for (uint64_t off = 0; off < len;) {
-		uint64_t n = len - off > (1ULL << 30) ? (1ULL << 30) : len - off;
-		FlushPoC_DcacheRegion((vm_offset_t)(va + off), (unsigned)n);
-		off += n;
+	int dirty_mode = nami_gpu_coh_dirty;
+	uint64_t min_bytes = nami_gpu_coh_dirty_min_kb > 0 ? (uint64_t)nami_gpu_coh_dirty_min_kb * 1024ULL : 65536ULL;
+	bool eligible = is_clean && dirty_mode != 0 && s->isBuffer && s->scanSlot == 0 && len >= min_bytes;
+	if (!eligible) {
+		if (!is_clean || dirty_mode == 0) {
+			__atomic_store_n(&s->cohDirtyTracked, 0, __ATOMIC_RELEASE);
+		}
+		coh_flush_range(va, len);
+		__atomic_fetch_add(nops, 1, __ATOMIC_RELAXED);
+		__atomic_fetch_add(nbytes, len, __ATOMIC_RELAXED);
+		return;
 	}
+	if (__atomic_load_n(&s->cohDirtyTracked, __ATOMIC_ACQUIRE) != 0) {
+		/* Flush only pages whose pmap PP_ATTR_MODIFIED bit is set, coalescing contiguous runs. */
+		uint64_t flushed_bytes = 0, total_pages = 0, dirty_pages = 0;
+		uint64_t run_start = 0, run_len = 0;
+		bool all_valid = true;
+		for (uint64_t off = 0; off < len;) {
+			IOByteCount seg = 0;
+			addr64_t pa = s->memory->getPhysicalSegment(off, &seg, kIOMemoryMapperNone);
+			if (pa == 0 || seg == 0) {
+				all_valid = false;
+				break;
+			}
+			uint64_t remain = len - off;
+			uint64_t chunk = (uint64_t)seg < remain ? (uint64_t)seg : remain;
+			uint64_t page_step = PAGE_SIZE - (pa & PAGE_MASK);
+			if (page_step > chunk) {
+				page_step = chunk;
+			}
+			ppnum_t pn = (ppnum_t)(pa >> PAGE_SHIFT);
+			if (!pmap_valid_page(pn)) {
+				all_valid = false;
+				break;
+			}
+			total_pages++;
+			if (pmap_is_modified(pn)) {
+				dirty_pages++;
+				if (run_len == 0) {
+					run_start = off;
+					run_len = page_step;
+				} else if (run_start + run_len == off) {
+					run_len += page_step;
+				} else {
+					coh_flush_range(va + run_start, run_len);
+					flushed_bytes += run_len;
+					run_start = off;
+					run_len = page_step;
+				}
+				pmap_clear_modify(pn);
+			}
+			off += page_step;
+		}
+		if (all_valid) {
+			if (run_len != 0) {
+				coh_flush_range(va + run_start, run_len);
+				flushed_bytes += run_len;
+			}
+			__atomic_fetch_add(nops, 1, __ATOMIC_RELAXED);
+			__atomic_fetch_add(nbytes, flushed_bytes, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&coh_st.dirtyCleans, 1, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&coh_st.dirtyPagesTotal, total_pages, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&coh_st.dirtyPagesFlushed, dirty_pages, __ATOMIC_RELAXED);
+			if (len > flushed_bytes) {
+				__atomic_fetch_add(&coh_st.dirtySavedBytes, len - flushed_bytes, __ATOMIC_RELAXED);
+			}
+			return;
+		}
+		__atomic_store_n(&s->cohDirtyTracked, 0, __ATOMIC_RELEASE);
+	}
+	/* First clean under nami.gpu.coh_dirty=1: full flush, then arm modify-bit tracking on all valid pages. */
+	coh_flush_range(va, len);
 	__atomic_fetch_add(nops, 1, __ATOMIC_RELAXED);
 	__atomic_fetch_add(nbytes, len, __ATOMIC_RELAXED);
+	bool all_valid = true;
+	for (uint64_t off = 0; off < len;) {
+		IOByteCount seg = 0;
+		addr64_t pa = s->memory->getPhysicalSegment(off, &seg, kIOMemoryMapperNone);
+		if (pa == 0 || seg == 0) {
+			all_valid = false;
+			break;
+		}
+		uint64_t remain = len - off;
+		uint64_t chunk = (uint64_t)seg < remain ? (uint64_t)seg : remain;
+		uint64_t page_step = PAGE_SIZE - (pa & PAGE_MASK);
+		if (page_step > chunk) {
+			page_step = chunk;
+		}
+		ppnum_t pn = (ppnum_t)(pa >> PAGE_SHIFT);
+		if (!pmap_valid_page(pn)) {
+			all_valid = false;
+			break;
+		}
+		pmap_clear_modify(pn);
+		off += page_step;
+	}
+	if (all_valid) {
+		__atomic_store_n(&s->cohDirtyTracked, 1, __ATOMIC_RELEASE);
+	}
 }
 
-void
-sweet_surface_coh_before(const uint32_t *ids, const uint64_t *pas, uint32_t n)
+static void
+coh_before_one(NamiSurface *s)
 {
+	/* GPU-48 B3: cohClean is only set 0->1 AFTER coh_flush() completes. Fast path is lock-free when clean. */
+	if (__atomic_load_n(&s->cohClean, __ATOMIC_ACQUIRE) != 0) {
+		__atomic_fetch_add(&coh_st.cleanSkips, 1, __ATOMIC_RELAXED);
+	} else if (coh_ensure_lock()) {
+		IOLockLock(coh_lock);
+		for (;;) {
+			if (__atomic_load_n(&s->cohClean, __ATOMIC_ACQUIRE) != 0) {
+				IOLockUnlock(coh_lock);
+				__atomic_fetch_add(&coh_st.cleanSkips, 1, __ATOMIC_RELAXED);
+				break;
+			}
+			if (s->cohCleaning) {
+				IOLockSleep(coh_lock, (event_t)&s->cohCleaning, THREAD_UNINT);
+				continue;
+			}
+			uint64_t dirty = __atomic_load_n(&s->cohDirtyGen, __ATOMIC_ACQUIRE);
+			s->cohCleaning = 1;
+			IOLockUnlock(coh_lock);
+
+			coh_flush(s, &coh_st.cleans, &coh_st.cleanBytes, true);
+
+			IOLockLock(coh_lock);
+			if (__atomic_load_n(&s->cohDirtyGen, __ATOMIC_ACQUIRE) == dirty) {
+				__atomic_store_n(&s->cohClean, 1, __ATOMIC_RELEASE);
+			}
+			s->cohCleaning = 0;
+			IOLockWakeup(coh_lock, (event_t)&s->cohCleaning, false);
+			IOLockUnlock(coh_lock);
+			break;
+		}
+	} else {
+		/* Allocation fallback (should never happen): flush safely without setting cohClean early. */
+		uint64_t dirty = __atomic_load_n(&s->cohDirtyGen, __ATOMIC_ACQUIRE);
+		coh_flush(s, &coh_st.cleans, &coh_st.cleanBytes, true);
+		if (__atomic_load_n(&s->cohDirtyGen, __ATOMIC_ACQUIRE) == dirty) {
+			__atomic_store_n(&s->cohClean, 1, __ATOMIC_RELEASE);
+		}
+	}
+}
+
+extern "C" void
+nami_surface_coh_before_handles_impl(void *const *handles, uint32_t n, uint32_t coh_flags)
+{
+	if ((coh_flags & NAMI_SURF_COH_HW_COHERENT) != 0) {
+		__asm__ volatile ("dmb ish" ::: "memory");
+		return;
+	}
+	if (handles == NULL) {
+		return;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		NamiSurface *s = (NamiSurface *)handles[i];
+		if (s != NULL) {
+			coh_before_one(s);
+		}
+	}
+}
+
+extern "C" void
+nami_surface_coh_before_impl(const uint32_t *ids, const uint64_t *pas, uint32_t n, uint32_t coh_flags)
+{
+	if ((coh_flags & NAMI_SURF_COH_HW_COHERENT) != 0) {
+		__asm__ volatile ("dmb ish" ::: "memory");
+		return;
+	}
 	for (uint32_t i = 0; i < n; i++) {
 		NamiSurface *s = sweet_surface_copy(ids[i]);
 		if (s == NULL) {
 			continue;
 		}
 		if (s->pa0 == pas[i]) {
-			/* GPU-48 B3: cohClean is only set 0->1 AFTER coh_flush() completes. Fast path is lock-free when clean. */
-			if (__atomic_load_n(&s->cohClean, __ATOMIC_ACQUIRE) != 0) {
-				__atomic_fetch_add(&coh_st.cleanSkips, 1, __ATOMIC_RELAXED);
-			} else if (coh_ensure_lock()) {
-				IOLockLock(coh_lock);
-				for (;;) {
-					if (__atomic_load_n(&s->cohClean, __ATOMIC_ACQUIRE) != 0) {
-						IOLockUnlock(coh_lock);
-						__atomic_fetch_add(&coh_st.cleanSkips, 1, __ATOMIC_RELAXED);
-						break;
-					}
-					if (s->cohCleaning) {
-						IOLockSleep(coh_lock, (event_t)&s->cohCleaning, THREAD_UNINT);
-						continue;
-					}
-					uint64_t dirty = __atomic_load_n(&s->cohDirtyGen, __ATOMIC_ACQUIRE);
-					s->cohCleaning = 1;
-					IOLockUnlock(coh_lock);
-
-					coh_flush(s, &coh_st.cleans, &coh_st.cleanBytes);
-
-					IOLockLock(coh_lock);
-					if (__atomic_load_n(&s->cohDirtyGen, __ATOMIC_ACQUIRE) == dirty) {
-						__atomic_store_n(&s->cohClean, 1, __ATOMIC_RELEASE);
-					}
-					s->cohCleaning = 0;
-					IOLockWakeup(coh_lock, (event_t)&s->cohCleaning, false);
-					IOLockUnlock(coh_lock);
-					break;
-				}
-			} else {
-				/* Allocation fallback (should never happen): flush safely without setting cohClean early. */
-				uint64_t dirty = __atomic_load_n(&s->cohDirtyGen, __ATOMIC_ACQUIRE);
-				coh_flush(s, &coh_st.cleans, &coh_st.cleanBytes);
-				if (__atomic_load_n(&s->cohDirtyGen, __ATOMIC_ACQUIRE) == dirty) {
-					__atomic_store_n(&s->cohClean, 1, __ATOMIC_RELEASE);
-				}
-			}
+			coh_before_one(s);
 		}
 		s->release();
 	}
 }
 
 void
-sweet_surface_coh_after(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes, uint32_t n, uint32_t fence)
+sweet_surface_coh_before(const uint32_t *ids, const uint64_t *pas, uint32_t n)
 {
-	if (fence == 0 || fence == 0xffffffffu) {
+	nami_surface_coh_before_impl(ids, pas, n, NAMI_SURF_COH_NONE);
+}
+
+static void
+coh_after_one(NamiSurface *s, uint32_t ring, uint32_t fence, bool hw_coh)
+{
+	__atomic_store_n(&s->cohHwCoherent, hw_coh ? 1 : 0, __ATOMIC_RELEASE);
+	/* GPU-19: per-ring newest fence (31-bit seq in bits 0..30, ring tag in bit 31) */
+	volatile uint32_t *slot = &s->cohWriteFence[ring];
+	uint32_t old = __atomic_load_n(slot, __ATOMIC_RELAXED);
+	while ((old == 0 || (int32_t)((fence - old) << 1) > 0) &&
+	    !__atomic_compare_exchange_n(slot, &old, fence, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+	}
+	/* GPU-16: bump IOSurface seed (+0xc) on GPU writes, matching Apple IOGPU/AGX and SweetM2Scaler
+	 * so cross-process consumers (backboardd HM_XR_REUSE, HM_YCBCR, CoreAnimation) see fresh pixels */
+	if (s->state != NULL) {
+		volatile uint32_t *seed = (volatile uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + 0xcu);
+		__atomic_fetch_add(seed, 1u, __ATOMIC_RELEASE);
+	}
+	__atomic_fetch_add(&coh_st.marks, 1, __ATOMIC_RELAXED);
+}
+
+extern "C" void
+nami_surface_coh_after_handles_impl(void *const *handles, const uint8_t *writes,
+    uint32_t n, uint32_t queue_id, uint64_t fence64, uint32_t coh_flags)
+{
+	if (handles == NULL || fence64 == 0 || fence64 == NAMI_SURF_FENCE_CANCEL || (uint32_t)fence64 == 0xffffffffu) {
 		return;
 	}
-	uint32_t ring = (fence >> 31) & 1u;
+	uint32_t fence = (uint32_t)fence64;
+	uint32_t ring = queue_id & 1u;
+	bool hw_coh = (coh_flags & NAMI_SURF_COH_HW_COHERENT) != 0;
+	for (uint32_t i = 0; i < n; i++) {
+		if (!writes[i]) {
+			continue;
+		}
+		NamiSurface *s = (NamiSurface *)handles[i];
+		if (s != NULL) {
+			coh_after_one(s, ring, fence, hw_coh);
+		}
+	}
+}
+
+extern "C" void
+nami_surface_coh_after_impl(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes,
+    uint32_t n, uint32_t queue_id, uint64_t fence64, uint32_t coh_flags)
+{
+	if (fence64 == 0 || fence64 == NAMI_SURF_FENCE_CANCEL || (uint32_t)fence64 == 0xffffffffu) {
+		return;
+	}
+	uint32_t fence = (uint32_t)fence64;
+	uint32_t ring = queue_id & 1u;
+	bool hw_coh = (coh_flags & NAMI_SURF_COH_HW_COHERENT) != 0;
 	for (uint32_t i = 0; i < n; i++) {
 		if (!writes[i]) {
 			continue;
@@ -149,22 +343,16 @@ sweet_surface_coh_after(const uint32_t *ids, const uint64_t *pas, const uint8_t 
 			continue;
 		}
 		if (s->pa0 == pas[i]) {
-			/* GPU-19: per-ring newest fence (31-bit seq in bits 0..30, ring tag in bit 31) */
-			volatile uint32_t *slot = &s->cohWriteFence[ring];
-			uint32_t old = __atomic_load_n(slot, __ATOMIC_RELAXED);
-			while ((old == 0 || (int32_t)((fence - old) << 1) > 0) &&
-			    !__atomic_compare_exchange_n(slot, &old, fence, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-			}
-			/* GPU-16: bump IOSurface seed (+0xc) on GPU writes, matching Apple IOGPU/AGX and SweetM2Scaler
-			 * so cross-process consumers (backboardd HM_XR_REUSE, HM_YCBCR, CoreAnimation) see fresh pixels */
-			if (s->state != NULL) {
-				volatile uint32_t *seed = (volatile uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + 0xcu);
-				__atomic_fetch_add(seed, 1u, __ATOMIC_RELEASE);
-			}
-			__atomic_fetch_add(&coh_st.marks, 1, __ATOMIC_RELAXED);
+			coh_after_one(s, ring, fence, hw_coh);
 		}
 		s->release();
 	}
+}
+
+void
+sweet_surface_coh_after(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes, uint32_t n, uint32_t fence)
+{
+	nami_surface_coh_after_impl(ids, pas, writes, n, (fence >> 31) & 1u, (uint64_t)fence, NAMI_SURF_COH_NONE);
 }
 
 /*
@@ -188,14 +376,97 @@ static struct {
 	uint32_t w, h;
 } xring_st;
 
-void
-sweet_surface_xring_wait(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes, uint32_t n)
+static void
+xqueue_wait_finish(int mode, uint32_t fence, uint32_t w, uint32_t h)
+{
+	__atomic_fetch_add(&xring_st.jobs, 1, __ATOMIC_RELAXED);
+	if (fence == 0) {
+		return;
+	}
+	__atomic_fetch_add(&xring_st.hits, 1, __ATOMIC_RELAXED);
+	proc_selfname(xring_st.last, sizeof(xring_st.last));
+	xring_st.w = w;
+	xring_st.h = h;
+	if (mode < 2) {
+		return;
+	}
+	uint64_t t0 = mach_absolute_time(), ns = 0;
+	if (nami_gpu_wait_fence_ns(fence, SWEET_XRING_WAIT_NS) != 0) {
+		__atomic_fetch_add(&xring_st.late, 1, __ATOMIC_RELAXED);
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	__atomic_fetch_add(&xring_st.waitNs, ns, __ATOMIC_RELAXED);
+	if (ns > xring_st.maxNs) {
+		xring_st.maxNs = ns;
+	}
+}
+
+static void
+xqueue_wait_check_one(NamiSurface *s, uint32_t other, bool wait_pending, uint64_t pend_dl, bool is_write,
+    uint32_t *fence, uint32_t *w, uint32_t *h)
+{
+	uint32_t gwf = 0, u = 0;
+	sweet_surface_xring_sample(s, other, wait_pending, pend_dl, &gwf, &u);
+	uint32_t cwf = __atomic_load_n(&s->cohWriteFence[other], __ATOMIC_ACQUIRE);
+	uint32_t f = coh_newer_fence(cwf, gwf);
+	if (f != 0 && !nami_gpu_fence_done(f) && (*fence == 0 || (int32_t)((f - *fence) << 1) > 0)) {
+		*fence = f;
+		*w = s->width;
+		*h = s->height;
+	}
+	if (is_write && u != 0 && u != f && !nami_gpu_fence_done(u)) {
+		__atomic_fetch_add(&xring_st.overwrites, 1, __ATOMIC_RELAXED);
+		/* GPU-48 B8: wait for cross-ring WAR (other ring's active read) so we don't overwrite in-use pixels. */
+		if (*fence == 0 || (int32_t)((u - *fence) << 1) > 0) {
+			*fence = u;
+			*w = s->width;
+			*h = s->height;
+		}
+	}
+}
+
+extern "C" void
+nami_surface_xqueue_wait_handles_impl(void *const *handles, const uint8_t *writes,
+    uint32_t n, uint32_t queue_id)
+{
+	int mode = sweet_gpu_xring;
+	if (mode == 0 || handles == NULL) {
+		return;
+	}
+	uint32_t my_ring = queue_id & 1u;
+	uint32_t other = my_ring ^ 1u, fence = 0, w = 0, h = 0;
+	bool any_write = false;
+	for (uint32_t i = 0; i < n; i++) {
+		if (writes[i]) {
+			any_write = true;
+			break;
+		}
+	}
+	bool wait_pending = (mode >= 2) && (my_ring == 0 || !any_write);
+	uint64_t pend_dl = 0;
+	if (wait_pending) {
+		uint64_t budget_abs = 0;
+		nanoseconds_to_absolutetime(SWEET_XRING_WAIT_NS, &budget_abs);
+		pend_dl = mach_absolute_time() + budget_abs;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		NamiSurface *s = (NamiSurface *)handles[i];
+		if (s != NULL) {
+			xqueue_wait_check_one(s, other, wait_pending, pend_dl, writes[i] != 0, &fence, &w, &h);
+		}
+	}
+	xqueue_wait_finish(mode, fence, w, h);
+}
+
+extern "C" void
+nami_surface_xqueue_wait_impl(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes,
+    uint32_t n, uint32_t queue_id)
 {
 	int mode = sweet_gpu_xring;
 	if (mode == 0) {
 		return;
 	}
-	uint32_t my_ring = nami_gpu_submit_ring();
+	uint32_t my_ring = queue_id & 1u;
 	uint32_t other = my_ring ^ 1u, fence = 0, w = 0, h = 0;
 	bool any_write = false;
 	for (uint32_t i = 0; i < n; i++) {
@@ -219,47 +490,17 @@ sweet_surface_xring_wait(const uint32_t *ids, const uint64_t *pas, const uint8_t
 			continue;
 		}
 		if (s->pa0 == pas[i]) {
-			uint32_t gwf = 0, u = 0;
-			sweet_surface_xring_sample(s, other, wait_pending, pend_dl, &gwf, &u);
-			uint32_t cwf = __atomic_load_n(&s->cohWriteFence[other], __ATOMIC_ACQUIRE);
-			uint32_t f = coh_newer_fence(cwf, gwf);
-			if (f != 0 && !nami_gpu_fence_done(f) && (fence == 0 || (int32_t)((f - fence) << 1) > 0)) {
-				fence = f;
-				w = s->width;
-				h = s->height;
-			}
-			if (writes[i] && u != 0 && u != f && !nami_gpu_fence_done(u)) {
-				__atomic_fetch_add(&xring_st.overwrites, 1, __ATOMIC_RELAXED);
-				/* GPU-48 B8: wait for cross-ring WAR (other ring's active read) so we don't overwrite in-use pixels. */
-				if (fence == 0 || (int32_t)((u - fence) << 1) > 0) {
-					fence = u;
-					w = s->width;
-					h = s->height;
-				}
-			}
+			xqueue_wait_check_one(s, other, wait_pending, pend_dl, writes[i] != 0, &fence, &w, &h);
 		}
 		s->release();
 	}
-	__atomic_fetch_add(&xring_st.jobs, 1, __ATOMIC_RELAXED);
-	if (fence == 0) {
-		return;
-	}
-	__atomic_fetch_add(&xring_st.hits, 1, __ATOMIC_RELAXED);
-	proc_selfname(xring_st.last, sizeof(xring_st.last));
-	xring_st.w = w;
-	xring_st.h = h;
-	if (mode < 2) {
-		return;
-	}
-	uint64_t t0 = mach_absolute_time(), ns = 0;
-	if (nami_gpu_wait_fence_ns(fence, SWEET_XRING_WAIT_NS) != 0) {
-		__atomic_fetch_add(&xring_st.late, 1, __ATOMIC_RELAXED);
-	}
-	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
-	__atomic_fetch_add(&xring_st.waitNs, ns, __ATOMIC_RELAXED);
-	if (ns > xring_st.maxNs) {
-		xring_st.maxNs = ns;
-	}
+	xqueue_wait_finish(mode, fence, w, h);
+}
+
+void
+sweet_surface_xring_wait(const uint32_t *ids, const uint64_t *pas, const uint8_t *writes, uint32_t n)
+{
+	nami_surface_xqueue_wait_impl(ids, pas, writes, n, nami_gpu_submit_ring());
 }
 
 static int
@@ -341,7 +582,7 @@ sweet_surface_coh_lock(NamiSurface *s, uint32_t options)
 			coh_note(s, (uint32_t)(ns / 1000), 'W');
 		}
 		if (!coh_ensure_lock()) {
-			coh_flush(s, &coh_st.invals, &coh_st.invalBytes);
+			coh_flush(s, &coh_st.invals, &coh_st.invalBytes, false);
 			for (uint32_t r = 0; r < 2; r++) {
 				if (f[r] != 0) {
 					uint32_t exp = f[r];
@@ -378,7 +619,11 @@ sweet_surface_coh_lock(NamiSurface *s, uint32_t options)
 		__atomic_store_n(&s->cohInvalBusy, 1, __ATOMIC_RELEASE);
 		IOLockUnlock(coh_lock);
 
-		coh_flush(s, &coh_st.invals, &coh_st.invalBytes);
+		if (__atomic_load_n(&s->cohHwCoherent, __ATOMIC_ACQUIRE) != 0) {
+			__asm__ volatile ("dmb ish" ::: "memory");
+		} else {
+			coh_flush(s, &coh_st.invals, &coh_st.invalBytes, false);
+		}
 
 		IOLockLock(coh_lock);
 		for (uint32_t r = 0; r < 2; r++) {
@@ -403,13 +648,25 @@ sweet_surface_coh_unlock(NamiSurface *s, bool readOnly)
 	}
 }
 
+void
+sweet_surface_coh_unlock_kernel(NamiSurface *s, bool readOnly)
+{
+	if (!readOnly) {
+		__atomic_store_n(&s->cohDirtyTracked, 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&s->cohClean, 0, __ATOMIC_RELEASE);
+		__atomic_fetch_add(&s->cohDirtyGen, 1, __ATOMIC_ACQ_REL);
+	}
+}
+
 int
 sweet_surf_coh_stats(char *buf, size_t len)
 {
-	int n = snprintf(buf, len, "mode %d: cleans %llu (%llu MB) skipped %llu | write marks %llu | lock invalidates %llu (%llu MB), "
-	    "waits %llu (%llu us, late %llu), locks of a running job not waited %llu | last (r/w no wait, W waited us):",
-	    sweet_surf_coh_get(), coh_st.cleans, coh_st.cleanBytes >> 20, coh_st.cleanSkips, coh_st.marks, coh_st.invals,
-	    coh_st.invalBytes >> 20, coh_st.lockWaits, coh_st.lockWaitNs / 1000, coh_st.lockLate, coh_st.lockBusy);
+	int n = snprintf(buf, len, "mode %d (dirty %d): cleans %llu (%llu MB) skipped %llu | dirty %llu (%llu/%llu pg, saved %llu MB) | "
+	    "write marks %llu | lock invalidates %llu (%llu MB), waits %llu (%llu us, late %llu), locks of a running job not waited %llu | "
+	    "last (r/w no wait, W waited us):",
+	    sweet_surf_coh_get(), nami_gpu_coh_dirty, coh_st.cleans, coh_st.cleanBytes >> 20, coh_st.cleanSkips,
+	    coh_st.dirtyCleans, coh_st.dirtyPagesFlushed, coh_st.dirtyPagesTotal, coh_st.dirtySavedBytes >> 20,
+	    coh_st.marks, coh_st.invals, coh_st.invalBytes >> 20, coh_st.lockWaits, coh_st.lockWaitNs / 1000, coh_st.lockLate, coh_st.lockBusy);
 	uint32_t last = coh_who_n;
 	for (uint32_t k = 0; k < 8 && k < last && n > 0 && (size_t)n < len; k++) {
 		uint32_t i = (last - 1 - k) & 7;

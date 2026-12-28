@@ -43,13 +43,15 @@
 #define HM_GPU_FIELD_MAX_BUF_LEN      (1u << 6)
 #define HM_GPU_FIELD_HW_FLAGS         (1u << 7)
 #define HM_GPU_FIELD_MAX_VIEWPORTS    (1u << 8)
+#define HM_GPU_FIELD_GPU_CORES        (1u << 9)
 #define HM_GPU_FIELD_ALL              ((1u << 9) - 1u)
+#define HM_GPU_FIELD_ALL_V2           ((1u << 10) - 1u)
 
 struct hm_gpu_caps {
 	uint32_t present_mask;
 	uint32_t chip_id;
 	char     gpu_name[HM_GPU_NAME_MAX];
-	uint32_t feature_profile;               /* driver ceiling only; never raised above 1 */
+	uint32_t feature_profile;               /* driver ceiling only; default 1 (override via HM_FEATURE_PROFILE) */
 	uint32_t max_threads_per_threadgroup;
 	uint32_t max_threadgroup_memory;
 	uint32_t min_linear_texture_alignment;
@@ -57,6 +59,7 @@ struct hm_gpu_caps {
 	uint64_t max_buffer_length;
 	uint32_t max_viewport_count;
 	uint32_t feature_flags;
+	uint32_t gpu_core_count;                /* SP count (Adreno 620 = 2 SPs) */
 };
 
 /* Compiled-in ceiling of what NamiMetal + AIR->NIR->ir3 actually implement. */
@@ -66,7 +69,7 @@ hm_gpu_driver_caps(void)
 	struct hm_gpu_caps drv;
 
 	memset(&drv, 0, sizeof(drv));
-	drv.present_mask = HM_GPU_FIELD_ALL;
+	drv.present_mask = HM_GPU_FIELD_ALL_V2;
 	drv.feature_profile = 1u;                               /* Apple1, Apple2, Common1 */
 	drv.max_threads_per_threadgroup = 1024u;                /* compute::kMaxLocalThreads */
 	drv.max_threadgroup_memory = 32u * 1024u;               /* compute::kMaxSharedBytes */
@@ -77,6 +80,7 @@ hm_gpu_driver_caps(void)
 	/* ASTC intentionally omitted until NamiMetal + AIR implement it */
 	drv.feature_flags = HM_GPU_CAP_UBWC | HM_GPU_CAP_XR10 |
 	                    HM_GPU_CAP_NONUNIFORM_TG | HM_GPU_CAP_3D;
+	drv.gpu_core_count = 2u;                                /* Adreno 620: 2 SPs */
 	return drv;
 }
 
@@ -96,6 +100,7 @@ hm_gpu_fallback_hw_caps(void)
 	fb.max_buffer_length = 256ull << 20;                    /* 256 MiB Metal iOS minimum */
 	fb.max_viewport_count = 1u;
 	fb.feature_flags = 0u;                                  /* no optional HW features assumed */
+	fb.gpu_core_count = 1u;                                 /* conservative minimum when unknown */
 	return fb;
 }
 
@@ -179,6 +184,20 @@ hm_gpu_caps_intersect(const struct hm_gpu_caps *hw, const struct hm_gpu_caps *dr
 	}
 	if (eff->max_viewport_count == 0u) {
 		eff->max_viewport_count = 1u;
+	}
+
+	uint32_t hw_cores = 0u;
+	if ((pm & HM_GPU_FIELD_GPU_CORES) && hw->gpu_core_count > 0u) {
+		hw_cores = hw->gpu_core_count;
+	} else if ((pm & HM_GPU_FIELD_CHIP_ID) && hw->chip_id != 0u) {
+		/* Adreno 620 (SM7250, 0x0602xxxx) has 2 SPs; conservative fallback 1 SP otherwise */
+		hw_cores = (hw->chip_id >> 16) == 0x0602u ? 2u : drv.gpu_core_count;
+	} else {
+		hw_cores = fb.gpu_core_count;
+	}
+	eff->gpu_core_count = hw_cores < drv.gpu_core_count ? hw_cores : drv.gpu_core_count;
+	if (eff->gpu_core_count == 0u) {
+		eff->gpu_core_count = 1u;
 	}
 }
 

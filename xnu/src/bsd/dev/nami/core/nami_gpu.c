@@ -147,6 +147,10 @@ nami_gpu_caps_format(const struct nami_gpu_caps *caps, char *buf, size_t len)
 		{ NAMI_GPU_CAP_ASTC,          "astc" },
 		{ NAMI_GPU_CAP_NONUNIFORM_TG, "nonuniform_tg" },
 		{ NAMI_GPU_CAP_3D,            "3d" },
+		{ NAMI_GPU_CAP_AFBC,          "afbc" },
+		{ NAMI_GPU_CAP_AFRC,          "afrc" },
+		{ NAMI_GPU_CAP_DCC,           "dcc" },
+		{ NAMI_GPU_CAP_COHERENT_DMA,  "coherent_dma" },
 	};
 	for (size_t i = 0; i < sizeof(flag_names) / sizeof(flag_names[0]); i++) {
 		if ((caps->hw_feature_flags & flag_names[i].bit) != 0) {

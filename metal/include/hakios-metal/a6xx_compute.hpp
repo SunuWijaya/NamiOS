@@ -585,6 +585,14 @@ constexpr uint32_t texSwizzle(bool hasAlpha) {
            A6XX_TEX_CONST_0_SWIZ_W(hasAlpha ? A6XX_TEX_W : A6XX_TEX_ONE);
 }
 
+// (GPU-53) Typed texture buffer view (MTLTextureTypeTextureBuffer, fdl6_buffer_view_init in fd6_view.c:438-466)
+constexpr TexConst textureBuffer(uint64_t iova, uint32_t elements, a6xx_format format, uint32_t elementBytes,
+                                 a3xx_color_swap swap, bool hasAlpha, bool srgb = false) {
+    TexConst d = bufferIbo(iova, elements, format, elementBytes);
+    d.dword[0] |= A6XX_TEX_CONST_0_SWAP(swap) | texSwizzle(hasAlpha) | (srgb ? A6XX_TEX_CONST_0_SRGB : 0u);
+    return d;
+}
+
 // A linear 2D texture of one level and one layer, as a sam/saml/isaml reads it: fdl6_view_init's `descriptor`
 // (fd6_view.c:232-250) for TILE6_LINEAR, no UBWC, level_count 1, identity view swizzle, min_lod_clamp 0. PITCHALIGN
 // is log2(pitch alignment / 64): for a pitch Mesa chose, log2(bytes per pixel) (fd6_layout.c:194-201). The base goes

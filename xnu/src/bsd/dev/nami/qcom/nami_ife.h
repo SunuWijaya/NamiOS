@@ -51,6 +51,9 @@ bool nami_ife_start(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc,
 /* Program next ping-pong frame buffer pair + latch any dirty WB/CCM/Gamma/LSC on next SOF */
 void nami_ife_queue_frame(uint32_t y_pa, uint32_t uv_pa, struct nami_ife_params *params);
 
+/* True when hardware LSC34 lens shading is currently enabled on IFE0 */
+bool nami_ife_lsc_active(void);
+
 /* Poll/clear IFE0 CAMIF SOF and Bus WM3+WM4 done events; returns bitmask (bit 0 = SOF, bit 1 = DONE) */
 #define NAMI_IFE_EVT_SOF       (1u << 0)
 #define NAMI_IFE_EVT_DONE      (1u << 1)

@@ -227,7 +227,7 @@ gb_dirty_for(uint32_t u, uint32_t n, int owner)
 static bool
 gb_zero_pa(uint64_t pa, uint64_t len)
 {
-	vm_offset_t va = nami_kpi_io_map_unmappable((vm_offset_t)pa, (vm_size_t)len, VM_WIMG_WCOMB);
+	vm_offset_t va = nami_kpi_io_map(pa, (vm_size_t)len, NAMI_IO_MAP_WCOMB);
 	if (va == 0) {
 		return false;
 	}

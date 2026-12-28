@@ -63,7 +63,11 @@ static bool sweet_power_fdt_probed;
 static const char *sweet_psci_src = "none";
 
 #define SWEET_BC_FRAME_OFF_DEF   0x1000u        /* fallback frame 0 CNTBase offset from CNTCTLBase */
-static uint32_t sweet_bc_intid, sweet_pmic_intid, sweet_ipcc_intid, sweet_ipa_gsi_intid, sweet_usb_intid;
+static uint32_t sweet_bc_intid;
+static const struct nami_broadcast_timer_ops *sweet_bc_ops;
+static bool sweet_bc_ready;
+static uint64_t sweet_bc_scale_num = 1, sweet_bc_scale_den = 1;
+static uint64_t sweet_cnt_scale_num = 1, sweet_cnt_scale_den = 1;
 #define SWEET_BC_CVAL_LO         0x20u
 #define SWEET_BC_CVAL_HI         0x24u
 #define SWEET_BC_CTL             0x2cu          /* bit 0 enable, 1 mask, 2 status */
@@ -94,14 +98,12 @@ extern vm_address_t start_cpu_paddr;
 extern void sweet_secondary_entry(void);
 extern void sweet_syssleep_psci_resume_entry(void);
 extern int64_t sweet_syssleep_psci_suspend(uint32_t state, uint64_t entry_pa,
-    uint64_t context_id, uint64_t *ctx_buf);
+    uint64_t context_id, uint64_t *ctx_buf, bool use_hvc);
 extern void sweet_gic_cpu_resume(void);
 extern void sweet_gic_syssleep_enter(uint32_t wake_mask);
 extern void sweet_gic_syssleep_cpu0_reinit(void);
 extern void sweet_gic_syssleep_exit(void);
-extern bool sweet_gic_is_wlan_intid(uint32_t intid);
-extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
-extern void sweet_spi_mask(uint32_t intid, bool masked);
+#include <arm64/nami_gic_spi.h>
 extern bool sweet_wdt_pet_nosleep(void);
 extern void sweet_pm_notify_syssleep_changed(void);
 extern uint32_t sweet_vtimer_intid;
@@ -277,6 +279,9 @@ sweet_bc_wr(uint32_t off, uint32_t v)
 static uint64_t
 sweet_bc_read_cnt(void)
 {
+	if (sweet_bc_ops != NULL && sweet_bc_ops->read_counter != NULL) {
+		return sweet_bc_ops->read_counter();
+	}
 	if (!sweet_bc) {
 		return 0;
 	}
@@ -289,16 +294,95 @@ sweet_bc_read_cnt(void)
 	return ((uint64_t)hi1 << 32) | lo;
 }
 
+static void
+sweet_bc_disable(void)
+{
+	if (sweet_bc_ops != NULL && sweet_bc_ops->disable != NULL) {
+		sweet_bc_ops->disable();
+	} else if (sweet_bc) {
+		sweet_bc_wr(SWEET_BC_CTL, 0);
+	}
+}
+
+static void
+sweet_bc_arm_delta(uint64_t hw_ticks)
+{
+	if (sweet_bc_ops != NULL && sweet_bc_ops->program_delta != NULL) {
+		sweet_bc_ops->program_delta(hw_ticks);
+	} else if (sweet_bc) {
+		uint64_t hw = sweet_bc_read_cnt() + hw_ticks;
+		sweet_bc_wr(SWEET_BC_CTL, 0);
+		sweet_bc_wr(SWEET_BC_CVAL_LO, (uint32_t)hw);
+		sweet_bc_wr(SWEET_BC_CVAL_HI, (uint32_t)(hw >> 32));
+		sweet_bc_wr(SWEET_BC_CTL, 1);
+	}
+}
+
+static uint64_t
+sweet_gcd64(uint64_t a, uint64_t b)
+{
+	while (b != 0) {
+		uint64_t t = a % b;
+		a = b;
+		b = t;
+	}
+	return a ? a : 1ULL;
+}
+
+static void
+sweet_compute_ratio(uint64_t hw_hz, uint64_t abs_hz, uint64_t *out_num, uint64_t *out_den)
+{
+	if (hw_hz == 0 || abs_hz == 0 || hw_hz == abs_hz) {
+		*out_num = 1;
+		*out_den = 1;
+		return;
+	}
+	uint64_t g = sweet_gcd64(hw_hz, abs_hz);
+	uint64_t num = hw_hz / g;
+	uint64_t den = abs_hz / g;
+	/* Keep den <= 2^30 so (r * num + den - 1) never overflows uint64_t. */
+	while (den > (1ULL << 30) || num > (1ULL << 30)) {
+		num = (num + 1ULL) >> 1;
+		den = (den + 1ULL) >> 1;
+	}
+	*out_num = num ? num : 1ULL;
+	*out_den = den ? den : 1ULL;
+}
+
+static void
+sweet_init_timer_ratios(uint64_t bc_hw_hz)
+{
+	uint64_t cntfrq = __builtin_arm_rsr64("CNTFRQ_EL0");
+	uint64_t abs_hz = gPEClockFrequencyInfo.timebase_frequency_hz;
+	if (!sweet_tb24 || abs_hz == 0) {
+		abs_hz = cntfrq;
+	}
+	sweet_compute_ratio(cntfrq, abs_hz, &sweet_cnt_scale_num, &sweet_cnt_scale_den);
+	uint64_t eff_bc_hz = bc_hw_hz ? bc_hw_hz : cntfrq;
+	sweet_compute_ratio(eff_bc_hz, abs_hz, &sweet_bc_scale_num, &sweet_bc_scale_den);
+}
+
+static inline uint64_t
+sweet_scale_ceil(uint64_t d_abs, uint64_t num, uint64_t den)
+{
+	if (den == 0 || num == den) {
+		return d_abs;
+	}
+	uint64_t q = d_abs / den;
+	uint64_t r = d_abs % den;
+	return q * num + (r * num + den - 1ULL) / den;
+}
+
 static inline uint64_t
 sweet_bc_abs_to_hw(uint64_t d_abs)
 {
-	if (!sweet_tb24) {
-		return d_abs;
-	}
-	/* Convert 24 MHz delta to 19.2 MHz QTimer ticks (4/5, rounded up, overflow-free). */
-	uint64_t q = d_abs / 5;
-	uint64_t r = d_abs % 5;
-	return q * 4 + (r * 4 + 4) / 5;
+	return sweet_scale_ceil(d_abs, sweet_bc_scale_num, sweet_bc_scale_den);
+}
+
+static inline uint64_t
+sweet_cnt_abs_to_hw(uint64_t d_abs)
+{
+	return sweet_scale_ceil(d_abs, sweet_cnt_scale_num, sweet_cnt_scale_den);
 }
 
 /* Lock held: arm the broadcast timer at the earliest sleeper deadline (or stop it). */
@@ -314,17 +398,14 @@ sweet_bc_program_locked(void)
 	if (min == sweet_bc_armed) {
 		return;
 	}
-	sweet_bc_wr(SWEET_BC_CTL, 0);
+	sweet_bc_disable();
 	sweet_bc_armed = min;
 	if (min == EndOfAllTime) {
 		return;
 	}
 	uint64_t now_abs = mach_absolute_time();
-	uint64_t cnt = sweet_bc_read_cnt();
-	uint64_t hw = (min <= now_abs) ? cnt : cnt + sweet_bc_abs_to_hw(min - now_abs);
-	sweet_bc_wr(SWEET_BC_CVAL_LO, (uint32_t)hw);
-	sweet_bc_wr(SWEET_BC_CVAL_HI, (uint32_t)(hw >> 32));
-	sweet_bc_wr(SWEET_BC_CTL, 1);
+	uint64_t d_hw = (min <= now_abs) ? 0ULL : sweet_bc_abs_to_hw(min - now_abs);
+	sweet_bc_arm_delta(d_hw);
 }
 
 /* Reprogram any active broadcast timer deadline after cpu_timebase_init(FALSE) shifts rtclock_base_abstime. */
@@ -332,7 +413,7 @@ void sweet_bc_resync_offset(void);
 void
 sweet_bc_resync_offset(void)
 {
-	if (!sweet_bc) {
+	if (!sweet_bc_ready) {
 		return;
 	}
 	sweet_bc_lock_take();
@@ -348,7 +429,7 @@ sweet_bc_fire(void *arg __unused)
 	uint64_t now = mach_absolute_time() + sweet_idle_exit_abs[0] / 32;    /* ~30 us slack */
 	uint64_t kick = 0;
 	sweet_bc_lock_take();
-	sweet_bc_wr(SWEET_BC_CTL, 0);   /* level interrupt: drop it */
+	sweet_bc_disable();             /* level interrupt: drop it */
 	sweet_bc_armed = 0;
 	sweet_bc_fires++;
 	for (unsigned i = 0; i < MAX_CPUS && i < 64u; i++) {
@@ -477,7 +558,7 @@ sweet_idle_resume(cpu_data_t *cdp)
 	if (__improbable(nami_pmu_active)) {
 		nami_pmu_resume();
 	}
-	if (cpu < MAX_CPUS && sweet_bc) {
+	if (cpu < MAX_CPUS && sweet_bc_ready) {
 		sweet_bc_lock_take();
 		uint32_t req_st = sweet_idle_req_state[cpu];
 		sweet_idle_req_state[cpu] = 0;
@@ -746,10 +827,12 @@ void sweet_idle_setup(void);
 void
 sweet_idle_setup(void)
 {
+	sweet_init_timer_ratios(0);
 	sweet_power_probe_fdt();
-	printf("SWEET IDLE: psci states src=%s pc=%#x rail=%#x cl=%#x aoss=%#x\n",
+	printf("SWEET IDLE: psci states src=%s pc=%#x rail=%#x cl=%#x aoss=%#x ratio=%llu/%llu\n",
 	    sweet_psci_src, sweet_psci_cpu_pc, sweet_psci_cpu_rail_pc,
-	    sweet_psci_cluster_pc, sweet_psci_aoss_sleep);
+	    sweet_psci_cluster_pc, sweet_psci_aoss_sleep,
+	    (unsigned long long)sweet_cnt_scale_num, (unsigned long long)sweet_cnt_scale_den);
 	unsigned want = 2;      /* PWR-01: default PSCI rail-PC on CPUs 1..7 (override via sweetidle=N or kern.sweet_idle) */
 	PE_parse_boot_argn("sweetidle", &want, sizeof(want));
 	if (want > 5) {
@@ -767,55 +850,82 @@ sweet_idle_setup(void)
 	/* the broadcast timer's interrupt must reach CPU0 */
 	thread_bind(master_processor);
 	thread_block(THREAD_CONTINUE_NULL);
-	uint64_t bc_ctl_pa = 0;
-	if (!nami_soc_pa(NAMI_PA_BC_TIMER_CTL, &bc_ctl_pa)) {
-		bc_ctl_pa = sweet_fdt_bc_ctl_pa;
+
+	/* Prefer a registered SoC broadcast timer backend (e.g. Exynos/Tensor MCT or MTK systimer). */
+	const struct nami_broadcast_timer_ops *bops = nami_broadcast_timer_get();
+	if (bops != NULL && bops->program_delta != NULL && bops->disable != NULL) {
+		if (bops->init == NULL || bops->init(sweet_bc_fire, NULL) == 0) {
+			sweet_bc_ops = bops;
+			sweet_bc_intid = bops->irq_intid;
+			uint64_t bhz = (bops->freq_hz != NULL) ? bops->freq_hz() : 0;
+			sweet_init_timer_ratios(bhz);
+			if (sweet_bc_intid != 0 &&
+			    nami_gic_irq_attach(sweet_bc_intid, NAMI_GIC_IRQ_LEVEL_HIGH | NAMI_GIC_IRQ_WAKE_SOURCE,
+			        sweet_bc_fire, NULL) != 0) {
+				printf("SWEET IDLE: broadcast timer %s SPI %u attach failed\n",
+				    bops->name ? bops->name : "custom", sweet_bc_intid);
+				sweet_bc_ops = NULL;
+				goto out;
+			}
+			sweet_bc_ready = true;
+			printf("SWEET IDLE: broadcast timer backend=%s irq=%u ratio=%llu/%llu\n",
+			    bops->name ? bops->name : "custom", sweet_bc_intid,
+			    (unsigned long long)sweet_bc_scale_num, (unsigned long long)sweet_bc_scale_den);
+		}
 	}
-	if (!bc_ctl_pa) {
-		printf("SWEET IDLE: missing bc_timer_ctl address (board/FDT), skipping\n");
-		sweet_bc = 0;
-		goto out;
-	}
-	uint64_t bc_frame_pa = sweet_fdt_bc_frame_pa ? sweet_fdt_bc_frame_pa : (bc_ctl_pa + SWEET_BC_FRAME_OFF_DEF);
-	uint32_t bc_acr_off = 0x40u + 4u * sweet_fdt_bc_frame_num;
-	vm_offset_t ctl = ml_io_map((vm_offset_t)bc_ctl_pa, 0x1000);
-	sweet_bc = ml_io_map((vm_offset_t)bc_frame_pa, 0x1000);
-	if (!ctl || !sweet_bc) {
-		printf("SWEET IDLE: timer map failed\n");
-		sweet_bc = 0;
-		goto out;
-	}
-	uint32_t tidr = *(volatile uint32_t *)(ctl + 0x08), acr0 = *(volatile uint32_t *)(ctl + bc_acr_off);
-	*(volatile uint32_t *)(ctl + bc_acr_off) = 0x3f; /* CNTACR<n>: RPCT RVCT RFRQ RVOFF RWVT RWPT (as Linux) */
-	__builtin_arm_dsb(DSB_OSH);
-	uint32_t acr = *(volatile uint32_t *)(ctl + bc_acr_off);
-	*(volatile uint32_t *)(sweet_bc + SWEET_BC_CTL) = 0;
-	uint32_t lo = *(volatile uint32_t *)(sweet_bc + 0x00), hi = *(volatile uint32_t *)(sweet_bc + 0x04);
-	uint64_t cnt = ((uint64_t)hi << 32) | lo;
-	printf("SWEET IDLE: timer-mem CNTTIDR %x CNTACR%u %x -> %x, frame%u(%#llx) CNTFRQ %u count %llx, tb24 %d, cpu%d\n",
-	    tidr, sweet_fdt_bc_frame_num, acr0, acr, sweet_fdt_bc_frame_num, (unsigned long long)bc_frame_pa,
-	    *(volatile uint32_t *)(sweet_bc + 0x10), cnt, sweet_tb24, cpu_number());
-	if ((acr & 0x21) != 0x21 || cnt == 0 || cpu_number() != 0) {
-		printf("SWEET IDLE: no usable broadcast timer: power collapse stays off\n");
-		sweet_bc = 0;
-		goto out;
-	}
-	if (!nami_soc_irq(NAMI_IRQ_BC_TIMER, &sweet_bc_intid)) {
-		sweet_bc_intid = sweet_fdt_bc_intid;
-	}
-	if (!sweet_bc_intid) {
-		printf("SWEET IDLE: missing bc_timer IRQ (board/FDT): power collapse stays off\n");
-		sweet_bc = 0;
-		goto out;
-	}
-	(void)nami_soc_irq(NAMI_IRQ_PMIC, &sweet_pmic_intid);
-	(void)nami_soc_irq(NAMI_IRQ_IPCC, &sweet_ipcc_intid);
-	(void)nami_soc_irq(NAMI_IRQ_IPA_GSI, &sweet_ipa_gsi_intid);
-	(void)nami_soc_irq(NAMI_IRQ_USB_DWC3, &sweet_usb_intid);
-	if (!sweet_spi_attach(sweet_bc_intid, false, sweet_bc_fire, NULL)) {
-		printf("SWEET IDLE: SPI %u attach failed\n", sweet_bc_intid);
-		sweet_bc = 0;
-		goto out;
+
+	if (!sweet_bc_ready) {
+		/* Built-in default backend: ARM memory-mapped architected timer (arm,armv7-timer-mem). */
+		uint64_t bc_ctl_pa = 0;
+		if (!nami_soc_pa(NAMI_PA_BC_TIMER_CTL, &bc_ctl_pa)) {
+			bc_ctl_pa = sweet_fdt_bc_ctl_pa;
+		}
+		if (!bc_ctl_pa) {
+			printf("SWEET IDLE: missing bc_timer_ctl address (board/FDT), skipping\n");
+			sweet_bc = 0;
+			goto out;
+		}
+		uint64_t bc_frame_pa = sweet_fdt_bc_frame_pa ? sweet_fdt_bc_frame_pa : (bc_ctl_pa + SWEET_BC_FRAME_OFF_DEF);
+		uint32_t bc_acr_off = 0x40u + 4u * sweet_fdt_bc_frame_num;
+		vm_offset_t ctl = ml_io_map((vm_offset_t)bc_ctl_pa, 0x1000);
+		sweet_bc = ml_io_map((vm_offset_t)bc_frame_pa, 0x1000);
+		if (!ctl || !sweet_bc) {
+			printf("SWEET IDLE: timer map failed\n");
+			sweet_bc = 0;
+			goto out;
+		}
+		uint32_t tidr = *(volatile uint32_t *)(ctl + 0x08), acr0 = *(volatile uint32_t *)(ctl + bc_acr_off);
+		*(volatile uint32_t *)(ctl + bc_acr_off) = 0x3f; /* CNTACR<n>: RPCT RVCT RFRQ RVOFF RWVT RWPT (as Linux) */
+		__builtin_arm_dsb(DSB_OSH);
+		uint32_t acr = *(volatile uint32_t *)(ctl + bc_acr_off);
+		*(volatile uint32_t *)(sweet_bc + SWEET_BC_CTL) = 0;
+		uint32_t lo = *(volatile uint32_t *)(sweet_bc + 0x00), hi = *(volatile uint32_t *)(sweet_bc + 0x04);
+		uint64_t cnt = ((uint64_t)hi << 32) | lo;
+		uint32_t bc_frq = *(volatile uint32_t *)(sweet_bc + 0x10);
+		sweet_init_timer_ratios(bc_frq);
+		printf("SWEET IDLE: timer-mem CNTTIDR %x CNTACR%u %x -> %x, frame%u(%#llx) CNTFRQ %u count %llx, tb24 %d, cpu%d\n",
+		    tidr, sweet_fdt_bc_frame_num, acr0, acr, sweet_fdt_bc_frame_num, (unsigned long long)bc_frame_pa,
+		    bc_frq, cnt, sweet_tb24, cpu_number());
+		if ((acr & 0x21) != 0x21 || cnt == 0 || cpu_number() != 0) {
+			printf("SWEET IDLE: no usable broadcast timer: power collapse stays off\n");
+			sweet_bc = 0;
+			goto out;
+		}
+		if (!nami_soc_irq(NAMI_IRQ_BC_TIMER, &sweet_bc_intid)) {
+			sweet_bc_intid = sweet_fdt_bc_intid;
+		}
+		if (!sweet_bc_intid) {
+			printf("SWEET IDLE: missing bc_timer IRQ (board/FDT): power collapse stays off\n");
+			sweet_bc = 0;
+			goto out;
+		}
+		if (nami_gic_irq_attach(sweet_bc_intid, NAMI_GIC_IRQ_LEVEL_HIGH | NAMI_GIC_IRQ_WAKE_SOURCE,
+		    sweet_bc_fire, NULL) != 0) {
+			printf("SWEET IDLE: SPI %u attach failed\n", sweet_bc_intid);
+			sweet_bc = 0;
+			goto out;
+		}
+		sweet_bc_ready = true;
 	}
 	for (unsigned i = 0; i < MAX_CPUS; i++) {
 		nanoseconds_to_absolutetime((uint64_t)sweet_idle_min_us[i] * NSEC_PER_USEC, &sweet_idle_min_abs[i]);
@@ -859,7 +969,7 @@ sweet_idle_mode_set(int mode)
 	if (mode < 0 || mode > 5) {
 		return -1;
 	}
-	if (mode > 0 && (!sweet_bc || !sweet_idle_entry_pa)) {
+	if (mode > 0 && (!sweet_bc_ready || !sweet_idle_entry_pa)) {
 		return -2;
 	}
 	__builtin_arm_dmb(DMB_ISH);
@@ -1115,19 +1225,26 @@ sweet_syssleep_ack_timer_intid(uint32_t expected_intid)
 static uint32_t
 sweet_syssleep_classify_intid(uint32_t intid, uint32_t wake_mask)
 {
-	if (sweet_ipcc_intid != 0 && intid == sweet_ipcc_intid && (wake_mask & SWEET_SYSSLEEP_WAKE_MODEM)) {
-		return SWEET_WAKE_MODEM;
+	if (!nami_gic_irq_is_wake(intid)) {
+		return SWEET_WAKE_NONE;
 	}
-	if (sweet_ipa_gsi_intid != 0 && intid == sweet_ipa_gsi_intid && (wake_mask & SWEET_SYSSLEEP_WAKE_MODEM)) {
-		return SWEET_WAKE_DATA;
+	switch (nami_gic_irq_wake_class(intid)) {
+	case NAMI_GIC_WAKE_MODEM:
+		return (wake_mask & SWEET_SYSSLEEP_WAKE_MODEM) ? SWEET_WAKE_MODEM : SWEET_WAKE_NONE;
+	case NAMI_GIC_WAKE_DATA:
+		return (wake_mask & SWEET_SYSSLEEP_WAKE_MODEM) ? SWEET_WAKE_DATA : SWEET_WAKE_NONE;
+	case NAMI_GIC_WAKE_USB:
+		return (wake_mask & SWEET_SYSSLEEP_WAKE_USB) ? SWEET_WAKE_USB : SWEET_WAKE_NONE;
+	case NAMI_GIC_WAKE_WLAN:
+		return (wake_mask & SWEET_SYSSLEEP_WAKE_WLAN) ? SWEET_WAKE_WLAN : SWEET_WAKE_NONE;
+	case NAMI_GIC_WAKE_PWRKEY:
+		return SWEET_WAKE_NONE; /* handled by sweet_syssleep_pmic_wake() */
+	default:
+		if (sweet_bc_intid != 0 && intid == sweet_bc_intid) {
+			return SWEET_WAKE_NONE;
+		}
+		return SWEET_WAKE_OTHER;
 	}
-	if (sweet_usb_intid != 0 && intid == sweet_usb_intid && (wake_mask & SWEET_SYSSLEEP_WAKE_USB)) {
-		return SWEET_WAKE_USB;
-	}
-	if ((wake_mask & SWEET_SYSSLEEP_WAKE_WLAN) && sweet_gic_is_wlan_intid(intid)) {
-		return SWEET_WAKE_WLAN;
-	}
-	return SWEET_WAKE_NONE;
 }
 
 /* PWR-20: did the PMIC latch a power press or a cable? hppir: the pending interrupt, or anything else. */
@@ -1143,8 +1260,8 @@ sweet_syssleep_pmic_wake(uint32_t hppir, uint32_t wake_mask)
 		nami_wake_keys_mark_wake_pending(false);
 		return SWEET_WAKE_USB;
 	}
-	if (sweet_pmic_intid != 0 && hppir == sweet_pmic_intid) {
-		sweet_spi_mask(sweet_pmic_intid, true); /* not a wake source: quiet until keys_thread sorts it out */
+	if (hppir >= 32 && nami_gic_irq_wake_class(hppir) == NAMI_GIC_WAKE_PWRKEY) {
+		nami_gic_irq_set_mask(hppir, true); /* not a wake source: quiet until keys_thread sorts it out */
 	}
 	return SWEET_WAKE_NONE;
 }
@@ -1197,8 +1314,8 @@ sweet_boot_cpu_sleep(void)
 	uint64_t test_end_hw = sweet_sleep_on_ac_end;   /* PWR-20: a timed sleep-on-cable test ends in sleep, too */
 
 	/* Stop per-CPU idle broadcast timer and clear stale idle deadlines. */
-	if (sweet_bc) {
-		sweet_bc_wr(SWEET_BC_CTL, 0);
+	if (sweet_bc_ready) {
+		sweet_bc_disable();
 		sweet_bc_armed = EndOfAllTime;
 	}
 	sweet_idle_mask = 0;
@@ -1229,32 +1346,15 @@ sweet_boot_cpu_sleep(void)
 	uint32_t wake_reason = SWEET_WAKE_NONE;
 	uint32_t wake_intid = 0;
 
-	if (sweet_bc_intid == 0) {
-		(void)nami_soc_irq(NAMI_IRQ_BC_TIMER, &sweet_bc_intid);
-	}
-	if (sweet_pmic_intid == 0) {
-		(void)nami_soc_irq(NAMI_IRQ_PMIC, &sweet_pmic_intid);
-	}
-	if (sweet_ipcc_intid == 0) {
-		(void)nami_soc_irq(NAMI_IRQ_IPCC, &sweet_ipcc_intid);
-	}
-	if (sweet_ipa_gsi_intid == 0) {
-		(void)nami_soc_irq(NAMI_IRQ_IPA_GSI, &sweet_ipa_gsi_intid);
-	}
-	if (sweet_usb_intid == 0) {
-		(void)nami_soc_irq(NAMI_IRQ_USB_DWC3, &sweet_usb_intid);
-	}
 	/* PWR-14: notify registered sleep drivers (e.g. mask ADSP on shared IPCC INTID). */
 	nami_sleep_enter_locked();
 
-	/* Race checks right before entering sleep: pending modem IPCC/IPA or held power key. */
+	/* Race checks right before entering sleep: pending modem IPC/data or held power key. */
 	int modem_wake = (wake_mask & SWEET_SYSSLEEP_WAKE_MODEM) ? nami_sleep_check_modem_wake() : NAMI_MODEM_WAKE_NONE;
-	if (modem_wake == NAMI_MODEM_WAKE_IPCC) {
+	if (modem_wake == NAMI_MODEM_WAKE_IPC) {
 		wake_reason = SWEET_WAKE_MODEM;
-		wake_intid = sweet_ipcc_intid;
 	} else if (modem_wake == NAMI_MODEM_WAKE_DATA) {
 		wake_reason = SWEET_WAKE_DATA;
-		wake_intid = sweet_ipa_gsi_intid;
 	} else if ((wake_mask & SWEET_SYSSLEEP_WAKE_PWRKEY) && nami_wake_keys_power_pressed_nosleep()) {
 		nami_wake_keys_mark_wake_pending(true);
 		wake_reason = SWEET_WAKE_PWRKEY;
@@ -1312,7 +1412,7 @@ sweet_boot_cpu_sleep(void)
 		uint32_t pre_cls = sweet_syssleep_pmic_wake(pre_hppir, wake_mask);
 		if (pre_cls != SWEET_WAKE_NONE) {
 			wake_reason = pre_cls;
-			wake_intid = sweet_pmic_intid;
+			wake_intid = (pre_hppir < 1020 || pre_hppir >= NAMI_GIC_ESPI_BASE) ? pre_hppir : 0;
 			break;
 		}
 		pre_cls = sweet_syssleep_classify_intid(pre_hppir, wake_mask);
@@ -1340,14 +1440,15 @@ sweet_boot_cpu_sleep(void)
 		}
 
 		/* PWR-11: sleep in WFI if a non-wake SPI is pending so PSCI does not bounce. */
-		bool nonwake_pending = (pre_hppir < 1020) && (pre_hppir != sweet_vtimer_intid) &&
+		bool nonwake_pending = (pre_hppir < 1020 || pre_hppir >= NAMI_GIC_ESPI_BASE) &&
+		    (pre_hppir != sweet_vtimer_intid) &&
 		    (sweet_bc_intid == 0 || pre_hppir != sweet_bc_intid);
 		if (nonwake_pending) {
 			syssleep_last_nonwake = pre_hppir;
 		}
 
 		uint32_t pstate = (mode >= 3 && sweet_psci_aoss_sleep != 0) ? sweet_psci_aoss_sleep : sweet_psci_cluster_pc;
-		bool try_psci = (mode >= 2) && (pstate != 0) && (sweet_bc != 0) && (entry_pa != 0) && (psci_empty_streak < 2) &&
+		bool try_psci = (mode >= 2) && (pstate != 0) && sweet_bc_ready && (entry_pa != 0) && (psci_empty_streak < 2) &&
 		    !nonwake_pending;
 		if ((mode >= 2) && nonwake_pending) {
 			syssleep_psci_skip++;
@@ -1358,14 +1459,9 @@ sweet_boot_cpu_sleep(void)
 		if (try_psci) {
 			if (delta_ticks > 0) {
 				psci_dl_hw = now_hw + delta_ticks;
-				/* PWR-20: the frame counts 19.2 MHz; delta_ticks are 24 MHz with tb24 (the poll ran 5/4 long) */
-				uint64_t bc_dl = sweet_bc_read_cnt() + sweet_bc_abs_to_hw(delta_ticks);
-				sweet_bc_wr(SWEET_BC_CTL, 0);
-				sweet_bc_wr(SWEET_BC_CVAL_LO, (uint32_t)bc_dl);
-				sweet_bc_wr(SWEET_BC_CVAL_HI, (uint32_t)(bc_dl >> 32));
-				sweet_bc_wr(SWEET_BC_CTL, 1);
+				sweet_bc_arm_delta(sweet_bc_abs_to_hw(delta_ticks));
 			} else {
-				sweet_bc_wr(SWEET_BC_CTL, 0);
+				sweet_bc_disable();
 			}
 			cdp->cpu_reset_handler = (uintptr_t)resume_paddr;
 			cdp->intstack_top = (vm_offset_t)(sweet_syssleep_tramp_stack + sizeof(sweet_syssleep_tramp_stack));
@@ -1373,7 +1469,8 @@ sweet_boot_cpu_sleep(void)
 			CleanPoC_DcacheRegion_Force((vm_offset_t)sweet_syssleep_ctx, sizeof(sweet_syssleep_ctx));
 			__builtin_arm_dsb(DSB_SY);
 
-			int64_t prc = sweet_syssleep_psci_suspend(pstate, entry_pa, 0, sweet_syssleep_ctx);
+			int64_t prc = sweet_syssleep_psci_suspend(pstate, entry_pa, 0,
+			    sweet_syssleep_ctx, nami_fdt_psci_is_hvc());
 
 			cdp->intstack_top = saved_intstack_top;
 			cdp->cpu_reset_handler = (uintptr_t)start_cpu_paddr;
@@ -1399,19 +1496,16 @@ sweet_boot_cpu_sleep(void)
 				syssleep_psci_err++;
 				syssleep_last_psci_err = (int)prc;
 			}
-			if (sweet_bc) {
-				sweet_bc_wr(SWEET_BC_CTL, 0);
-			}
+			sweet_bc_disable();
 			if (sweet_bc_intid != 0) {
-		sweet_syssleep_ack_timer_intid(sweet_bc_intid);
-	}
+				sweet_syssleep_ack_timer_intid(sweet_bc_intid);
+			}
 		}
 
 		if (!used_psci_pd) {
 			if (delta_ticks > 0) {
-				/* PWR-20: CVAL compares with the raw counter; ml_get_hwclock() is 5/4 of it with tb24 (never fired) */
 				__builtin_arm_wsr64("CNTV_CVAL_EL0",
-				    __builtin_arm_rsr64("CNTVCT_EL0") + sweet_bc_abs_to_hw(delta_ticks));
+				    __builtin_arm_rsr64("CNTVCT_EL0") + sweet_cnt_abs_to_hw(delta_ticks));
 				__builtin_arm_wsr64("CNTV_CTL_EL0", 1);
 				__builtin_arm_isb(ISB_SY);
 			} else {
@@ -1434,7 +1528,7 @@ sweet_boot_cpu_sleep(void)
 		uint32_t cls = sweet_syssleep_pmic_wake(hppir, wake_mask);
 		if (cls != SWEET_WAKE_NONE) {
 			wake_reason = cls;
-			wake_intid = sweet_pmic_intid;
+			wake_intid = (hppir < 1020 || hppir >= NAMI_GIC_ESPI_BASE) ? hppir : 0;
 			break;
 		}
 		cls = sweet_syssleep_classify_intid(hppir, wake_mask);
@@ -1464,8 +1558,8 @@ sweet_boot_cpu_sleep(void)
 
 	__builtin_arm_wsr64("CNTV_CTL_EL0", 0);
 	__builtin_arm_isb(ISB_SY);
-	if (sweet_bc) {
-		sweet_bc_wr(SWEET_BC_CTL, 0);
+	if (sweet_bc_ready) {
+		sweet_bc_disable();
 	}
 	sweet_syssleep_ack_timer_intid(sweet_vtimer_intid);
 	if (sweet_bc_intid != 0) {

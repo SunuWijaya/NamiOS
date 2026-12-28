@@ -57,6 +57,8 @@ EXPORT_MD_LIST = \
 	speculation.h \
 	static_if.h \
 	sweet_early.h \
+	nami_fbcon.h \
+	nami_gic_spi.h \
 	tlb.h \
 	pal_hibernate.h \
 	mte.h \

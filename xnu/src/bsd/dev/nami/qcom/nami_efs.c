@@ -28,7 +28,7 @@
 #include "nami_bb.h"
 #include "nami_kpi.h"
 
-extern void sweet_smc(uint64_t x[8]);
+#include "nami_qcom_scm.h"
 extern int sweet_vfs_mkdir(const char *path, int mode);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -470,12 +470,26 @@ static struct {
 } rmtfs_st;
 
 static void
+efs_vnode_close_ref(vnode_t vp, int flags, bool sync, vfs_context_t ctx)
+{
+	if (vp == NULLVP) {
+		return;
+	}
+	if (vnode_getwithref(vp) == 0) {
+		if (sync && !vnode_isrecycled(vp)) {
+			(void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
+		}
+		(void)vnode_close(vp, flags, ctx);
+	}
+}
+
+static void
 rmtfs_close_all(void)
 {
 	vfs_context_t ctx = vfs_context_kernel();
 	for (unsigned i = 0; i < RMTFS_NPARTS; i++) {
 		if (rmtfs_vps[i] != NULLVP) {
-			vnode_close(rmtfs_vps[i], FREAD | FWRITE, ctx);
+			efs_vnode_close_ref(rmtfs_vps[i], FREAD | FWRITE, false, ctx);
 			rmtfs_vps[i] = NULLVP;
 		}
 	}
@@ -491,9 +505,9 @@ rmtfs_prepare(void)
 		}
 	}
 	if (rmtfs_va == 0) {
-		rmtfs_va = nami_kpi_io_map_unmappable((vm_offset_t)rmtfs_pa, RMTFS_SIZE, VM_WIMG_WCOMB);
+		rmtfs_va = nami_kpi_io_map(rmtfs_pa, RMTFS_SIZE, NAMI_IO_MAP_WCOMB);
 		if (rmtfs_va == 0) {
-			EFS_SAY("rmtfs: ml_io_map_unmappable(%#llx, %#x) failed\n", (unsigned long long)rmtfs_pa, RMTFS_SIZE);
+			EFS_SAY("rmtfs: nami_kpi_io_map(%#llx, %#x) failed\n", (unsigned long long)rmtfs_pa, RMTFS_SIZE);
 			return false;
 		}
 	}
@@ -508,7 +522,7 @@ rmtfs_prepare(void)
 	}
 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)scratch_va);
 	if (pn == 0) {
-		nami_kpi_kmem_free(kernel_map, scratch_va, PAGE_SIZE);
+		kmem_free_external(kernel_map, scratch_va, PAGE_SIZE);
 		return false;
 	}
 	uint64_t t = ptoa_64(pn);
@@ -537,8 +551,8 @@ rmtfs_prepare(void)
 		7u | (1u << 4) | (1u << 8) | (1u << 12),
 		t, sizeof(mem), t + 64, t + 512, 0, 0,
 	};
-	sweet_smc(x);
-	nami_kpi_kmem_free(kernel_map, scratch_va, PAGE_SIZE);
+	nami_qcom_scm_call(x);
+	kmem_free_external(kernel_map, scratch_va, PAGE_SIZE);
 	EFS_SAY("rmtfs: hyp_assign %#llx+%#x -> %lld\n", (unsigned long long)rmtfs_pa, (unsigned)RMTFS_SIZE, (long long)x[0]);
 	if (x[0] != 0) {
 		return false;
@@ -560,10 +574,19 @@ rmtfs_iovec(uint32_t caller, uint8_t dir, const uint8_t *v, uint16_t len)
 			return -1;
 		}
 		rmtfs_vps[caller - 1] = vp;
+	} else {
+		if (vnode_getwithref(vp) != 0) {
+			return -1;
+		}
+		if (vnode_isrecycled(vp)) {
+			vnode_put(vp);
+			return -1;
+		}
 	}
+	int rc = -1;
 	unsigned hdr = (len % 12 == 1) ? 1u : (len % 12 == 2) ? 2u : 4u;
 	if (len < hdr || (len - hdr) % 12u != 0) {
-		return -1;
+		goto out;
 	}
 	unsigned n = (len - hdr) / 12u;
 	for (unsigned i = 0; i < n; i++) {
@@ -574,7 +597,7 @@ rmtfs_iovec(uint32_t caller, uint8_t dir, const uint8_t *v, uint16_t len)
 		uint64_t pa = e[1] >= (uint32_t)rmtfs_pa ? (uint64_t)e[1] : rmtfs_pa + e[1];
 		if (pa < rmtfs_pa || bytes > RMTFS_SIZE || pa - rmtfs_pa > RMTFS_SIZE - bytes) {
 			EFS_SAY("rmtfs: iovec out of buffer (%x %x %x)\n", e[0], e[1], e[2]);
-			return -1;
+			goto out;
 		}
 		uint64_t boff = pa - rmtfs_pa;
 		uint64_t done = 0;
@@ -585,7 +608,7 @@ rmtfs_iovec(uint32_t caller, uint8_t dir, const uint8_t *v, uint16_t len)
 				int err = vn_rdwr(UIO_READ, vp, (caddr_t)rmtfs_io_buf, (int)chunk, (off_t)(off + done), UIO_SYSSPACE,
 				    IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
 				if (err != 0) {
-					return -1;
+					goto out;
 				}
 				if (resid > 0 && (uint32_t)resid <= chunk) {
 					memset(rmtfs_io_buf + (chunk - (uint32_t)resid), 0, (size_t)resid);
@@ -596,7 +619,7 @@ rmtfs_iovec(uint32_t caller, uint8_t dir, const uint8_t *v, uint16_t len)
 				int err = vn_rdwr(UIO_WRITE, vp, (caddr_t)rmtfs_io_buf, (int)chunk, (off_t)(off + done), UIO_SYSSPACE,
 				    IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
 				if (err != 0 || resid != 0) {
-					return -1;
+					goto out;
 				}
 			}
 			done += chunk;
@@ -613,7 +636,11 @@ rmtfs_iovec(uint32_t caller, uint8_t dir, const uint8_t *v, uint16_t len)
 	if (dir != 0) {
 		(void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
 	}
-	return 0;
+	rc = 0;
+out:
+	/* Drop iocount while keeping usecount so vnode_drain() never stalls unmount. */
+	vnode_put(vp);
+	return rc;
 }
 
 static void
@@ -648,12 +675,13 @@ rmtfs_handle(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n)
 		if (i < RMTFS_NPARTS) {
 			vfs_context_t ctx = vfs_context_kernel();
 			if (rmtfs_vps[i] != NULLVP) {
-				vnode_close(rmtfs_vps[i], FREAD | FWRITE, ctx);
+				efs_vnode_close_ref(rmtfs_vps[i], FREAD | FWRITE, false, ctx);
 				rmtfs_vps[i] = NULLVP;
 			}
 			vnode_t vp = NULLVP;
 			err = vnode_open(rmtfs_parts[i].file_path, FREAD | FWRITE, 0, 0, &vp, ctx);
 			if (err == 0) {
+				vnode_put(vp);  /* retain usecount only; do not hold iocount across unmount */
 				rmtfs_vps[i] = vp;
 				rmtfs_st.opens++;
 			} else {
@@ -674,7 +702,7 @@ rmtfs_handle(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n)
 	case RMTFS_CLOSE:
 		rmtfs_st.closes++;
 		if (caller >= 1 && caller <= RMTFS_NPARTS && rmtfs_vps[caller - 1] != NULLVP) {
-			vnode_close(rmtfs_vps[caller - 1], FREAD | FWRITE, vfs_context_kernel());
+			efs_vnode_close_ref(rmtfs_vps[caller - 1], FREAD | FWRITE, false, vfs_context_kernel());
 			rmtfs_vps[caller - 1] = NULLVP;
 		}
 		qmi_tlv_result(&qmi_tx, 0, 0);
@@ -770,11 +798,7 @@ tftp_xfer_close(int idx)
 {
 	struct tftp_xfer *x = &tftp_xf[idx];
 	if (x->vp != NULLVP) {
-		vfs_context_t ctx = vfs_context_kernel();
-		if (x->write) {
-			(void)VNOP_FSYNC(x->vp, MNT_WAIT, ctx);
-		}
-		vnode_close(x->vp, x->write ? FWRITE : FREAD, ctx);
+		efs_vnode_close_ref(x->vp, x->write ? FWRITE : FREAD, x->write, vfs_context_kernel());
 		x->vp = NULLVP;
 	}
 	x->used = false;
@@ -822,10 +846,15 @@ tftp_send_block(int idx, uint32_t blk)
 	uint32_t got = 0;
 	if (want > 0 && x->vp != NULLVP) {
 		vfs_context_t ctx = vfs_context_kernel();
-		int err = vn_rdwr(UIO_READ, x->vp, (caddr_t)(tftp_pkt_buf + 4), (int)want, (off_t)(x->seek + off),
-		    UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
-		if (err == 0 && resid >= 0 && (uint32_t)resid <= want) {
-			got = want - (uint32_t)resid;
+		if (vnode_getwithref(x->vp) == 0) {
+			if (!vnode_isrecycled(x->vp)) {
+				int err = vn_rdwr(UIO_READ, x->vp, (caddr_t)(tftp_pkt_buf + 4), (int)want, (off_t)(x->seek + off),
+				    UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+				if (err == 0 && resid >= 0 && (uint32_t)resid <= want) {
+					got = want - (uint32_t)resid;
+				}
+			}
+			vnode_put(x->vp);
 		}
 	}
 	(void)sbb_efs_reply(SBB_TFTP_XFER_PORT0 + (uint32_t)idx, x->node, x->port, tftp_pkt_buf, 4u + got);
@@ -910,7 +939,10 @@ tftp_open_path(const char *path, bool write, off_t *sz_out)
 			if (vnode_open(mapped, O_CREAT | O_TRUNC | O_NOFOLLOW | FWRITE, 0644, 0, &vp, ctx) != 0) {
 				return NULLVP;
 			}
-			(void)nami_kpi_vnode_setsize(vp, 0, 0, ctx);
+			struct vnode_attr tva;
+			VATTR_INIT(&tva);
+			VATTR_SET(&tva, va_data_size, 0);
+			(void)vnode_setattr(vp, &tva, ctx);
 		} else {
 			if (vnode_open(mapped, O_NOFOLLOW | FREAD, 0, 0, &vp, ctx) != 0) {
 				return NULLVP;
@@ -920,7 +952,13 @@ tftp_open_path(const char *path, bool write, off_t *sz_out)
 		return NULLVP;
 	}
 	*sz_out = 0;
-	(void)nami_kpi_vnode_size(vp, sz_out, ctx);
+	struct vnode_attr sva;
+	VATTR_INIT(&sva);
+	VATTR_WANTED(&sva, va_data_size);
+	if (vnode_getattr(vp, &sva, ctx) == 0) {
+		*sz_out = (off_t)sva.va_data_size;
+	}
+	vnode_put(vp);  /* retain usecount only; do not hold iocount across unmount */
 	return vp;
 }
 
@@ -1141,8 +1179,14 @@ tftp_handle(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n)
 			vfs_context_t ctx = vfs_context_kernel();
 			int resid = 0;
 			uint64_t off = (uint64_t)(blk - 1u) * x->blksize;
-			if (vn_rdwr(UIO_WRITE, x->vp, __DECONST(caddr_t, d + 4), (int)len, (off_t)off, UIO_SYSSPACE, IO_UNIT,
-			    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) != 0 || resid != 0) {
+			if (vnode_getwithref(x->vp) == 0) {
+				if (vnode_isrecycled(x->vp) ||
+				    vn_rdwr(UIO_WRITE, x->vp, __DECONST(caddr_t, d + 4), (int)len, (off_t)off, UIO_SYSSPACE, IO_UNIT,
+				    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) != 0 || resid != 0) {
+					tftp_st.errs++;
+				}
+				vnode_put(x->vp);
+			} else {
 				tftp_st.errs++;
 			}
 		}

@@ -54,12 +54,7 @@
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 /* iokit/Kernel/arm/SweetVideoMMU.cpp */
-extern void *sweet_vmmu_pin_user(task_t task, uint64_t addr, uint64_t len, int *err);
-extern void *sweet_vmmu_pin_phys(uint64_t pa, uint64_t len, int *err);
-extern void *sweet_vmmu_pin_surface(uint32_t id, uint64_t *len, uint32_t info[4], int *err);
-extern uint64_t sweet_vmmu_pa(void *pin, uint64_t off);
-extern void sweet_vmmu_unpin(void *pin);
-extern void *sweet_vmmu_alloc_kbuf(uint64_t len, void **kva_out, int *err);
+/* DMA pinning via nami_kpi_dma_* from core/nami_kpi.h (SYS-43). */
 void sweet_vmmu_init(void);
 
 struct vmmu_attach {
@@ -163,12 +158,12 @@ vmu_table(vm_offset_t *va, uint64_t *pa)
 		}
 		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)v);
 		if (!pn) {
-			nami_kpi_kmem_free(kernel_map, v, 0x10000);
+			kmem_free_external(kernel_map, v, 0x10000);
 			return ENOMEM;
 		}
 		vmu_pool_va = v;
 		vmu_pool_pa = ptoa_64(pn) + (v & PAGE_MASK);
-		nami_kpi_clean_dcache(v, 0x10000, FALSE);
+		nami_kpi_dcache_op(v, 0x10000, NAMI_DCACHE_CLEAN);
 		vmu_pool_used = 0;
 	}
 	*va = vmu_pool_va + 0x1000ULL * vmu_pool_used;
@@ -229,7 +224,7 @@ vmu_l1_fix(void)
 		printf("SWEET VMMU: refusing invalid L1 table PA 0x%llx\n", vmu_l1);
 		return EINVAL;
 	}
-	vm_offset_t m = nami_kpi_io_map_unmappable((vm_offset_t)(vmu_l1 & ~0x3fffULL), 0x4000, VM_WIMG_IO);
+	vm_offset_t m = nami_kpi_io_map(vmu_l1 & ~0x3fffULL, 0x4000, NAMI_IO_MAP_DEVICE);
 	if (!m) {
 		return ENOMEM;
 	}
@@ -265,7 +260,7 @@ vmu_attach(struct vmmu_attach *a)
 			printf("SWEET VMMU: missing apps_smmu board address, skipping\n");
 			return ENODEV;
 		}
-		vmu_smmu = nami_kpi_io_map_unmappable((vm_offset_t)vmu_smmu_pa, 0x100000, VM_WIMG_IO);
+		vmu_smmu = nami_kpi_io_map(vmu_smmu_pa, 0x100000, NAMI_IO_MAP_DEVICE);
 		if (!vmu_smmu) {
 			return ENOMEM;
 		}
@@ -334,7 +329,7 @@ vmu_pte(uint64_t iova, int alloc)
 		uint64_t *l2 = (uint64_t *)vmu_l2[iova >> 30].va;
 		uint64_t *d = &l2[(iova >> 21) & 511];
 		*d = vmu_l3[i3].pa | VM_PTE_TABLE;
-		nami_kpi_clean_dcache((vm_offset_t)d, 8, FALSE);
+		nami_kpi_dcache_op((uint64_t)(uintptr_t)d, 8, NAMI_DCACHE_CLEAN);
 	}
 	return &((uint64_t *)vmu_l3[i3].va)[(iova >> 12) & 511];
 }
@@ -395,7 +390,7 @@ vmu_set_ptes(uint64_t iova, uint64_t len, void *pin, uint64_t flags)
 		}
 		for (uint64_t k = 0; k < run; k += 0x1000) {
 			if (pin != NULL) {
-				uint64_t pa = sweet_vmmu_pa(pin, o + k);
+				uint64_t pa = nami_kpi_dma_get_segment((nami_dma_pin_t)pin, o + k, NULL, NULL);
 				if (!pa || (pa & 0xfff)) {
 					return EFAULT;
 				}
@@ -404,7 +399,7 @@ vmu_set_ptes(uint64_t iova, uint64_t len, void *pin, uint64_t flags)
 				p[k >> 12] = 0;
 			}
 		}
-		nami_kpi_clean_dcache((vm_offset_t)p, (unsigned)((run >> 12) * 8), FALSE);
+		nami_kpi_dcache_op((uint64_t)(uintptr_t)p, (size_t)((run >> 12) * 8), NAMI_DCACHE_CLEAN);
 		o += run;
 	}
 	return 0;
@@ -452,7 +447,7 @@ vmu_map(int client, struct vmmu_map *m)
 				return EPERM;
 			}
 		}
-		pin = sweet_vmmu_pin_phys(m->addr, len, &err);
+		pin = (void *)nami_kpi_dma_pin_phys(m->addr, len, &err);
 		m->flags |= 2;  /* no cache maintenance: not XNU RAM */
 	} else if (m->addr) {
 		if ((m->addr & 0xfff) || !m->len || m->len > 0x40000000ULL) {
@@ -463,11 +458,18 @@ vmu_map(int client, struct vmmu_map *m)
 			return EINVAL;
 		}
 		lck_mtx_unlock(&sweet_vmmu_lock);       /* pinning may fault pages in */
-		pin = sweet_vmmu_pin_user(current_task(), m->addr, len, &err);
+		pin = (void *)nami_kpi_dma_pin_user(current_task(), m->addr, len, &err);
 		lck_mtx_lock(&sweet_vmmu_lock);
 	} else if (m->surface) {
 		lck_mtx_unlock(&sweet_vmmu_lock);
-		pin = sweet_vmmu_pin_surface(m->surface, &len, m->info, &err);
+		struct nami_dma_surface_info sinfo = { 0 };
+		pin = (void *)nami_kpi_dma_pin_surface(m->surface, &len, &sinfo, &err);
+		if (pin != NULL) {
+			m->info[0] = sinfo.width;
+			m->info[1] = sinfo.height;
+			m->info[2] = sinfo.bytes_per_row;
+			m->info[3] = sinfo.pixel_format;
+		}
 		lck_mtx_lock(&sweet_vmmu_lock);
 		if (pin != NULL && (!len || len > VM_IOVA_HI - VM_IOVA_LO)) {
 			err = EINVAL;
@@ -524,7 +526,7 @@ vmu_map(int client, struct vmmu_map *m)
 
 fail_unpin:
 	lck_mtx_unlock(&sweet_vmmu_lock);
-	sweet_vmmu_unpin(pin);
+	nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 	lck_mtx_lock(&sweet_vmmu_lock);
 	return err;
 }
@@ -567,13 +569,13 @@ vmu_sync(int client, struct vmmu_sync *s)
 	}
 	uint64_t end = off + len;
 	for (uint64_t o = off & ~0xfffULL; o < end; o += 0x1000) {
-		uint64_t pa = sweet_vmmu_pa(e->pin, o);
+		uint64_t pa = nami_kpi_dma_get_segment((nami_dma_pin_t)e->pin, o, NULL, NULL);
 		if (!pa || !nami_kpi_pmap_valid_address(pa)) {
 			continue;       /* not XNU RAM (a physical surface: mapped uncached anyway) */
 		}
 		uint64_t a = o < off ? off : o, b = o + 0x1000 < end ? o + 0x1000 : end;
 		if (s->op == 1) {
-			nami_kpi_clean_dcache64(pa + (a - o), (unsigned)(b - a), TRUE);
+			nami_kpi_dcache_op(pa + (a - o), (size_t)(b - a), NAMI_DCACHE_CLEAN | NAMI_DCACHE_PHYS);
 		} else {
 			flush_dcache64(pa + (a - o), (unsigned)(b - a), TRUE);
 		}
@@ -605,7 +607,7 @@ vmu_drop_client(int client, const char *why)
 		vmu_tlb_flush();
 		lck_mtx_unlock(&sweet_vmmu_lock);
 		for (unsigned k = 0; k < batch; k++) {
-			sweet_vmmu_unpin(pins[k]);
+			nami_kpi_dma_unpin((nami_dma_pin_t)pins[k]);
 		}
 		lck_mtx_lock(&sweet_vmmu_lock);
 	}
@@ -743,7 +745,7 @@ vmu_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struc
 	}
 	lck_mtx_unlock(&sweet_vmmu_lock);
 	if (unpin != NULL) {
-		sweet_vmmu_unpin(unpin);
+		nami_kpi_dma_unpin((nami_dma_pin_t)unpin);
 	}
 	return err;
 }
@@ -835,7 +837,7 @@ sweet_vmmu_k_alloc(uint32_t size, uint32_t fixed_iova, void **kva_out, uint32_t 
 	uint64_t len = ((uint64_t)size + 0x3fffULL) & ~0x3fffULL;
 	void *kva = NULL;
 	int err = 0;
-	void *pin = sweet_vmmu_alloc_kbuf(len, &kva, &err);
+	void *pin = (void *)nami_kpi_dma_alloc_kbuf(len, &kva, &err);
 	if (pin == NULL) {
 		printf("SWEET VMMU: k_alloc %u B failed (%d)\n", size, err);
 		return 0;
@@ -843,7 +845,7 @@ sweet_vmmu_k_alloc(uint32_t size, uint32_t fixed_iova, void **kva_out, uint32_t 
 	lck_mtx_lock(&sweet_vmmu_lock);
 	if (vmu_cb < 0 || vmu_nents >= VM_MAPS) {
 		lck_mtx_unlock(&sweet_vmmu_lock);
-		sweet_vmmu_unpin(pin);
+		nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 		return 0;
 	}
 	uint64_t iova = fixed_iova;
@@ -851,12 +853,12 @@ sweet_vmmu_k_alloc(uint32_t size, uint32_t fixed_iova, void **kva_out, uint32_t 
 		if ((iova & 0xfff) || iova < VM_IOVA_LO || iova >= VM_IOVA_HI || len > VM_IOVA_HI - iova ||
 		    vmu_overlaps(iova, len, 0)) {
 			lck_mtx_unlock(&sweet_vmmu_lock);
-			sweet_vmmu_unpin(pin);
+			nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 			return 0;
 		}
 	} else if (!(iova = vmu_alloc_iova(len))) {
 		lck_mtx_unlock(&sweet_vmmu_lock);
-		sweet_vmmu_unpin(pin);
+		nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 		return 0;
 	}
 	err = vmu_l1_fix();
@@ -867,7 +869,7 @@ sweet_vmmu_k_alloc(uint32_t size, uint32_t fixed_iova, void **kva_out, uint32_t 
 		vmu_set_ptes(iova, len, NULL, 0);
 		vmu_tlb_flush();
 		lck_mtx_unlock(&sweet_vmmu_lock);
-		sweet_vmmu_unpin(pin);
+		nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 		printf("SWEET VMMU: k_alloc map %llu KB at 0x%llx failed (%d)\n", len >> 10, iova, err);
 		return 0;
 	}
@@ -937,7 +939,7 @@ sweet_vmmu_k_unmap(uint32_t iova)
 	}
 	lck_mtx_unlock(&sweet_vmmu_lock);
 	if (unpin != NULL) {
-		sweet_vmmu_unpin(unpin);
+		nami_kpi_dma_unpin((nami_dma_pin_t)unpin);
 	}
 	return err;
 }
@@ -1062,12 +1064,12 @@ mdp_table(vm_offset_t *va, uint64_t *pa)
 		}
 		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)v);
 		if (!pn) {
-			nami_kpi_kmem_free(kernel_map, v, 0x10000);
+			kmem_free_external(kernel_map, v, 0x10000);
 			return ENOMEM;
 		}
 		mdp_pool_va = v;
 		mdp_pool_pa = ptoa_64(pn) + (v & PAGE_MASK);
-		nami_kpi_clean_dcache(v, 0x10000, FALSE);
+		nami_kpi_dcache_op(v, 0x10000, NAMI_DCACHE_CLEAN);
 		mdp_pool_used = 0;
 	}
 	*va = mdp_pool_va + 0x1000ULL * mdp_pool_used;
@@ -1130,7 +1132,7 @@ mdp_pte_locked(uint64_t iova, bool alloc)
 		}
 		uint64_t *l2 = (uint64_t *)mdp_l2_dyn.va;
 		l2[l2i] = mdp_l3[idx].pa | VM_PTE_TABLE;
-		nami_kpi_clean_dcache((vm_offset_t)&l2[l2i], 8, FALSE);
+		nami_kpi_dcache_op((uint64_t)(uintptr_t)&l2[l2i], 8, NAMI_DCACHE_CLEAN);
 	}
 	return &((uint64_t *)mdp_l3[idx].va)[(iova >> 12) & 511];
 }
@@ -1155,7 +1157,7 @@ mdp_set_ptes_locked(uint64_t iova, uint64_t len, void *pin, bool writable)
 		}
 		for (uint64_t k = 0; k < run; k += 0x1000) {
 			if (pin != NULL) {
-				uint64_t pa = sweet_vmmu_pa(pin, o + k);
+				uint64_t pa = nami_kpi_dma_get_segment((nami_dma_pin_t)pin, o + k, NULL, NULL);
 				if (!pa || (pa & 0xfff)) {
 					return EFAULT;
 				}
@@ -1164,7 +1166,7 @@ mdp_set_ptes_locked(uint64_t iova, uint64_t len, void *pin, bool writable)
 				p[k >> 12] = 0;
 			}
 		}
-		nami_kpi_clean_dcache((vm_offset_t)p, (unsigned)((run >> 12) * 8), FALSE);
+		nami_kpi_dcache_op((uint64_t)(uintptr_t)p, (size_t)((run >> 12) * 8), NAMI_DCACHE_CLEAN);
 		o += run;
 	}
 	return 0;
@@ -1207,7 +1209,7 @@ sweet_mdpmmu_enable(void)
 			lck_mtx_unlock(&sweet_mdpmmu_lock);
 			return ENODEV;
 		}
-		mdp_smmu = nami_kpi_io_map_unmappable((vm_offset_t)vmu_smmu_pa, 0x100000, VM_WIMG_IO);
+		mdp_smmu = nami_kpi_io_map(vmu_smmu_pa, 0x100000, NAMI_IO_MAP_DEVICE);
 		if (!mdp_smmu) {
 			lck_mtx_unlock(&sweet_mdpmmu_lock);
 			return ENOMEM;
@@ -1247,10 +1249,10 @@ sweet_mdpmmu_enable(void)
 		l1[1] = mdp_l2_dyn.pa | VM_PTE_TABLE;
 		l1[2] = mdp_l2_id2.pa | VM_PTE_TABLE;
 		l1[3] = mdp_l2_id3.pa | VM_PTE_TABLE;
-		nami_kpi_clean_dcache(mdp_l2_id2.va, 0x1000, FALSE);
-		nami_kpi_clean_dcache(mdp_l2_id3.va, 0x1000, FALSE);
-		nami_kpi_clean_dcache(mdp_l2_dyn.va, 0x1000, FALSE);
-		nami_kpi_clean_dcache(mdp_l1.va, 0x1000, FALSE);
+		nami_kpi_dcache_op(mdp_l2_id2.va, 0x1000, NAMI_DCACHE_CLEAN);
+		nami_kpi_dcache_op(mdp_l2_id3.va, 0x1000, NAMI_DCACHE_CLEAN);
+		nami_kpi_dcache_op(mdp_l2_dyn.va, 0x1000, NAMI_DCACHE_CLEAN);
+		nami_kpi_dcache_op(mdp_l1.va, 0x1000, NAMI_DCACHE_CLEAN);
 	}
 	__builtin_arm_dsb(0xb);
 	mdp_old_sctlr = sctlr;
@@ -1327,7 +1329,7 @@ sweet_mdpmmu_disable(void)
 	printf("SWEET MDPMMU: CB%u disabled (SCTLR 0x%x)\n", MDP_SMMU_CB, rb);
 	lck_mtx_unlock(&sweet_mdpmmu_lock);
 	for (uint32_t i = 0; i < npins; i++) {
-		sweet_vmmu_unpin(pins[i]);
+		nami_kpi_dma_unpin((nami_dma_pin_t)pins[i]);
 	}
 	return 0;
 }
@@ -1396,15 +1398,15 @@ sweet_mdpmmu_acquire_opts(uint32_t surf_id, uint64_t mem_key, bool writable, uin
 	/* Miss: pin outside lock (prepare() may allocate/sleep). */
 	lck_mtx_unlock(&sweet_mdpmmu_lock);
 	uint64_t len = 0;
-	uint32_t info[4] = { 0 };
+	struct nami_dma_surface_info info = { 0 };
 	int err = 0;
-	void *pin = sweet_vmmu_pin_surface(surf_id, &len, info, &err);
+	void *pin = (void *)nami_kpi_dma_pin_surface(surf_id, &len, &info, &err);
 	if (pin == NULL) {
 		return err ? err : ENOENT;
 	}
 	len = (len + 0xfffULL) & ~0xfffULL;
 	if (len == 0 || len > MDP_SLOT_STRIDE) {
-		sweet_vmmu_unpin(pin);
+		nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 		return E2BIG;
 	}
 	lck_mtx_lock(&sweet_mdpmmu_lock);
@@ -1416,7 +1418,7 @@ sweet_mdpmmu_acquire_opts(uint32_t surf_id, uint64_t mem_key, bool writable, uin
 				int rc = mdp_set_ptes_locked(iova, mdp_slots[i].len, mdp_slots[i].pin, true);
 				if (rc != 0) {
 					lck_mtx_unlock(&sweet_mdpmmu_lock);
-					sweet_vmmu_unpin(pin);
+					nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 					return rc;
 				}
 				mdp_tlb_flush_locked();
@@ -1428,7 +1430,7 @@ sweet_mdpmmu_acquire_opts(uint32_t surf_id, uint64_t mem_key, bool writable, uin
 			*iova_out = (uint32_t)iova;
 			*slot_out = (int)i;
 			lck_mtx_unlock(&sweet_mdpmmu_lock);
-			sweet_vmmu_unpin(pin);
+			nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 			return 0;
 		}
 	}
@@ -1446,7 +1448,7 @@ sweet_mdpmmu_acquire_opts(uint32_t surf_id, uint64_t mem_key, bool writable, uin
 	}
 	if (victim < 0) {
 		lck_mtx_unlock(&sweet_mdpmmu_lock);
-		sweet_vmmu_unpin(pin);
+		nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 		return ENOSPC;
 	}
 	uint32_t s = (uint32_t)victim;
@@ -1462,9 +1464,9 @@ sweet_mdpmmu_acquire_opts(uint32_t surf_id, uint64_t mem_key, bool writable, uin
 		mdp_tlb_flush_locked();
 		lck_mtx_unlock(&sweet_mdpmmu_lock);
 		if (old_pin != NULL) {
-			sweet_vmmu_unpin(old_pin);
+			nami_kpi_dma_unpin((nami_dma_pin_t)old_pin);
 		}
-		sweet_vmmu_unpin(pin);
+		nami_kpi_dma_unpin((nami_dma_pin_t)pin);
 		return rc;
 	}
 	mdp_tlb_flush_locked();
@@ -1480,7 +1482,7 @@ sweet_mdpmmu_acquire_opts(uint32_t surf_id, uint64_t mem_key, bool writable, uin
 	*slot_out = (int)s;
 	lck_mtx_unlock(&sweet_mdpmmu_lock);
 	if (old_pin != NULL) {
-		sweet_vmmu_unpin(old_pin);
+		nami_kpi_dma_unpin((nami_dma_pin_t)old_pin);
 	}
 	return 0;
 }
@@ -1548,7 +1550,7 @@ sweet_mdpmmu_reap(bool all_idle)
 	mdp_fault_check_locked();
 	lck_mtx_unlock(&sweet_mdpmmu_lock);
 	for (uint32_t i = 0; i < npins; i++) {
-		sweet_vmmu_unpin(pins[i]);
+		nami_kpi_dma_unpin((nami_dma_pin_t)pins[i]);
 	}
 }
 

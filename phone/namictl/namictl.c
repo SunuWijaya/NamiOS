@@ -19,7 +19,10 @@
  *   namictl respring                    kill -9 SpringBoard
  *   namictl render                      kill -9 backboardd (render server: Metal env, CA env; SpringBoard and apps follow)
  *   namictl userspace-reboot            reboot3(RB2_USERREBOOT): all of userland again, same kernel, live sysctls kept
- *   namictl reboot                      full reboot (the RAM-booted image is gone: fastboot boot it again)
+ *   namictl reboot                      full reboot (respects current nami.power.reboot_fastboot)
+ *   namictl reboot-normal               set nami.power.reboot_fastboot=0, then full reboot into the boot slot
+ *   namictl reboot-fastboot             set nami.power.reboot_fastboot=1, then full reboot into fastboot
+ *   namictl poweroff                    cleanly shut down and power off via reboot(RB_HALT)
  *   namictl boot-set NAME VALUE         remember a nami.* value in /var/local/sweetctl/boot.conf
  *   namictl boot-del NAME | boot-list
  *   namictl boot-apply [--once]         set every boot.conf value now (--once: only once per kernel boot;
@@ -739,25 +742,36 @@ kill_name(const char *name, int sig)
 	return killed ? 0 : die("no process %s", name);
 }
 
+#ifndef RB_AUTOBOOT
+#define RB_AUTOBOOT	0x00
+#endif
+#ifndef RB_HALT
+#define RB_HALT		0x08
+#endif
+
 static int
-do_reboot(int user)
+do_userspace_reboot(void)
 {
 	sync();
-	if (user) {
-		int (*r3)(uint64_t, ...) = (int (*)(uint64_t, ...))dlsym(RTLD_DEFAULT, "reboot3");
-		if (r3 == NULL) {
-			return die("reboot3 not found%s", "");
-		}
-		int r = r3(0x2000000000000000ULL);	/* RB2_USERREBOOT */
-		fprintf(stderr, "namictl: reboot3: %d %s\n", r, strerror(errno));
-		return 1;
+	int (*r3)(uint64_t, ...) = (int (*)(uint64_t, ...))dlsym(RTLD_DEFAULT, "reboot3");
+	if (r3 == NULL) {
+		return die("reboot3 not found%s", "");
 	}
+	int r = r3(0x2000000000000000ULL);	/* RB2_USERREBOOT */
+	fprintf(stderr, "namictl: reboot3: %d %s\n", r, strerror(errno));
+	return 1;
+}
+
+static int
+do_reboot_howto(int howto)
+{
+	sync();
 	int (*rb)(int) = (int (*)(int))dlsym(RTLD_DEFAULT, "reboot");
 	if (rb == NULL) {
 		return die("reboot not found%s", "");
 	}
-	rb(0);
-	return die("reboot failed: %s", strerror(errno));
+	rb(howto);
+	return die(howto == RB_HALT ? "poweroff failed: %s" : "reboot failed: %s", strerror(errno));
 }
 
 /* ---- boot.conf (NAME=VALUE) ---- */
@@ -1195,10 +1209,25 @@ main(int argc, char **argv)
 		return kill_name("backboardd", SIGKILL);
 	}
 	if (!strcmp(c, "userspace-reboot")) {
-		return do_reboot(1);
+		return do_userspace_reboot();
 	}
 	if (!strcmp(c, "reboot")) {
-		return do_reboot(0);
+		return do_reboot_howto(RB_AUTOBOOT);
+	}
+	if (!strcmp(c, "reboot-normal") && argc == 2) {
+		if (sysctl_set("nami.power.reboot_fastboot", "0") != 0) {
+			return 1;
+		}
+		return do_reboot_howto(RB_AUTOBOOT);
+	}
+	if (!strcmp(c, "reboot-fastboot") && argc == 2) {
+		if (sysctl_set("nami.power.reboot_fastboot", "1") != 0) {
+			return 1;
+		}
+		return do_reboot_howto(RB_AUTOBOOT);
+	}
+	if (!strcmp(c, "poweroff") && argc == 2) {
+		return do_reboot_howto(RB_HALT);
 	}
 	if (!strcmp(c, "boot-set") && argc == 4) {
 		if (strncmp(argv[2], "nami.", 5) != 0) {

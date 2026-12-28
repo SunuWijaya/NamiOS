@@ -662,6 +662,27 @@ hakios_metal_buffer* hakios_metal_buffer_new(hakios_metal_device* d, uint64_t le
     return r;
 }
 
+hakios_metal_buffer* hakios_metal_buffer_new_iosurface(hakios_metal_device* d, uint32_t surface_id) {
+    if (d == nullptr || d->gpu == nullptr || surface_id == 0) {
+        failed("invalid device or IOSurface ID 0");
+        return nullptr;
+    }
+    SurfaceInfo info{};
+    std::string why;
+    auto b = surfaceBuffer(*d->gpu, surface_id, &info, &why);
+    if (b == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    auto* r = new hakios_metal_buffer;
+    r->dev = d;
+    r->length = b->length();
+    r->bufCache = false;
+    r->canPurge = false;
+    r->buffer = std::move(b);
+    return r;
+}
+
 hakios_metal_buffer* hakios_metal_buffer_new_user_memory(hakios_metal_device* d, void* bytes, uint64_t length,
                                                          unsigned flags, void (*on_free)(void*), void* ctx) {
     if (d == nullptr || bytes == nullptr || length == 0) return nullptr;
@@ -823,6 +844,25 @@ hakios_metal_texture* hakios_metal_texture_new_multisample(hakios_metal_device* 
     desc.format = PixelFormat(pixelFormat);
     desc.width = width;
     desc.height = height;
+    desc.samples = samples;
+    desc.usage = usage;
+    std::string why;
+    std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
+    if (t == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    return wrapOwnTexture(d, desc, std::move(t));
+}
+
+hakios_metal_texture* hakios_metal_texture_new_multisample_array(hakios_metal_device* d, unsigned pixelFormat, unsigned width, unsigned height, unsigned layers,
+                                                                unsigned samples, unsigned usage) {
+    TextureDesc desc;
+    desc.type = TextureType::k2DMultisampleArray;
+    desc.format = PixelFormat(pixelFormat);
+    desc.width = width;
+    desc.height = height;
+    desc.depth = layers;
     desc.samples = samples;
     desc.usage = usage;
     std::string why;
@@ -1379,6 +1419,8 @@ int hakios_metal_kernel_resource_texture(hakios_metal_kernel* k, unsigned i, uns
     case kTexDim2D: type = r.textureArray ? 3 : 2; break;
     case kTexDimCube: type = r.textureArray ? 6 : 5; break;
     case kTexDim3D: type = 7; break;
+    case kTexDimMS: type = r.textureArray ? 8 : 4; break;
+    case kTexDimBuf: type = 9; break;
     default: break;
     }
     // the access the instructions make, when they address the index (Kernel::textures); the declaration's otherwise

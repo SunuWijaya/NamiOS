@@ -50,7 +50,7 @@ extern int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
 void sweet_usb_probe(void);
 static void sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
-extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
+/* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
 extern volatile int sweet_display_off;
 extern uint32_t sweet_pm_idle_flags;
 /* DWC3 IRQ INTID loaded from NAMI_IRQ_USB_DWC3 */
@@ -3230,8 +3230,7 @@ ud_cmd_thread(void *arg __unused, wait_result_t wr __unused)
 			printf("SWEET CMD: hardreboot (skipping sync, PSCI SYSTEM_RESET)\n");
 			sweet_netlog_polled();
 			ud_sleep_ms(200);
-			register uint64_t x0 __asm__("x0") = 0x84000009ULL;
-			__asm__ volatile ("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
+			nami_kpi_smccc_call(0x84000009ULL, 0, 0, 0, 0, 0, 0, 0, NAMI_SMCCC_CONDUIT_AUTO, NULL);
 			continue;
 		}
 		if (strncmp(cmd, "sync", 4) == 0) {
@@ -3311,8 +3310,7 @@ ud_cmd_thread(void *arg __unused, wait_result_t wr __unused)
 			printf("SWEET CMD: rebooting (PSCI SYSTEM_RESET)\n");
 			sweet_netlog_polled();
 			ud_sleep_ms(500);       /* let the log go out */
-			register uint64_t x0 __asm__("x0") = 0x84000009ULL;
-			__asm__ volatile ("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
+			nami_kpi_smccc_call(0x84000009ULL, 0, 0, 0, 0, 0, 0, 0, NAMI_SMCCC_CONDUIT_AUTO, NULL);
 			continue;
 		}
 #if CONFIG_NAMI_BRINGUP_DEBUG
@@ -3486,7 +3484,7 @@ ud_smmu_setup(uint64_t dma_pa)
 	ppnum_t pt_pn = pmap_find_phys(kernel_pmap, (addr64_t)pt);
 	ppnum_t pt2_pn = pmap_find_phys(kernel_pmap, (addr64_t)(pt + 0x1000));
 	if (!pt_pn || !pt2_pn) {
-		nami_kpi_kmem_free(kernel_map, pt, 0x2000);
+		kmem_free_external(kernel_map, pt, 0x2000);
 		return -1;
 	}
 	uint64_t pt_pa = ptoa_64(pt_pn) + (pt & PAGE_MASK);
@@ -3807,7 +3805,7 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 	uint64_t lowpa = 0;
 	PE_parse_boot_argn("sweetusbdma", &lowpa, sizeof(lowpa));
 	if (lowpa) {
-		ud.dma = nami_kpi_io_map_wcomb((vm_offset_t)lowpa, UD_SIZE);
+		ud.dma = nami_kpi_io_map(lowpa, UD_SIZE, NAMI_IO_MAP_WCOMB | NAMI_IO_MAP_PERMANENT);
 		if (!ud.dma) {
 			printf("SWEET USB: low DMA map failed\n");
 			return;
@@ -3823,7 +3821,7 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 		}
 		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)ud.dma);
 		if (!pn) {
-			nami_kpi_kmem_free(kernel_map, ud.dma, UD_SIZE);
+			kmem_free_external(kernel_map, ud.dma, UD_SIZE);
 			ud.dma = 0;
 			return;
 		}
@@ -3850,7 +3848,7 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 				ud_txb_pa = ptoa_64(pn);
 				ud_txb_va = va;
 			} else {
-				nami_kpi_kmem_free(kernel_map, va, UD_TXB_SIZE);
+				kmem_free_external(kernel_map, va, UD_TXB_SIZE);
 			}
 		}
 		vm_offset_t rva = 0;
@@ -3861,7 +3859,7 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 				ud_rxb_pa = ptoa_64(rpn);
 				ud_rxb_va = rva;
 			} else {
-				nami_kpi_kmem_free(kernel_map, rva, UD_RXB_SIZE);
+				kmem_free_external(kernel_map, rva, UD_RXB_SIZE);
 			}
 		}
 	}
@@ -3970,7 +3968,8 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 		printf("SWEET USB: missing usb_dwc3 board IRQ, polling only\n");
 		ud_irq_on = false;
 	} else {
-		ud_irq_on = sweet_spi_attach(dwc3_intid, false, ud_irq, NULL);
+		ud_irq_on = (nami_kpi_irq_attach(dwc3_intid,
+		    NAMI_IRQ_LEVEL_HIGH | NAMI_IRQ_WAKE_SOURCE | NAMI_IRQ_WAKE_USB, ud_irq, NULL) == 0);
 		printf("SWEET USB: event IRQ INTID %u %s\n", dwc3_intid, ud_irq_on ? "attached" : "unavailable (poll)");
 	}
 	if (kernel_thread_start(ud_thread, NULL, &thread) == KERN_SUCCESS) {

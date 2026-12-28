@@ -153,10 +153,12 @@ constexpr FormatInfo kFormats[] = {
     // swizzle reads (0, 0, 0, a) as Metal's A8Unorm does (fd6_format_table.c:53 _TC(A8_UNORM, A8_UNORM, WZYX))
     {PixelFormat::kA8Unorm, FMT6_A8_UNORM, 1, WZYX, true, false, kElemFloat, "A8Unorm"},
     {PixelFormat::kR8Unorm, FMT6_8_UNORM, 1, WZYX, false, false, kElemFloat, "R8Unorm"},
+    {PixelFormat::kR8UnormSrgb, FMT6_8_UNORM, 1, WZYX, false, true, kElemFloat, "R8Unorm_sRGB"},
     {PixelFormat::kR8Snorm, FMT6_8_SNORM, 1, WZYX, false, false, kElemFloat, "R8Snorm"},
     {PixelFormat::kR8Uint, FMT6_8_UINT, 1, WZYX, false, false, kElemUint, "R8Uint"},
     {PixelFormat::kR8Sint, FMT6_8_SINT, 1, WZYX, false, false, kElemInt, "R8Sint"},
     {PixelFormat::kR16Snorm, FMT6_16_SNORM, 2, WZYX, false, false, kElemFloat, "R16Snorm"},
+    {PixelFormat::kRG8UnormSrgb, FMT6_8_8_UNORM, 2, WZYX, false, true, kElemFloat, "RG8Unorm_sRGB"},
     {PixelFormat::kRG8Snorm, FMT6_8_8_SNORM, 2, WZYX, false, false, kElemFloat, "RG8Snorm"},
     {PixelFormat::kRG8Uint, FMT6_8_8_UINT, 2, WZYX, false, false, kElemUint, "RG8Uint"},
     {PixelFormat::kRG8Sint, FMT6_8_8_SINT, 2, WZYX, false, false, kElemInt, "RG8Sint"},
@@ -175,9 +177,12 @@ constexpr FormatInfo kFormats[] = {
     {PixelFormat::kRGBA16Uint, FMT6_16_16_16_16_UINT, 8, WZYX, true, false, kElemUint, "RGBA16Uint"},
     {PixelFormat::kRGBA16Sint, FMT6_16_16_16_16_SINT, 8, WZYX, true, false, kElemInt, "RGBA16Sint"},
     {PixelFormat::kRGBA32Sint, FMT6_32_32_32_32_SINT, 16, WZYX, true, false, kElemInt, "RGBA32Sint"},
-    // the two packed 16-bit formats: Metal names their channels from the low bits up, as Gallium does, so they are
-    // Gallium's B5G6R5_UNORM and B5G5R5A1_UNORM, both WXYZ to the TP and the RB (fd6_format_table.c:108, 111)
+    // packed 16-bit formats: Metal names their channels from the low bits up, as Gallium does
+    // (fd6_format_table.c:108, 111, 114, 119, 409, 432). Linear A1B5G5R5 uses FMT6_1_5_5_5_UNORM/WXYZ
+    // to TP and FMT6_5_5_5_1_UNORM/XYZW to RB.
     {PixelFormat::kB5G6R5Unorm, FMT6_5_6_5_UNORM, 2, WXYZ, false, false, kElemFloat, "B5G6R5Unorm"},
+    {PixelFormat::kA1BGR5Unorm, FMT6_1_5_5_5_UNORM, 2, WXYZ, true, false, kElemFloat, "A1BGR5Unorm", false, false, false, 1, 1, FMT6_5_5_5_1_UNORM, 0, 0, false, true, XYZW},
+    {PixelFormat::kABGR4Unorm, FMT6_4_4_4_4_UNORM, 2, XYZW, true, false, kElemFloat, "ABGR4Unorm"},
     {PixelFormat::kBGR5A1Unorm, FMT6_5_5_5_1_UNORM, 2, WXYZ, true, false, kElemFloat, "BGR5A1Unorm"},
     {PixelFormat::kR16Float, FMT6_16_FLOAT, 2, WZYX, false, false, kElemFloat, "R16Float"},
     {PixelFormat::kR16Unorm, FMT6_16_UNORM, 2, WZYX, false, false, kElemFloat, "R16Unorm"},
@@ -194,7 +199,9 @@ constexpr FormatInfo kFormats[] = {
     {PixelFormat::kBGRA8UnormSrgb, FMT6_8_8_8_8_UNORM, 4, WXYZ, true, true, kElemFloat, "BGRA8Unorm_sRGB"},
     {PixelFormat::kRGBA16Float, FMT6_16_16_16_16_FLOAT, 8, WZYX, true, false, kElemFloat, "RGBA16Float"},
     {PixelFormat::kRG11B10Float, FMT6_11_11_10_FLOAT, 4, WZYX, false, false, kElemFloat, "RG11B10Float"},
+    {PixelFormat::kRGB9E5Float, FMT6_9_9_9_E5_FLOAT, 4, WZYX, false, false, kElemFloat, "RGB9E5Float", false, false, false, 1, 1, FMT6_NONE, 0, 0, true},
     {PixelFormat::kRGB10A2Unorm, FMT6_10_10_10_2_UNORM, 4, WZYX, true, false, kElemFloat, "RGB10A2Unorm", false, false, false, 1, 1, FMT6_10_10_10_2_UNORM_DEST},
+    {PixelFormat::kRGB10A2Uint, FMT6_10_10_10_2_UINT, 4, WZYX, true, false, kElemUint, "RGB10A2Uint"},
     {PixelFormat::kBGR10A2Unorm, FMT6_10_10_10_2_UNORM, 4, WXYZ, true, false, kElemFloat, "BGR10A2Unorm", false, false, false, 1, 1, FMT6_10_10_10_2_UNORM_DEST},
     // (redfin hmv2) the extended-range formats as the TP can read their bytes, the codes as unorm (HM_XR=2; HM_XR=1 samples
     // a decoded RGBA16Float copy instead): BGR10_XR as B10G10R10A2's layout with no alpha, BGRA10_XR as BGRA16's
@@ -220,6 +227,21 @@ constexpr FormatInfo kFormats[] = {
     {PixelFormat::kDepth32FloatStencil8, FMT6_32_FLOAT, 4, WZYX, false, false, kElemFloat, "Depth32Float_Stencil8", true, true},
     // NV12: R8_G8B8_420_UNORM, WZYX (fd6_format_table.c:357): Y in x, Cb in y, Cr in z, and no alpha, so w reads one
     {PixelFormat::kYCbCr8_420_2P, FMT6_R8_G8B8_2PLANE_420_UNORM, 1, WZYX, false, false, kElemFloat, "YCbCr8_420_2P", false, false, true},
+    // (GPU-53) BC1-BC7 (DXT/RGTC/BPTC): 4x4 blocks of 8 or 16 bytes, sampled alone (fd6_format_table.c:301-322 _T_)
+    {PixelFormat::kBC1_RGBA, FMT6_DXT1, 8, WZYX, true, false, kElemFloat, "BC1_RGBA", false, false, false, 4, 4},
+    {PixelFormat::kBC1_RGBA_sRGB, FMT6_DXT1, 8, WZYX, true, true, kElemFloat, "BC1_RGBA_sRGB", false, false, false, 4, 4},
+    {PixelFormat::kBC2_RGBA, FMT6_DXT3, 16, WZYX, true, false, kElemFloat, "BC2_RGBA", false, false, false, 4, 4},
+    {PixelFormat::kBC2_RGBA_sRGB, FMT6_DXT3, 16, WZYX, true, true, kElemFloat, "BC2_RGBA_sRGB", false, false, false, 4, 4},
+    {PixelFormat::kBC3_RGBA, FMT6_DXT5, 16, WZYX, true, false, kElemFloat, "BC3_RGBA", false, false, false, 4, 4},
+    {PixelFormat::kBC3_RGBA_sRGB, FMT6_DXT5, 16, WZYX, true, true, kElemFloat, "BC3_RGBA_sRGB", false, false, false, 4, 4},
+    {PixelFormat::kBC4_RUnorm, FMT6_RGTC1_UNORM, 8, WZYX, false, false, kElemFloat, "BC4_RUnorm", false, false, false, 4, 4},
+    {PixelFormat::kBC4_RSnorm, FMT6_RGTC1_SNORM, 8, WZYX, false, false, kElemFloat, "BC4_RSnorm", false, false, false, 4, 4},
+    {PixelFormat::kBC5_RGUnorm, FMT6_RGTC2_UNORM, 16, WZYX, false, false, kElemFloat, "BC5_RGUnorm", false, false, false, 4, 4},
+    {PixelFormat::kBC5_RGSnorm, FMT6_RGTC2_SNORM, 16, WZYX, false, false, kElemFloat, "BC5_RGSnorm", false, false, false, 4, 4},
+    {PixelFormat::kBC6H_RGBFloat, FMT6_BPTC_FLOAT, 16, WZYX, false, false, kElemFloat, "BC6H_RGBFloat", false, false, false, 4, 4},
+    {PixelFormat::kBC6H_RGBUfloat, FMT6_BPTC_UFLOAT, 16, WZYX, false, false, kElemFloat, "BC6H_RGBUfloat", false, false, false, 4, 4},
+    {PixelFormat::kBC7_RGBAUnorm, FMT6_BPTC, 16, WZYX, true, false, kElemFloat, "BC7_RGBAUnorm", false, false, false, 4, 4},
+    {PixelFormat::kBC7_RGBAUnorm_sRGB, FMT6_BPTC, 16, WZYX, true, true, kElemFloat, "BC7_RGBAUnorm_sRGB", false, false, false, 4, 4},
     // ASTC: 16 bytes a block, sampled alone, LDR and sRGB the same storage (fd6_format_table.c:324-337 _T_)
     {PixelFormat::kASTC_4x4_LDR, FMT6_ASTC_4x4, 16, WZYX, true, false, kElemFloat, "ASTC_4x4_LDR", false, false, false, 4, 4},
     {PixelFormat::kEAC_R11Unorm, FMT6_ETC2_R11_UNORM, 8, WZYX, false, false, kElemFloat, "EAC_R11Unorm", false, false, false, 4, 4},
@@ -296,6 +318,8 @@ const char* typeName(TextureType t) {
     case TextureType::kCube: return "Cube";
     case TextureType::kCubeArray: return "CubeArray";
     case TextureType::k3D: return "3D";
+    case TextureType::k2DMultisampleArray: return "2DMultisampleArray";
+    case TextureType::kTextureBuffer: return "TextureBuffer";
     }
     return "?";
 }
@@ -432,11 +456,12 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     // (a 1D array is the 2D array's layout one row high under TYPE 1D; a cube array the cube's, six faces a cube, under
     // TYPE CUBE with DEPTH the cubes: fdl6_view_init's views of both, fd6_view.c:172-182)
     const bool slices = desc.type == TextureType::k3D || desc.type == TextureType::k2DArray || desc.type == TextureType::kCube ||
-                        desc.type == TextureType::k1DArray || desc.type == TextureType::kCubeArray;
-    const bool multisample = desc.type == TextureType::k2DMultisample;
-    if (desc.type != TextureType::k2D && desc.type != TextureType::k1D && !slices && !multisample) {
+                        desc.type == TextureType::k1DArray || desc.type == TextureType::kCubeArray || desc.type == TextureType::k2DMultisampleArray;
+    const bool multisample = desc.type == TextureType::k2DMultisample || desc.type == TextureType::k2DMultisampleArray;
+    const bool texBuf = desc.type == TextureType::kTextureBuffer;
+    if (desc.type != TextureType::k2D && desc.type != TextureType::k1D && !slices && !multisample && !texBuf) {
         refuse(why, std::string("texture type ") + n(uint32_t(desc.type)) + " (" + typeName(desc.type) +
-                        "): MTLTextureType is 0 to 7");
+                        "): MTLTextureType is 0 to 9");
         return false;
     }
     if (multisample != (desc.samples != 1) || (multisample && desc.samples != 2 && desc.samples != 4)) {
@@ -453,7 +478,7 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     }
     // (a 3D texture's levels shrink in depth too -- fdl6 lays them level-major -- and are not served; an array's or a
     // cube's are each layer's own chain, layer after layer: sliceBytes)
-    if (slices && (desc.depth == 0 || desc.depth > 2048 || (desc.type == TextureType::k3D && desc.mipLevels != 1))) {
+    if (slices && (desc.depth == 0 || desc.depth > 2048 || ((desc.type == TextureType::k3D || multisample) && desc.mipLevels != 1))) {
         refuse(why, std::string(desc.type == TextureType::k3D ? "a 3D texture " : "a 2D array of ") + n(desc.depth) +
                         (desc.type == TextureType::k3D ? " deep" : " layers") + " of " + n(desc.mipLevels) +
                         " levels: 1 to 2048 slices are served, of one level for a 3D texture");
@@ -463,8 +488,8 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
         refuse(why, "a depth of " + n(desc.depth) + " for a texture of type " + n(uint32_t(desc.type)) + ": only a 3D texture or a 2D array has slices");
         return false;
     }
-    if ((desc.type == TextureType::k1D || desc.type == TextureType::k1DArray) && desc.height != 1) {
-        refuse(why, "a 1D texture " + n(desc.height) + " high: a 1D texture is one row");
+    if ((desc.type == TextureType::k1D || desc.type == TextureType::k1DArray || texBuf) && desc.height != 1) {
+        refuse(why, (texBuf ? "a texture buffer " : "a 1D texture ") + n(desc.height) + " high: a 1D texture is one row");
         return false;
     }
     const FormatInfo* info = formatInfo(desc.format);
@@ -482,6 +507,27 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     if (info->twoPlane) {
         refuse(why, std::string("a ") + info->name + " texture of its own memory: the format is served over a two-plane IOSurface alone");
         return false;
+    }
+    if (texBuf) {
+        // (GPU-53) TextureBuffer: 1D texel buffer up to 2^27 elements (A6XX_TEX_BUFFER splits count across WIDTH/HEIGHT)
+        if (info->depth || info->blockW > 1 || info->pvrtcBpp != 0 || info->xr != 0 || desc.mipLevels != 1 || desc.compressed) {
+            refuse(why, std::string("a texture buffer of format ") + info->name + ": one level of an uncompressed colour format is served");
+            return false;
+        }
+        if (desc.width == 0 || desc.width > (1u << 27)) {
+            refuse(why, "a texture buffer of " + n(desc.width) + " elements: 1 to " + n(1u << 27));
+            return false;
+        }
+        if ((desc.usage & ~(kTextureUsageRead | kTextureUsageWrite)) != 0 || (info->sampledOnly && desc.usage != kTextureUsageRead)) {
+            refuse(why, std::string("a texture buffer of ") + info->name + " with usage " + n(desc.usage) + ": shader read (1) and/or write (2) are served");
+            return false;
+        }
+        const uint64_t pitch = (uint64_t(desc.width) * info->bytesPerPixel + 63) / 64 * 64;
+        const uint64_t bytes = (pitch + 4095) / 4096 * 4096;
+        *infoOut = info;
+        *pitchOut = pitch;
+        *bytesOut = bytes;
+        return true;
     }
     // TEX_CONST_1's WIDTH and HEIGHT are 15 bits each (a6xx.hpp: A6XX_TEX_CONST_1_WIDTH__MASK)
     if (desc.width == 0 || desc.width > 32767 || desc.height == 0 || desc.height > 32767) {
@@ -502,8 +548,10 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
                         " (down to 1 x 1, and MIPLVLS holds 16)");
         return false;
     }
-    if (info->blockW > 1 && desc.usage != kTextureUsageRead) {
-        refuse(why, std::string("a ") + info->name + " texture with usage " + n(desc.usage) + ": a compressed format is sampled alone (1), not stored or drawn into");
+    if ((info->blockW > 1 || info->sampledOnly) && desc.usage != kTextureUsageRead) {
+        refuse(why, std::string("a ") + info->name + " texture with usage " + n(desc.usage) +
+                        (info->blockW > 1 ? ": a compressed format is sampled alone (1), not stored or drawn into"
+                                          : ": this format is sampled alone (1), not stored or drawn into"));
         return false;
     }
     if (info->depth && desc.mipLevels != 1 && desc.samples != 1) {
@@ -519,7 +567,7 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     }
     // (shader read is taken beside render target -- sokol asks for both on every attachment; a shader sampling one as a
     // 2D texture is refused at its draw by the type, a texture2d_ms read is served as such)
-    if (multisample && (info->blockW > 1 || desc.mipLevels != 1 || (desc.usage & ~kTextureUsageRead) != kTextureUsageRenderTarget)) {
+    if (multisample && (info->blockW > 1 || info->sampledOnly || desc.mipLevels != 1 || (desc.usage & ~kTextureUsageRead) != kTextureUsageRenderTarget)) {
         refuse(why, std::string("a multisample ") + info->name + " texture of " + n(desc.mipLevels) + " levels with usage " + n(desc.usage) +
                         ": one level of an uncompressed colour, depth or stencil format, a render target (4) alone, is served");
         return false;
@@ -528,18 +576,23 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     // like any target, and a kernel's store reaches slice z through the storage view's ARRAY_PITCH -- a 1D array's
     // through its rows, storageDescriptor says why. A cube is not stored: a kernel addressing one is refused at its
     // dispatch, so its usage stays what is served)
-    const uint32_t sliceUsage = desc.type == TextureType::kCube || desc.type == TextureType::kCubeArray
+    const uint32_t sliceUsage = desc.type == TextureType::kCube || desc.type == TextureType::kCubeArray || multisample
                                     ? kTextureUsageRead | kTextureUsageRenderTarget
                                                                : kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget;
-    // (a depth 2D array -- a shadow map's cascades -- or a depth cube, a point light's (GPU-44), is each layer a tiled depth plane, drawn into and sampled: one level,
-    // no stencil plane; what the depth check above already asked of its usage)
+    // (a depth 2D array -- a shadow map's cascades -- or a depth cube, a point light's (GPU-44), or MSAA depth array (GPU-53),
+    // is each layer a tiled depth plane, drawn into and sampled: one level, no stencil plane; what the depth check above already asked of its usage)
     const bool depthArray = info->depth && !info->stencil &&
-                            (desc.type == TextureType::k2DArray || desc.type == TextureType::kCube || desc.type == TextureType::kCubeArray) && desc.mipLevels == 1 && desc.samples == 1;
-    if (slices && !depthArray && (info->depth || info->twoPlane || info->blockW > 1 || (desc.usage & (kTextureUsageRead | kTextureUsageWrite)) == 0 ||
+                            (desc.type == TextureType::k2DArray || desc.type == TextureType::kCube || desc.type == TextureType::kCubeArray ||
+                             desc.type == TextureType::k2DMultisampleArray) && desc.mipLevels == 1;
+    if (slices && !depthArray && !multisample && (info->depth || info->twoPlane || info->blockW > 1 || (desc.usage & (kTextureUsageRead | kTextureUsageWrite)) == 0 ||
                    (desc.usage & ~sliceUsage) != 0)) {
         refuse(why, std::string("a ") + (desc.type == TextureType::k3D ? "3D " : desc.type == TextureType::kCube ? "cube " : "2D array ") + info->name + " texture with usage " + n(desc.usage) +
                         ": one of an uncompressed colour format, sampled (1)" + (desc.type == TextureType::kCube ? "" : " or stored by a kernel (2)") +
                         ", and drawn into a slice at a time too (4), is served");
+        return false;
+    }
+    if (desc.type == TextureType::k2DMultisampleArray && info->stencil) {
+        refuse(why, std::string("a 2D multisample array of ") + info->name + ": separate depth/stencil arrays without packed S8 are served");
         return false;
     }
     const uint32_t memoryWidth = desc.width * desc.samples;   // the width of its memory: a multisample texture's samples side by side
@@ -556,7 +609,8 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
             if (tightSlice < wideSlice) pitch = tight;
         }
     }
-    const uint64_t layer = depthArray            ? depthBytes(*info, desc.width, desc.height)
+    const uint64_t layer = depthArray            ? (desc.samples > 1 ? tiledBytes(uint32_t(uint64_t(info->bytesPerPixel) * desc.samples), desc.width, desc.height)
+                                                                     : depthBytes(*info, desc.width, desc.height))
                            : desc.mipLevels > 1 ? textureBytes(*info, desc.width, desc.height, desc.mipLevels)
                                                 : (uint64_t(blocksDown(*info, desc.height)) * pitch + 4095) / 4096 * 4096;
     uint64_t bytes = slices ? layer * desc.depth : textureBytes(*info, memoryWidth, desc.height, desc.mipLevels);
@@ -566,7 +620,8 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
         const uint64_t cpp = uint64_t(info->bytesPerPixel) * desc.samples;
         // (GPU-44: a Depth32Float_Stencil8's S8 plane after it by the same rule, cpp the samples; a Stencil8 texture is that alone)
         pitch = tiledPitch(uint32_t(cpp), desc.width);
-        bytes = tiledBytes(uint32_t(cpp), desc.width, desc.height) + (info->stencil ? tiledBytes(desc.samples, desc.width, desc.height) : 0);
+        const uint64_t oneSlice = tiledBytes(uint32_t(cpp), desc.width, desc.height) + (info->stencil ? tiledBytes(desc.samples, desc.width, desc.height) : 0);
+        bytes = slices ? oneSlice * desc.depth : oneSlice;
     }
     if (info->xr >= 5) {
         // (GPU-41) Own-memory RGB10A8_2P_XR10(_sRGB) (e.g. PencilKit offscreen canvas): plane 0 (BGR10_XR)
@@ -1088,11 +1143,14 @@ uint64_t Texture::depthLevelBytes(uint32_t l) const {
 
 uint64_t Texture::sliceBytes() const {
     if (desc_.type != TextureType::k3D && desc_.type != TextureType::k2DArray && desc_.type != TextureType::kCube &&
-        desc_.type != TextureType::k1DArray && desc_.type != TextureType::kCubeArray) {
+        desc_.type != TextureType::k1DArray && desc_.type != TextureType::kCubeArray && desc_.type != TextureType::k2DMultisampleArray) {
         return 0;
     }
     if (layerPitch_ != 0) return layerPitch_;
-    if (info_->depth) return depthBytes(*info_, desc_.width, desc_.height);   // a depth array's layer: a tiled plane
+    if (info_->depth) {
+        return desc_.samples > 1 ? tiledBytes(info_->bytesPerPixel * desc_.samples, desc_.width, desc_.height)
+                                 : depthBytes(*info_, desc_.width, desc_.height);
+    }
     if (desc_.mipLevels > 1 && desc_.type != TextureType::k3D) return textureBytes(*info_, desc_.width, desc_.height, desc_.mipLevels);
     return (uint64_t(blocksDown(*info_, desc_.height)) * pitch_ + 4095) / 4096 * 4096;
 }
@@ -1191,6 +1249,15 @@ a6xx::TexConst Texture::sampledDescriptor() const {
     if (sampledDescReady_.load(std::memory_order_acquire)) return sampledDesc_;
     std::lock_guard<std::mutex> g(sampledDescLock_);
     if (sampledDescReady_.load(std::memory_order_relaxed)) return sampledDesc_;
+    if (desc_.type == TextureType::kTextureBuffer) {
+        a6xx::TexConst d = textureBuffer(gpuAddress(), desc_.width, info_->fmt6, info_->bytesPerPixel, info_->swap, info_->hasAlpha, info_->srgb);
+        d.dword[0] = swizzleWord(d.dword[0]);
+        if (buffer_ != nullptr) {
+            sampledDesc_ = d;
+            sampledDescReady_.store(true, std::memory_order_release);
+        }
+        return d;
+    }
     // PITCHALIGN = log2(pitch alignment / 64) = log2(cpp) for the pitch texturePitch chose (fd6_layout.c:194-201, fd6_view.c:244);
     // a surface's rows carry the alignment their pitch has, wrapSurface worked it out
     // (redfin hm-int5) a Depth16Unorm's layout has fdl6's tiled pitchalign 2 (texturePitch), so its PITCHALIGN is 2
@@ -1214,7 +1281,7 @@ a6xx::TexConst Texture::sampledDescriptor() const {
         d.dword[3] = A6XX_TEX_CONST_3_ARRAY_PITCH(uint32_t(sliceBytes()));
         d.dword[5] = (d.dword[5] & ~A6XX_TEX_CONST_5_DEPTH__MASK) | A6XX_TEX_CONST_5_DEPTH(desc_.depth / 6);
     }
-    if (desc_.type == TextureType::k2DArray || desc_.type == TextureType::k1DArray) {
+    if (desc_.type == TextureType::k2DArray || desc_.type == TextureType::k1DArray || desc_.type == TextureType::k2DMultisampleArray) {
         // an array view (fd6_view.c:172-177, 247-249): TYPE 2D (1D for a 1D array), DEPTH the layers, ARRAY_PITCH one layer
         if (desc_.type == TextureType::k1DArray) d.dword[2] = (d.dword[2] & ~A6XX_TEX_CONST_2_TYPE__MASK) | A6XX_TEX_CONST_2_TYPE(A6XX_TEX_1D);
         d.dword[3] = A6XX_TEX_CONST_3_ARRAY_PITCH(uint32_t(sliceBytes()));
@@ -1327,6 +1394,9 @@ std::shared_ptr<Texture> Texture::swizzled(const std::shared_ptr<Texture>& textu
 }
 
 a6xx::TexConst Texture::storageDescriptor() const {
+    if (desc_.type == TextureType::kTextureBuffer) {
+        return textureBuffer(gpuAddress(), desc_.width, info_->fmt6, info_->bytesPerPixel, info_->swap, info_->hasAlpha, info_->srgb);
+    }
     a6xx::TexConst d = image2d(gpuAddress(), desc_.width, desc_.height, uint32_t(pitch_), info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb);
     if (desc_.type == TextureType::k2DArray || desc_.type == TextureType::k3D || desc_.type == TextureType::kCube) {
         // fdl6_view_init's storage view (fd6_view.c:172-182, 390-395): ir3 addresses every layered image as 3D (stib.3d,
@@ -1361,6 +1431,8 @@ bool Texture::isShaped(const KernelTexture& t) const {
     case TextureType::k2DMultisample: return t.dim == kTexDimMS && !t.isArray;
     case TextureType::k1DArray: return t.dim == kTexDim1D && t.isArray;
     case TextureType::kCubeArray: return t.dim == kTexDimCube && t.isArray;
+    case TextureType::k2DMultisampleArray: return t.dim == kTexDimMS && t.isArray;
+    case TextureType::kTextureBuffer: return t.dim == kTexDimBuf && !t.isArray;
     }
     return false;
 }
@@ -1739,8 +1811,26 @@ std::shared_ptr<Texture> Texture::overBuffer(std::shared_ptr<Buffer> buffer, uin
         refuse(why, "a texture over a buffer of pixel format " + n(uint32_t(desc.format)) + ": one of the colour formats served (texture.hpp: PixelFormat) is what a buffer takes");
         return nullptr;
     }
+    if (desc.type == TextureType::kTextureBuffer) {
+        if (desc.mipLevels != 1 || desc.height != 1 || desc.width == 0 || desc.width > (1u << 27) ||
+            (desc.usage & ~(kTextureUsageRead | kTextureUsageWrite)) != 0 || (info->sampledOnly && desc.usage != kTextureUsageRead)) {
+            refuse(why, "a texture buffer over a buffer: 1D, 1 to " + n(1u << 27) + " elements, 1 level, shader read/write");
+            return nullptr;
+        }
+        uint64_t bytes = 0, end = 0;
+        const bool wraps = __builtin_mul_overflow(uint64_t(desc.width), uint64_t(info->bytesPerPixel), &bytes) ||
+                           __builtin_add_overflow(offset, bytes, &end);
+        if (offset % info->bytesPerPixel != 0 || wraps || end > buffer->length() || (bytesPerRow != 0 && bytesPerRow < bytes)) {
+            refuse(why, "a texture buffer of " + n(desc.width) + " elements at offset " + n(offset) + " of a " + n(buffer->length()) + "-byte buffer");
+            return nullptr;
+        }
+        const uint64_t pitch = bytesPerRow != 0 ? bytesPerRow : ((bytes + 63) / 64 * 64);
+        Texture* t = new Texture(std::move(buffer), desc, info, pitch, offset, 0);
+        t->overBuffer_ = true;
+        return adopt(t);
+    }
     if ((desc.type != TextureType::k2D && desc.type != TextureType::k1D) || desc.mipLevels != 1 || (desc.type == TextureType::k1D && desc.height != 1)) {
-        refuse(why, "a texture over a buffer of type " + n(uint32_t(desc.type)) + " and " + n(desc.mipLevels) + " level(s): one level, 1D or 2D, is what a buffer takes");
+        refuse(why, "a texture over a buffer of type " + n(uint32_t(desc.type)) + " and " + n(desc.mipLevels) + " level(s): one level, 1D, 2D, or TextureBuffer is what a buffer takes");
         return nullptr;
     }
     if (desc.width == 0 || desc.width > 32767 || desc.height == 0 || desc.height > 32767 ||
@@ -1800,7 +1890,8 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
     }
     const Texture& p = *parent;
     const FormatInfo* info = formatInfo(format);
-    const bool layered = p.type() == TextureType::k2DArray || p.type() == TextureType::kCube || p.type() == TextureType::kCubeArray;
+    const bool layered = p.type() == TextureType::k2DArray || p.type() == TextureType::kCube || p.type() == TextureType::kCubeArray ||
+                         p.type() == TextureType::k2DMultisampleArray;
     const uint32_t parentSlices = layered ? p.depth() : 1;
     const std::string asked = "a view in pixel format " + n(uint32_t(format)) + ", type " + n(uint32_t(type)) + ", levels " + n(baseLevel) + "+" + n(levels) +
                               ", slices " + n(baseSlice) + "+" + n(slices) + " of a " + p.info().name + " texture of type " + n(uint32_t(p.type())) + " with " +
@@ -1842,6 +1933,14 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
             t->ycbcrLowerMode_ = p.ycbcrLowerMode_;
             t->p010Chroma_ = p.p010Chroma_;
             return inheritView(std::move(t));
+        }
+        // (GPU-53) Single-slice 2DMultisample view of a 2DMultisampleArray
+        if (p.type() == TextureType::k2DMultisampleArray && type == TextureType::k2DMultisample && levels == 1 && slices == 1 &&
+            format == p.format()) {
+            TextureDesc d = p.desc_;
+            d.type = TextureType::k2DMultisample;
+            d.depth = 1;
+            return inheritView(adopt(new Texture(p.buffer_, d, info, p.pitch_, p.offset_ + uint64_t(baseSlice) * p.sliceBytes(), p.pitchAlign_)));
         }
         // ...or the whole of a single-plane surface's texture in another colour format of as many bytes a pixel, its
         // rows as they are (mediaserverd's MPS reads an RGBA8 surface's texture as R32Uint so)

@@ -67,6 +67,8 @@ class DeviceStatus:
     mode: str = "none"  # "none" | "android" | "twrp" | "fastboot"
     serial: str = ""
     product: str = ""
+    target_device: str = PIXEL_CODENAME
+    matches_device: bool = False
     is_redfin: bool = False
     unlocked: bool | None = None
     slot: str = ""
@@ -81,6 +83,8 @@ class DeviceStatus:
             "mode": self.mode,
             "serial": self.serial,
             "product": self.product,
+            "target_device": self.target_device,
+            "matches_device": self.matches_device,
             "is_redfin": self.is_redfin,
             "unlocked": self.unlocked,
             "slot": self.slot,
@@ -91,12 +95,13 @@ class DeviceStatus:
         }
 
 
-def probe_device(runner: RunnerFn = _default_runner) -> DeviceStatus:
+def probe_device(runner: RunnerFn = _default_runner, expected_device: str | None = None) -> DeviceStatus:
     """Inspect connected USB devices over adb and fastboot (strictly read-only).
 
     In WSL the phone is visible to the Windows tools, or to the Linux ones once usbipd has attached it, and both sets can
     be installed: ask the Linux tools first, then the Windows ones.
     """
+    want = (expected_device or PIXEL_CODENAME).strip()
     found: DeviceStatus | None = None
     asked: set[tuple[str | None, str | None]] = set()
     for adb_names, fb_names in ((("adb", "adb.exe"), ("fastboot", "fastboot.exe")), (("adb.exe",), ("fastboot.exe",))):
@@ -104,7 +109,7 @@ def probe_device(runner: RunnerFn = _default_runner) -> DeviceStatus:
         if tools in asked or (asked and tools == (None, None)):
             continue
         asked.add(tools)
-        st = _probe_with(*tools, runner)
+        st = _probe_with(*tools, runner, expected_device=want)
         if st.connected:
             return st
         found = found or st
@@ -112,9 +117,15 @@ def probe_device(runner: RunnerFn = _default_runner) -> DeviceStatus:
     return found
 
 
-def _probe_with(adb: str | None, fb: str | None, runner: RunnerFn) -> DeviceStatus:
+def _probe_with(
+    adb: str | None,
+    fb: str | None,
+    runner: RunnerFn,
+    expected_device: str = PIXEL_CODENAME,
+) -> DeviceStatus:
     """What one adb and one fastboot see."""
-    st = DeviceStatus(adb_path=adb, fastboot_path=fb)
+    want = expected_device or PIXEL_CODENAME
+    st = DeviceStatus(adb_path=adb, fastboot_path=fb, target_device=want)
 
     # 1. Check ADB (Android or TWRP recovery)
     if adb:
@@ -146,6 +157,7 @@ def _probe_with(adb: str | None, fb: str | None, runner: RunnerFn) -> DeviceStat
                     lines = [ln.strip() for ln in pr.stdout.decode(errors="replace").splitlines()]
                     dev = next((x for x in lines[:2] if x), "")
                     st.product = dev
+                    st.matches_device = dev == want
                     st.is_redfin = dev == PIXEL_CODENAME
                     if len(lines) >= 3 and lines[2] in ("_a", "_b"):
                         st.slot = lines[2]
@@ -168,9 +180,9 @@ def _probe_with(adb: str | None, fb: str | None, runner: RunnerFn) -> DeviceStat
                             if len(ps) == 2 and ps[1].isdigit():
                                 st.partitions[ps[0]] = int(ps[1])
                     st.note = (
-                        f"Pixel 5 connected in {'TWRP recovery' if st.mode == 'twrp' else 'Android ADB'}"
-                        if st.is_redfin
-                        else f"Connected device '{st.product or 'unknown'}' is NOT a Pixel 5 (redfin)"
+                        f"Device '{want}' connected in {'TWRP recovery' if st.mode == 'twrp' else 'Android ADB'}"
+                        if st.matches_device
+                        else f"Connected device '{st.product or 'unknown'}' does not match target '{want}'"
                     )
                     return st
         except Exception as e:
@@ -196,22 +208,23 @@ def _probe_with(adb: str | None, fb: str | None, runner: RunnerFn) -> DeviceStat
                             val = m.group(1).strip()
                             if var == "product":
                                 st.product = val
+                                st.matches_device = val == want
                                 st.is_redfin = val == PIXEL_CODENAME
                             elif var == "unlocked":
                                 st.unlocked = val.lower() == "yes"
                             elif var == "current-slot":
                                 st.slot = f"_{val.lstrip('_')}" if val else ""
                         st.note = (
-                            f"Pixel 5 in Fastboot (slot {st.slot or '?'}, unlocked={'yes' if st.unlocked else 'NO'})"
-                            if st.is_redfin
-                            else f"Fastboot device '{st.product or 'unknown'}' is NOT a Pixel 5 (redfin)"
+                            f"Device '{want}' in Fastboot (slot {st.slot or '?'}, unlocked={'yes' if st.unlocked else 'NO'})"
+                            if st.matches_device
+                            else f"Fastboot device '{st.product or 'unknown'}' does not match target '{want}'"
                         )
                         return st
         except Exception as e:
             st.note = f"fastboot probe error: {e}"
 
     if not st.note:
-        st.note = "No Pixel 5 detected over USB (connect in Android USB Debugging, TWRP, or Fastboot)."
+        st.note = f"No '{want}' device detected over USB (connect in Android USB Debugging, TWRP, or Fastboot)."
     return st
 
 
@@ -220,8 +233,9 @@ def boot_twrp_ram(
     log: LogFn = print,
     dry_run: bool = False,
     runner: RunnerFn = _default_runner,
+    expected_device: str | None = None,
 ) -> None:
-    """RAM-boot TWRP over fastboot (never writes flash). Requires Pixel 5 in Fastboot."""
+    """RAM-boot TWRP over fastboot (never writes flash). Requires target device in Fastboot."""
     if not twrp_img.is_file():
         raise InstallerError(f"TWRP image not found: {twrp_img}")
     if twrp_img.read_bytes()[:8] != b"ANDROID!":
@@ -231,14 +245,15 @@ def boot_twrp_ram(
     if not fb:
         raise InstallerError("Missing 'fastboot' binary on PATH.")
 
+    want = expected_device or PIXEL_CODENAME
     if not dry_run:
-        st = probe_device(runner=runner)
+        st = probe_device(runner=runner, expected_device=want)
         if not st.connected or st.mode != "fastboot":
             raise InstallerError(f"Phone must be in Fastboot mode to RAM-boot TWRP (current mode: {st.mode}).")
-        if not st.is_redfin:
-            raise InstallerError(f"Refusing to boot TWRP on non-Pixel-5 device: '{st.product}'.")
+        if not st.matches_device:
+            raise InstallerError(f"Refusing to boot TWRP on mismatched device '{st.product}' (expected '{want}').")
         if st.unlocked is False:
-            raise InstallerError("Pixel 5 bootloader is LOCKED. Unlock the bootloader before booting TWRP.")
+            raise InstallerError(f"Bootloader on '{want}' is LOCKED. Unlock the bootloader before booting TWRP.")
 
     cmd = [fb, "boot", _winpath_if_exe(fb, twrp_img)]
     log(f"RAM-booting TWRP: {' '.join(cmd)}")
@@ -256,12 +271,13 @@ def pull_from_device(
     log: LogFn = print,
     dry_run: bool = False,
     runner: RunnerFn = _default_runner,
+    expected_device: str | None = None,
 ) -> dict[str, Any]:
-    """Read-only pull of Pixel 5 firmware + per-device calibration/EFS over ADB (Android or TWRP).
+    """Read-only pull of target device firmware + per-device calibration/EFS over ADB (Android or TWRP).
 
     Populates dest_dir with:
-      fw/ (ADSP, GPU, BT, ICP, CS35L41, modem/, ipa/, venus/, mbn/, rmtfs/)
-      gpufw/ (Adreno 620 boot ADT firmware)
+      fw/ (ADSP, GPU, BT, ICP, speaker, modem/, ipa/, venus/, mbn/, rmtfs/)
+      gpufw/ (Adreno boot ADT firmware)
       fpc/ta/ (fpctzappfingerprint.*)
       hexagon/ (vendor/etc/sensors, vendor/etc/acdbdata, usr/lib/qcom/adsp, persist/sensors, sys/devices/soc0)
       tz/persist/data/ (QSEE persist data)
@@ -270,19 +286,20 @@ def pull_from_device(
     if not adb:
         raise InstallerError("Missing 'adb' binary on PATH.")
 
-    st = probe_device(runner=runner)
+    want = expected_device or PIXEL_CODENAME
+    st = probe_device(runner=runner, expected_device=want)
     if not dry_run:
         if not st.connected or st.mode not in ("android", "twrp"):
             raise InstallerError(
-                f"Pixel 5 must be connected in Android (ADB) or TWRP recovery to pull files (current: {st.mode})."
+                f"Device '{want}' must be connected in Android (ADB) or TWRP recovery to pull files (current: {st.mode})."
             )
-        if not st.is_redfin:
-            raise InstallerError(f"Refusing to pull from non-Pixel-5 device '{st.product}'.")
+        if not st.matches_device:
+            raise InstallerError(f"Refusing to pull from mismatched device '{st.product}' (expected '{want}').")
 
     dest_dir = Path(dest_dir)
     if dry_run:
-        log(f"[dry-run] Would pull Pixel 5 firmware + calibration (mode={st.mode or 'twrp'}) into {dest_dir}")
-        return {"dest_dir": str(dest_dir), "mode": st.mode or "dry-run", "dry_run": True, "pulled_groups": []}
+        log(f"[dry-run] Would pull '{want}' firmware + calibration (mode={st.mode or 'twrp'}) into {dest_dir}")
+        return {"dest_dir": str(dest_dir), "device": want, "mode": st.mode or "dry-run", "dry_run": True, "pulled_groups": []}
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     serial_args = ["-s", st.serial] if st.serial else []
@@ -499,22 +516,24 @@ def flash_device(
     dry_run: bool = False,
     log: LogFn = print,
     runner: RunnerFn = _default_runner,
+    expected_device: str | None = None,
 ) -> dict[str, Any]:
-    """Flash or test-boot NamiOS outputs onto a connected Pixel 5 (redfin).
+    """Flash or test-boot NamiOS outputs onto a connected target device.
 
     Modes:
       - 'ram-boot'      : Safe RAM-only test boot (`fastboot boot boot.img`). Writes NOTHING to flash.
       - 'push-twrp-zip' : Pushes the TWRP flashable ZIP to /sdcard/Download/ (or /tmp/) in TWRP.
       - 'flash-full'    : Direct USB install (streams rootfs to userdata/ios27 + flashes active boot slot).
-                          Requires confirmed=True and verified unlocked redfin!
+                          Requires confirmed=True and verified unlocked target device!
     """
     if mode not in ("ram-boot", "push-twrp-zip", "flash-full"):
         raise InstallerError(f"Unknown flash mode '{mode}' (expected ram-boot, push-twrp-zip, or flash-full).")
     validate_write_partition(partition_name)
 
+    want = expected_device or PIXEL_CODENAME
     adb = find_executable(("adb", "adb.exe"))
     fb = find_executable(("fastboot", "fastboot.exe"))
-    st = probe_device(runner=runner)
+    st = probe_device(runner=runner, expected_device=want)
 
     if mode == "ram-boot":
         if not boot_img or not boot_img.is_file():
@@ -523,18 +542,18 @@ def flash_device(
             raise InstallerError("Missing 'fastboot' binary on PATH.")
         if not dry_run:
             if not st.connected or st.mode != "fastboot":
-                raise InstallerError(f"Connect Pixel 5 in Fastboot mode for RAM boot (current: {st.mode}).")
-            if not st.is_redfin:
-                raise InstallerError(f"Refusing to boot on non-Pixel-5 device '{st.product}'.")
+                raise InstallerError(f"Connect '{want}' in Fastboot mode for RAM boot (current: {st.mode}).")
+            if not st.matches_device:
+                raise InstallerError(f"Refusing to boot on mismatched device '{st.product}' (expected '{want}').")
             if st.unlocked is False:
-                raise InstallerError("Pixel 5 bootloader is LOCKED.")
+                raise InstallerError(f"Bootloader on '{want}' is LOCKED.")
         cmd = [fb, "boot", _winpath_if_exe(fb, boot_img)]
         log(f"{'[dry-run] ' if dry_run else ''}RAM-booting (no flash writes): {' '.join(cmd)}")
         if not dry_run:
             r = runner(cmd, 120)
             if r.returncode != 0:
                 raise InstallerError(f"fastboot boot failed: {(r.stderr + r.stdout).decode(errors='replace')}")
-        return {"mode": mode, "dry_run": dry_run, "boot_img": str(boot_img), "commands": [cmd]}
+        return {"mode": mode, "device": want, "dry_run": dry_run, "boot_img": str(boot_img), "commands": [cmd]}
 
     if mode == "push-twrp-zip":
         if not twrp_zip or not twrp_zip.is_file():
@@ -543,9 +562,9 @@ def flash_device(
             raise InstallerError("Missing 'adb' binary on PATH.")
         if not dry_run:
             if not st.connected or st.mode not in ("twrp", "android"):
-                raise InstallerError(f"Connect Pixel 5 in TWRP or Android ADB to push ZIP (current: {st.mode}).")
-            if not st.is_redfin:
-                raise InstallerError(f"Refusing to push to non-Pixel-5 device '{st.product}'.")
+                raise InstallerError(f"Connect '{want}' in TWRP or Android ADB to push ZIP (current: {st.mode}).")
+            if not st.matches_device:
+                raise InstallerError(f"Refusing to push to mismatched device '{st.product}' (expected '{want}').")
         remote = f"/tmp/{twrp_zip.name}" if st.mode == "twrp" else f"/sdcard/Download/{twrp_zip.name}"
         cmd = [adb, "push", _winpath_if_exe(adb, twrp_zip), remote]
         log(f"{'[dry-run] ' if dry_run else ''}Pushing TWRP ZIP to {remote}...")
@@ -554,7 +573,7 @@ def flash_device(
             if r.returncode != 0:
                 raise InstallerError(f"adb push failed: {(r.stderr + r.stdout).decode(errors='replace')}")
         log(f"ZIP pushed to {remote}. In TWRP tap Install -> select {remote} -> Swipe to flash!")
-        return {"mode": mode, "dry_run": dry_run, "remote_path": remote, "commands": [cmd]}
+        return {"mode": mode, "device": want, "dry_run": dry_run, "remote_path": remote, "commands": [cmd]}
 
     # mode == "flash-full"
     if not confirmed and not dry_run:
@@ -572,19 +591,26 @@ def flash_device(
             raise InstallerError("Missing 'fastboot' binary on PATH.")
         if not dry_run:
             if not st.connected or st.mode != "fastboot":
-                raise InstallerError(f"Connect Pixel 5 in Fastboot mode (current: {st.mode}).")
-            if not st.is_redfin:
-                raise InstallerError(f"Refusing to flash non-Pixel-5 device '{st.product}'.")
+                raise InstallerError(f"Connect '{want}' in Fastboot mode (current: {st.mode}).")
+            if not st.matches_device:
+                raise InstallerError(f"Refusing to flash mismatched device '{st.product}' (expected '{want}').")
             if st.unlocked is False:
-                raise InstallerError("Pixel 5 bootloader is LOCKED.")
+                raise InstallerError(f"Bootloader on '{want}' is LOCKED.")
         validate_write_partition(partition_name)
-        boot_part = f"boot{st.slot}" if st.slot in ("_a", "_b") else "boot"
+        slot_letter = st.slot.lstrip("_") if st.slot in ("_a", "_b") else ""
+        boot_part = f"boot_{slot_letter}" if slot_letter else "boot"
         validate_write_partition(boot_part)
 
-        c1 = [fb, "flash", partition_name, _winpath_if_exe(fb, sparse_img)]
-        c2 = [fb, "flash", boot_part, _winpath_if_exe(fb, boot_img)]
-        c3 = [fb, "reboot"]
-        for c in (c1, c2, c3):
+        cmds: list[list[str]] = [
+            [fb, "flash", partition_name, _winpath_if_exe(fb, sparse_img)],
+            [fb, "flash", boot_part, _winpath_if_exe(fb, boot_img)],
+        ]
+        if slot_letter:
+            # KRN-22: reset slot retry tries back to full on the flashed slot
+            # (clears unbootable/stale mark so a new install starts with all tries).
+            cmds.append([fb, f"--set-active={slot_letter}"])
+        cmds.append([fb, "reboot"])
+        for c in cmds:
             commands_executed.append(c)
             log(f"{'[dry-run] ' if dry_run else ''}Running: {' '.join(c)}")
             if not dry_run:
@@ -593,9 +619,11 @@ def flash_device(
                     raise InstallerError(f"Command failed ({' '.join(c)}): {(r.stderr + r.stdout).decode(errors='replace')}")
         return {
             "mode": mode,
+            "device": want,
             "method": "fastboot-sparse",
             "partition": partition_name,
             "boot_partition": boot_part,
+            "slot_reset": slot_letter or None,
             "dry_run": dry_run,
             "commands": commands_executed,
         }
@@ -618,10 +646,10 @@ def flash_device(
     if not dry_run:
         if not st.connected or st.mode != "twrp":
             raise InstallerError(
-                f"Connect Pixel 5 in TWRP recovery for direct rootfs streaming (or in Fastboot with a .simg image). Current: {st.mode}."
+                f"Connect '{want}' in TWRP recovery for direct rootfs streaming (or in Fastboot with a .simg image). Current: {st.mode}."
             )
-        if not st.is_redfin:
-            raise InstallerError(f"Refusing to flash non-Pixel-5 device '{st.product}'.")
+        if not st.matches_device:
+            raise InstallerError(f"Refusing to flash mismatched device '{st.product}' (expected '{want}').")
         part_sz = st.partitions.get(partition_name, 0)
         if part_sz and want_sz and part_sz < want_sz:
             raise InstallerError(
@@ -743,6 +771,23 @@ def flash_device(
     if fr.returncode != 0:
         raise InstallerError(f"Failed flashing boot.img to {boot_part}: {fr.stderr.decode(errors='replace')}")
 
+    # KRN-22 Option A: reset slot tries & clear slot-successful via TWRP bootctl HAL if available
+    slot_num = 1 if slot == "_b" else 0
+    bc = runner(
+        [
+            adb,
+            *serial_args,
+            "shell",
+            f"if command -v bootctl >/dev/null 2>&1; then bootctl set-active-boot-slot {slot_num} && echo BOOTCTL_OK; fi",
+        ],
+        30,
+    )
+    bootctl_reset = bc.returncode == 0 and b"BOOTCTL_OK" in bc.stdout
+    if bootctl_reset:
+        log(f"Reset active slot {slot} (slot {slot_num}) tries via TWRP bootctl.")
+    else:
+        log(f"Note: TWRP bootctl slot reset unavailable or skipped for slot {slot}.")
+
     log("Flashing complete! Rebooting Pixel 5 into iOS 27.3...")
     runner([adb, *serial_args, "reboot"], 30)
     return {
@@ -750,6 +795,7 @@ def flash_device(
         "method": "twrp-stream",
         "partition": partition_name,
         "boot_partition": boot_part,
+        "slot_reset": slot.lstrip("_") if bootctl_reset else None,
         "written_slices": written_slices,
         "total_slices": total_slices,
         "boot_sha256": boot_sha,
