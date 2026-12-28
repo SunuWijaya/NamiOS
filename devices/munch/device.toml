@@ -26,7 +26,9 @@ cpus = 8
 amp = true
 amp_first_p = 4
 cpu_clusters = ["E", "E", "E", "E", "M", "M", "M", "P"]
-vtimer_intid = 19
+# Live munch /timer: secure physical/virtual timer PPIs are 0x0b/0x0d (and 0x0c/0x0e);
+# the virtual timer PPI 11 maps to GIC INTID 27 (redfin uses 19).
+vtimer_intid = 27
 ipi_sgi = 1
 
 # Live /memory banks (MUNCH-00): bank 0 0x80000000 + 0x3bb00000, bank 1 0xc0000000 + 0x1c0000000,
