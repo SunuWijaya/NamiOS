@@ -1,0 +1,36 @@
+# Experimental drop-in `.kext` selection manifest for Xiaomi POCO F4 / Redmi K40S
+# (munch, SM8250 / kona, Snapdragon 870, Adreno 650).
+# STATUS: experimental / unverified on hardware.
+# Kext definitions live in the central `kexts/` registry (SYS-38).
+# Selects shared Qualcomm Snapdragon IP kexts plus the generic PMIC kext, omitting:
+#   - QcomWCN399x: munch uses QCA6390 Wi-Fi/BT rather than WCN399x.
+#   - NamiPanelS6E3HC2: munch uses an L11R 1080x2400 120 Hz panel (uses bootloader splash /
+#     FDT simple-fb until a dedicated panel kext is added).
+#   - NamiTouchSecTS: munch uses a FocalTech FT3658U touchscreen rather than Samsung SecTS.
+#   - NamiAmpCS35L41: no CS35L41 speaker amp on munch.
+#   - NamiHapticDRV2624: munch uses AW86927 haptics rather than DRV2624.
+#   - NamiRT5514: Pixel 5-specific mic DSP codec.
+#   - NamiNFCST54J: munch uses a different NFC controller.
+#   - NamiFPC: munch's Goodix fingerprint sensor is not supported as Touch ID.
+[pack]
+device = "munch"
+soc = "sm8250"
+kpi_abi_version = 1
+status = "experimental"
+
+kexts = [
+  # Generic OSS platform kexts (2)
+  "NamiCoreCrypto",
+  "NamiAMFI",
+
+  # Qualcomm SM8250 IP subsystem kexts (6)
+  "QcomSoC",
+  "QcomAdrenoA6xx",
+  "QcomDisplayMDSS",
+  "QcomAudioADSP",
+  "QcomModemIPA",
+  "QcomCameraVenus",
+
+  # Shared Qualcomm PMIC kext (1)
+  "NamiPMICQcom",
+]

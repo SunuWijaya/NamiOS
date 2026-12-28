@@ -787,7 +787,7 @@ def test_multi_device_starter_packs_and_twrp_guard(tmp_path: Path):
     from installer.twrp import build_twrp_zip
 
     profs = list_device_profiles()
-    for name in ("redfin", "bramble", "barbet", "sunfish", "flame"):
+    for name in ("redfin", "bramble", "barbet", "sunfish", "flame", "munch"):
         assert name in profs
         p = load_device_profile(name)
         assert p.codename == name
@@ -807,6 +807,48 @@ def test_multi_device_starter_packs_and_twrp_guard(tmp_path: Path):
         assert "Google Pixel 4a (sunfish)" in ub
         assert '"$DEV_PROP" != "sunfish"' in ub
         assert "redfin" not in ub
+
+
+def test_munch_pack_fields_and_kext_selection(tmp_path: Path):
+    import subprocess
+    import sys
+    import tomllib
+    from installer.catalog import load_device_profile
+
+    p = load_device_profile("munch")
+    assert (p.codename, p.vendor, p.soc, p.soc_codename) == ("munch", "Xiaomi", "sm8250", "kona")
+    assert (p.gpu, p.gpu_chip_id) == ("Adreno 650", 0x06050002)
+    assert (p.status, p.fdt_first) == ("experimental", True)
+    raw = tomllib.loads((REPO_ROOT / "devices/munch/device.toml").read_text(encoding="utf-8"))
+    assert raw["boot"]["header_version"] == "1"
+    assert raw["boot"]["avb_footer"] is False
+    assert raw["boot"]["base"] == "0x10000000"
+    assert raw["boot"]["pagesize"] == "2048"
+    assert raw["boot"]["kernel_offset"] == "0x00008000"
+    assert raw["boot"]["ramdisk_offset"] == "0x01000000"
+    assert raw["boot"]["tags_offset"] == "0x00000100"
+    assert raw["display"]["early_fb_pa"] == 0x9c000000
+    assert (raw["display"]["width"], raw["display"]["height"], raw["display"]["stride"]) == (1080, 2400, 4320)
+
+    ks = tomllib.loads((REPO_ROOT / "devices/munch/kexts.toml").read_text(encoding="utf-8"))
+    names = set(ks["pack"]["kexts"])
+    assert {"NamiCoreCrypto", "NamiAMFI", "QcomSoC", "QcomAdrenoA6xx", "QcomDisplayMDSS",
+            "QcomAudioADSP", "QcomModemIPA", "QcomCameraVenus", "NamiPMICQcom"} <= names
+    forbidden = {"QcomWCN399x", "NamiPanelS6E3HC2", "NamiTouchSecTS", "NamiAmpCS35L41",
+                 "NamiRT5514", "NamiHapticDRV2624", "NamiNFCST54J", "NamiFPC"}
+    assert not (names & forbidden)
+
+    adt = tmp_path / "munch.adt"
+    res = subprocess.run([sys.executable, "tools/mkadt.py", str(adt), "--device", "munch",
+                          "--highmem", "--dump"], cwd=REPO_ROOT, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr + res.stdout
+    # mkadt's CLI emits the base ADT (apply_nami_board runs separately in mkimage/installer),
+    # so verify the munch-specific framebuffer geometry from devices/munch/device.toml.
+    assert "reg = <0x9c000000 0x2300000>" in res.stdout
+    assert "height = 0x960" in res.stdout
+    sync = subprocess.run([sys.executable, "tools/build-device-kexts.py", "--all-devices",
+                           "--check-sync"], cwd=REPO_ROOT, capture_output=True, text=True)
+    assert sync.returncode == 0, sync.stderr + sync.stdout
 
 
 # ---- 10. SYS-29 drop-in kext pipeline tests ----

@@ -1,0 +1,141 @@
+# NamiOS Experimental Starter Device Pack: Xiaomi POCO F4 / Redmi K40S ("munch", Qualcomm SM8250-AC / kona)
+#
+# STATUS: experimental / unverified on hardware (host-only MUNCH-00 live facts).
+# Uses Qualcomm SM8250-AC (Snapdragon 870, Adreno 650 chip id 0x06050002, 8 GB RAM,
+# 6.67" 1080x2400 120 Hz L11R OLED, Android boot header v1; Touch ID is disabled because
+# munch uses a Goodix fingerprint sensor that NamiOS does not support yet. Live facts in
+# devices/munch/README.md were captured read-only from the phone's /sys/firmware/fdt,
+# /proc/cmdline and /dev/block by-name links.
+#
+# Before booting on a real munch:
+#   1. Run `./devices/munch/pull-soc.sh` over ADB to pull `/sys/firmware/fdt` and verify SoC resources.
+#   2. Pull proprietary firmware from your own munch factory image / `/vendor/firmware_mnt`.
+#   3. See `docs/porting-to-your-device.md` for full RAM-boot bring-up steps.
+
+[device]
+codename = "munch"
+model = "POCO F4 / Redmi K40S"
+vendor = "Xiaomi"
+status = "experimental"
+soc = "sm8250"
+soc_codename = "kona"
+soc_marketing = "Snapdragon 870"
+gpu = "Adreno 650"
+gpu_chip_id = 0x06050002
+cpus = 8
+amp = true
+amp_first_p = 4
+cpu_clusters = ["E", "E", "E", "E", "M", "M", "M", "P"]
+vtimer_intid = 19
+ipi_sgi = 1
+
+# Live /memory banks (MUNCH-00): bank 0 0x80000000 + 0x3bb00000, bank 1 0xc0000000 + 0x1c0000000,
+# RAM top 0x280000000. XNU uses the contiguous high range above 4 GiB, leaving the top 20 MiB
+# (XNU end 0x27ec00000; pram +4 MiB, mirror +6 MiB, mailbox +12 MiB, top guard +16..+20 MiB)
+# for panic-log/ramlog carve-outs, matching shim/ramlog.c and tools/mkadt.py.
+[memory]
+high_phys_base = 0x100000000
+high_mem_size = 0x17ec00000
+panic_log_pa = 0x27f000000
+splash_fb_size = 0x2300000
+
+# Live panel: qcom,mdss_dsi_l11r_38_08_0a_dsc_cmd (1080x2400, stride 4320, 60/120 Hz);
+# bootloader splash / early framebuffer is cont_splash_region at 0x9c000000 size 0x2300000.
+[display]
+panel = "l11r_38_08_0a"
+early_fb_pa = 0x9c000000
+early_fb_size = 0x2300000
+width = 1080
+height = 2400
+stride = 4320
+refresh_hz = 120
+max_nits = 500
+gamut = "P3"
+
+[ios]
+profile = "d421ap"
+version = "27.3"
+build = "24C69"
+product_main = "iPhone12,3"
+device_class_main = "d421ap"
+target_type = "D421"
+soc_generation = "H12"
+chip_id = 0x8030
+board_id = 0x06
+baseband_chipset = "mav17"
+exclaves = false
+product_touchid = "iPhone14,6"
+device_class_touchid = "d49ap"
+
+[features]
+camera_rear = true
+camera_front = true
+flash = true
+haptics = true
+touchid = false
+mesa_type = 0
+backlight_node = true
+
+# munch boot image: Android boot header v1, 2048-byte pages, base 0x10000000, gzip kernel,
+# no AVB footer. partition_size is the live boot_a/b size (192 MiB = 0x0c000000).
+[boot]
+fish = "default"
+partition_size = 201326592  # 0x0c000000 (192 MiB, live boot_a/b partition size)
+header_version = "1"
+os_version = "13.0.0"
+os_patch_level = "2023-08"
+header_cmdline = "console=null"
+avb_footer = false
+base = "0x10000000"
+pagesize = "2048"
+kernel_offset = "0x00008000"
+ramdisk_offset = "0x01000000"
+tags_offset = "0x00000100"
+kernel_compression = "gzip"
+avb_salt = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+minimal_cmdline = [
+    "debug=12",
+    "serial=1",
+    "cpus=8",
+    "keepsyms=1",
+    "rd=namiroot0",
+]
+touchid_cmdline = []
+
+[boot.defaults]
+ufsrw = "1"
+rootrw = "1"
+unentitled_ios_sim_launch = "1"
+ignition_level = "1"
+launchd_unsecure_cache = "1"
+wdt = "-1"
+sweetusb = "2"
+sweetufs = "15"
+tb24 = "1"
+sweetfb_noconsole = "1"
+
+[adt]
+soc_generation = "H12"
+exclaves = 0
+flash = 1
+osenvironment = 32
+mesa = 0
+baseband = "mav17"
+
+[firmware]
+factory_hint = ""
+gpu_boot_files = [
+    "a650_gmu.bin",
+    "a650_sqe.fw",
+    "a650_zap.mdt",
+    "a650_zap.b02",
+]
+wlan_board_data = "bd_l11rgl.elf"
+modem_rfc = ""
+
+# FDT-first: live FDT from ABL resolves SoC addrs/IRQs/SMMU streams at boot (SYS-13).
+# MUNCH-00 verified the live DT; populate [soc.addrs]/[soc.irqs]/[soc.streams] only after
+# `python3 tools/soc-args.py <dtb> --check` passes against the pack.
+[soc]
+fdt_first = true
+board_only_addrs = []
