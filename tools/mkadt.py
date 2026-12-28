@@ -1306,6 +1306,18 @@ if __name__ == '__main__':
         device=dev_name,
         qemu_cpus=qemu_cpus,
     )
+    if dev_name is not None:
+        data = load_device_toml(codename=dev_name)
+        soc = data.get('soc') or {}
+        fdt_only = bool(soc.get('fdt_first'))
+        board_only_addrs = soc.get('board_only_addrs') or ()
+        apply_nami_board(root, codename=dev_name, device_data=data, fdt_only=fdt_only)
+        validate_nami_board_node(
+            root,
+            load_required_board_keys(),
+            fdt_only=fdt_only,
+            board_only_addrs=board_only_addrs,
+        )
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:

@@ -138,4 +138,11 @@ modem_rfc = ""
 # `python3 tools/soc-args.py <dtb> --check` passes against the pack.
 [soc]
 fdt_first = true
-board_only_addrs = []
+board_only_addrs = ["mdss_carve", "dsi_pkt_mem"]
+
+# Board-only display carve-outs inside cont_splash_region (0x9c000000 + 0x2300000),
+# mirroring redfin's carve offsets past the boot scanout area. These cannot be
+# discovered from the live FDT, so they stay in the ADT even in fdt-only mode.
+[soc.addrs]
+mdss_carve = 0x9d400000
+dsi_pkt_mem = 0x9e200000
