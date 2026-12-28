@@ -346,6 +346,7 @@ def test_run_build_validates_dtb_and_lz4_before_input_scan(tmp_path: Path, monke
             input_dir=tmp_path / "inputs",
             output_dir=tmp_path / "out",
             work_dir=tmp_path / "work",
+            device="munch",
             dtb_path=dtb_path,
         )
 
@@ -409,8 +410,8 @@ def test_v3_redfin_argv_unchanged(tmp_path: Path, monkeypatch):
     )
 
     adt_cmd = _find_cmd(calls, "mkadt.py")
-    # Redfin's v3 path keeps the legacy (non-declarative) mkadt invocation and flags.
-    assert "--device" not in adt_cmd
+    # Redfin's v3 path is declarative now: device pack drives ADT and GPU firmware.
+    assert _flag_value(adt_cmd, "--device") == "redfin"
     assert "--no-mesa" not in adt_cmd
     assert "--mesa" not in adt_cmd
     assert _flag_value(adt_cmd, "--pixel5-buttons") == str(redfin.adt_config["buttons"])
@@ -420,7 +421,7 @@ def test_v3_redfin_argv_unchanged(tmp_path: Path, monkeypatch):
     assert "munch" not in adt_cmd
 
     mp_cmd = _find_cmd(calls, "mkpayload.py")
-    assert "--device" not in mp_cmd
+    assert _flag_value(mp_cmd, "--device") == "redfin"
     assert _flag_value(mp_cmd, "--cmdline") == cmdline
     assert _flag_value(mp_cmd, "--gpufw") == str(gpufw)
 
@@ -445,7 +446,7 @@ def test_v3_redfin_argv_unchanged(tmp_path: Path, monkeypatch):
     assert "munch" not in avb_cmd
     assert boot_out.read_bytes()[:8] == b"ANDROID!"
 
-    # Prove the legacy redfin ADT/payload output: no declarative camera/mesa nodes,
+    # Redfin's declarative ADT/payload output: feature-driven ISP/mesa nodes,
     # backlight present, and Adreno 620 GPU firmware packed.
     unpack_dir = tmp_path / "redfin-unpack"
     subprocess.run(
@@ -470,8 +471,9 @@ def test_v3_redfin_argv_unchanged(tmp_path: Path, monkeypatch):
     adt_off, adt_size = struct.unpack_from("<2Q", pay, 0x20)
     root, _ = adt_mod.parse(pay[adt_off : adt_off + adt_size])
     arm_io = next(c for c in root.children if c.name == "arm-io")
-    assert "isp" not in {c.name for c in arm_io.children}
-    assert "mesa" not in {c.name for c in arm_io.children}
+    arm_io_kids = {c.name for c in arm_io.children}
+    assert "isp" in arm_io_kids
+    assert "mesa" in arm_io_kids
     assert any(c.name == "backlight" for c in root.children)
     chosen = next(c for c in root.children if c.name == "chosen")
     chosen_props = {k for k, _f, _v in chosen.props}

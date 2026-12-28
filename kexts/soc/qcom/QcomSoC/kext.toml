@@ -21,6 +21,7 @@ sources = [
   "xnu/src/bsd/dev/nami/qcom/nami_geniuart.c",
   "xnu/src/bsd/dev/nami/qcom/nami_qcom_fdt.c",
   "xnu/src/bsd/dev/nami/qcom/nami_ufs.c",
+  "xnu/src/bsd/dev/nami/qcom/nami_dsu.c",
   "xnu/src/bsd/dev/nami/qcom/nami_usb.c",
   "xnu/src/bsd/dev/nami/qcom/nami_qcom_cpufreq.c",
   "xnu/src/bsd/dev/nami/qcom/nami_thermal.c",

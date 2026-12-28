@@ -26,6 +26,7 @@
 #include <pexpert/arm64/nami_board.h>
 #include "nami_sysctl.h"
 #include "nami_blkdev.h"
+#include "nami_ufs.h"
 #include "nami_touchid.h"
 #include <kern/kalloc.h>
 #include <kern/locks.h>
@@ -2138,6 +2139,86 @@ ufs_sync_cache_locked(void)
 	return ufs_scsi(cdb, sizeof(cdb), 0, false);
 }
 
+static int ufs_blk_probe(void *ctx, struct nami_blkdev_info *info_out);
+
+/* Raw UFS helpers for in-kernel DSU: same lock/bounce, no root-partition guard. */
+int
+nami_ufs_raw_ensure(void)
+{
+	if (su.hw_ready) {
+		return 0;
+	}
+	struct nami_blkdev_info info;
+	return ufs_blk_probe(NULL, &info);
+}
+
+int
+nami_ufs_raw_read(uint64_t lba, uint32_t count, void *buf)
+{
+	if (!su.hw_ready || buf == NULL) {
+		return ENXIO;
+	}
+	if (count == 0 || count > BOUNCE_SIZE / UFS_BLOCK) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&sweet_ufs_lock);
+	int error = ufs_read_blocks_locked(lba, count);
+	if (error == 0) {
+		memcpy(buf, (const void *)(su.dma + DMA_BOUNCE), (size_t)count * UFS_BLOCK);
+	}
+	lck_mtx_unlock(&sweet_ufs_lock);
+	return error;
+}
+
+static int
+ufs_write_blocks_raw_locked(uint64_t lba, uint32_t count)
+{
+	if (!su.hw_ready || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
+	    lba > UINT32_MAX || count - 1u > UINT32_MAX - lba) {
+		return EINVAL;
+	}
+	uint8_t cdb[10] = {
+		0x2a, 0,
+		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+		0, (uint8_t)(count >> 8), (uint8_t)count, 0
+	};
+	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK, true);
+}
+
+int
+nami_ufs_raw_write(uint64_t lba, uint32_t count, const void *buf)
+{
+	if (!su.hw_ready || buf == NULL) {
+		return ENXIO;
+	}
+	if (count == 0 || count > BOUNCE_SIZE / UFS_BLOCK) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&sweet_ufs_lock);
+	memcpy((void *)(su.dma + DMA_BOUNCE), buf, (size_t)count * UFS_BLOCK);
+	int error = ufs_write_blocks_raw_locked(lba, count);
+	lck_mtx_unlock(&sweet_ufs_lock);
+	return error;
+}
+
+int
+nami_ufs_raw_flush(void)
+{
+	if (!su.hw_ready) {
+		return ENXIO;
+	}
+	lck_mtx_lock(&sweet_ufs_lock);
+	int error = ufs_sync_cache_locked();
+	lck_mtx_unlock(&sweet_ufs_lock);
+	return error;
+}
+
+uint32_t
+nami_ufs_raw_max_xfer(void)
+{
+	return BOUNCE_SIZE;
+}
+
 static int
 ufs_take_over_host(void)
 {
@@ -2184,6 +2265,15 @@ ufs_blk_probe(__unused void *ctx, struct nami_blkdev_info *info_out)
 	unsigned int size = 0;
 	int error;
 
+	if (su.hw_ready) {
+		/* A DSU probe (or an earlier attach) already brought the host up. */
+		info_out->block_size = UFS_BLOCK;
+		info_out->max_xfer_bytes = BOUNCE_SIZE;
+		info_out->total_blocks = 0;
+		info_out->flags = NAMI_BLKDEV_F_POLL_CRASH;
+		info_out->lun = su.lun;
+		return 0;
+	}
 	if ((SecureDTLookupEntry(NULL, "/nami-ufs", &node) != kSuccess &&
 	    SecureDTLookupEntry(NULL, "/sweet-ufs", &node) != kSuccess) ||
 	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
