@@ -15,8 +15,9 @@ kexts = [
   "NamiCoreCrypto",
   "NamiAMFI",
 
-  # Pure-data SoC hardware profile kext (1)
+  # Pure-data SoC hardware profile kexts (2)
   "QcomSM7250Profile",
+  "QcomSM8250Profile",
 
   # Qualcomm SM7250 IP subsystem kexts (7)
   "QcomSoC",
@@ -27,8 +28,9 @@ kexts = [
   "QcomModemIPA",
   "QcomCameraVenus",
 
-  # Pixel 5 board peripheral IC kexts (8)
+  # Panel and board peripheral IC kexts (9; NamiPanelL11R probes false on redfin)
   "NamiPanelS6E3HC2",
+  "NamiPanelL11R",
   "NamiTouchSecTS",
   "NamiAmpCS35L41",
   "NamiHapticDRV2624",

@@ -115,6 +115,14 @@ sweetusb = "2"
 sweetufs = "15"
 tb24 = "1"
 sweetfb_noconsole = "1"
+# Keep the warm bootloader panel state until AppleARMBacklight publishing is fixed on munch.
+sweetfb_hz = "60"
+sweetbl_dcs = "0"
+# Adreno 650 / NamiMetal bring-up (profile: QcomSM8250Profile).
+sweetgpu = "1"
+sweetmtl = "1"
+sweetgpufreq = "4"
+sweetfbflip = "1"
 
 [adt]
 soc_generation = "H12"
@@ -140,11 +148,17 @@ modem_rfc = ""
 # `python3 tools/soc-args.py <dtb> --check` passes against the pack.
 [soc]
 fdt_first = true
-board_only_addrs = ["mdss_carve", "dsi_pkt_mem"]
+board_only_addrs = ["mdss_carve", "dsi_pkt_mem", "kregistry", "rpmh_dict"]
 
-# Board-only display carve-outs inside cont_splash_region (0x9c000000 + 0x2300000),
-# mirroring redfin's carve offsets past the boot scanout area. These cannot be
-# discovered from the live FDT, so they stay in the ADT even in fdt-only mode.
+# Board-only addresses that cannot be discovered from the live FDT, so they stay in
+# the ADT even in fdt-only mode:
+#   - mdss_carve/dsi_pkt_mem: display carve-outs inside cont_splash_region
+#     (0x9c000000 + 0x2300000), mirroring redfin's offsets past the boot scanout area.
+#   - kregistry/rpmh_dict: absent from the munch FDT, but GPU init requires both.
+#     kregistry only carves a guard window out of the GPU pool and rpmh_dict is the
+#     command-db locator fallback, so point them at the reserved hyp/cmd-db regions.
 [soc.addrs]
 mdss_carve = 0x9d400000
 dsi_pkt_mem = 0x9e200000
+kregistry = 0x80000000
+rpmh_dict = 0x80860000

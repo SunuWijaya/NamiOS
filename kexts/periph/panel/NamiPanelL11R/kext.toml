@@ -1,0 +1,16 @@
+# NamiPanelL11R — Xiaomi L11R 38_08_0a 60/120 Hz OLED DSI panel drop-in kext.
+
+[kext]
+name = "NamiPanelL11R"
+version = "1.0.0"
+kpi_abi_version = 1
+category = "periph/panel"
+status = "experimental"
+verified_on = ["munch"]
+in_tree = true
+generic = false
+depends = []
+description = "Xiaomi L11R 38_08_0a 120 Hz OLED DSI panel driver for munch"
+sources = [
+  "xnu/src/bsd/dev/nami/periph/nami_panel_l11r.c",
+]

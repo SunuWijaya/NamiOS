@@ -1,0 +1,20 @@
+# QcomSM8250Profile — Pure-data hardware profile kext for Qualcomm SM8250 / SM8250-AC (munch).
+#
+# Registers Adreno 650 (gpu.a6xx) tables into core/nami_profile with zero
+# QcomSoC dependency. Experimental: the A650 tables start from the SM7250 data
+# profile and have not yet been verified on munch silicon.
+
+[kext]
+name = "QcomSM8250Profile"
+version = "1.0.0"
+kpi_abi_version = 1
+category = "data/qcom"
+status = "experimental"
+verified_on = []
+in_tree = true
+generic = false
+depends = []
+description = "Qualcomm SM8250 kona Adreno 650 data profile"
+sources = [
+  "xnu/src/bsd/dev/nami/qcom/nami_qcom_sm8250_profile.c",
+]

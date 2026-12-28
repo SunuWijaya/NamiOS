@@ -146,6 +146,7 @@ bsd/dev/nami/core/nami_camera.c		standard
 bsd/dev/nami/qcom/nami_qcom_scm.c		optional config_nami_drivers
 bsd/dev/nami/qcom/nami_qcom_platform.c		optional config_nami_drivers
 bsd/dev/nami/qcom/nami_qcom_sm7250_profile.c	optional config_nami_drivers
+bsd/dev/nami/qcom/nami_qcom_sm8250_profile.c	optional config_nami_drivers
 bsd/dev/nami/qcom/nami_usb.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_sample.c			standard
 bsd/dev/nami/qcom/nami_qcom_cpufreq.c			optional config_nami_drivers
@@ -165,6 +166,7 @@ bsd/dev/nami/core/nami_mem.c			standard
 bsd/dev/nami/qcom/nami_qcom_pmu.c			optional config_nami_drivers
 bsd/dev/nami/qcom/nami_fb_sysctl.c		optional config_nami_drivers
 bsd/dev/nami/periph/nami_panel_s6e3hc2.c	optional config_nami_drivers
+bsd/dev/nami/periph/nami_panel_l11r.c	optional config_nami_drivers
 bsd/dev/nami/periph/nami_sects.c			optional config_nami_drivers
 bsd/dev/nami/periph/nami_keys.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_vfs_compat.c		standard

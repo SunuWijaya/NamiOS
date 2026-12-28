@@ -4,8 +4,7 @@
 # Kext definitions live in the central `kexts/` registry (SYS-38).
 # Selects shared Qualcomm Snapdragon IP kexts plus the generic PMIC kext, omitting:
 #   - QcomWCN399x: munch uses QCA6390 Wi-Fi/BT rather than WCN399x.
-#   - NamiPanelS6E3HC2: munch uses an L11R 1080x2400 120 Hz panel (uses bootloader splash /
-#     FDT simple-fb until a dedicated panel kext is added).
+#   - NamiPanelS6E3HC2: munch uses an L11R 1080x2400 120 Hz panel, driven by NamiPanelL11R
 #   - NamiTouchSecTS: munch uses a FocalTech FT3658U touchscreen rather than Samsung SecTS.
 #   - NamiAmpCS35L41: no CS35L41 speaker amp on munch.
 #   - NamiHapticDRV2624: munch uses AW86927 haptics rather than DRV2624.
@@ -23,7 +22,8 @@ kexts = [
   "NamiCoreCrypto",
   "NamiAMFI",
 
-  # Qualcomm SM8250 IP subsystem kexts (6)
+  # Qualcomm SM8250 IP subsystem kexts (7)
+  "QcomSM8250Profile",
   "QcomSoC",
   "QcomAdrenoA6xx",
   "QcomDisplayMDSS",
@@ -33,4 +33,6 @@ kexts = [
 
   # Shared Qualcomm PMIC kext (1)
   "NamiPMICQcom",
+  # Peripheral panel kext (1)
+  "NamiPanelL11R",
 ]

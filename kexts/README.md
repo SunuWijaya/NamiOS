@@ -9,7 +9,7 @@ Kexts that other people build and host are listed in [community/](community/READ
 
 ## The kexts
 
-18 kexts are `verified` on the Pixel 5 (`redfin`) (17 logic drivers + `QcomSM7250Profile`). `NamiCoreCrypto`, `NamiAMFI` and `QcomSoC` have also run in QEMU. Two out-of-tree data-profile kexts (`QcomSM7150Profile`, `QcomSM8150Profile`) carry experimental sibling Snapdragon tables.
+18 kexts are `verified` on the Pixel 5 (`redfin`) (17 logic drivers + `QcomSM7250Profile`). `NamiCoreCrypto`, `NamiAMFI` and `QcomSoC` have also run in QEMU. `QcomSM8250Profile` (SM8250 Adreno 650) and `NamiPanelL11R` (Xiaomi L11R OLED) are experimental in-tree kexts for `munch`. Two out-of-tree data-profile kexts (`QcomSM7150Profile`, `QcomSM8150Profile`) carry experimental sibling Snapdragon tables.
 
 | Kext | What it drives | Needs |
 |---|---|---|
@@ -18,6 +18,7 @@ Kexts that other people build and host are listed in [community/](community/READ
 | `NamiAMFI` | Code-signing, sandbox and entitlement policies | – |
 | **`data/qcom/`: pure-data SoC hardware profiles (`core/nami_profile`)** | | |
 | `QcomSM7250Profile` | SM7250 Adreno 620 (`gpu.a6xx`) & PM8150/PM7250B/PM8150L (`pmic.qcom`) tables | – |
+| `QcomSM8250Profile` | SM8250 Adreno 650 (`gpu.a6xx`) tables (experimental, `munch`; unverified on silicon) | – |
 | `QcomSM7150Profile` | SM7150 Adreno 618 (`gpu.a6xx`) & PM6150/PM6150L (`pmic.qcom`) tables (`!in_tree`, experimental) | – |
 | `QcomSM8150Profile` | SM8150 Adreno 640 (`gpu.a6xx`) & PM8150/PM8150B/PM8150L (`pmic.qcom`) tables (`!in_tree`, experimental) | – |
 | **`soc/qcom/`: Qualcomm Snapdragon** | | |
@@ -30,6 +31,7 @@ Kexts that other people build and host are listed in [community/](community/READ
 | `QcomCameraVenus` | Camera and hardware video | `QcomSoC` |
 | **`periph/`: separate chips on the board** | | |
 | `NamiPanelS6E3HC2` | Samsung 90 Hz OLED panel | – |
+| `NamiPanelL11R` | Xiaomi L11R 60/120 Hz OLED panel (`munch`; experimental) | – |
 | `NamiTouchSecTS` | Samsung touchscreen | – |
 | `NamiAmpCS35L41` | Cirrus speaker amplifiers | – |
 | `NamiHapticDRV2624` | TI haptics driver | – |

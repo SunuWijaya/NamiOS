@@ -1,15 +1,19 @@
 # munch (POCO F4 / Redmi K40S) — NamiOS device pack
 
-**Status:** experimental, **not verified at driver level** (2026-12-28). MUNCH-00 live facts were captured
-read-only over rooted Android; MUNCH-01/02 added the device pack (`device.toml`, `kexts.toml`) and boot
-header v1 / gzip / appended-FDT packaging; MUNCH-03 RAM-booted a probe-only image (no XNU payload) built with
-the live FDT: `fastboot boot` was accepted and the phone returned to fastboot after ~83 s, consistent with the
-shim's first-probe path. This is **indirect timing evidence only** — the on-screen shim/FDT log was **not**
-captured, so the FDT handoff path (`x0` pointer or appended DTB after the decompressed image) is still
-**unvalidated on munch**. A real shim log must be captured and the FDT handoff confirmed before later layers
-rely on it (see
-["First RAM-only boot probe"](#first-ram-only-boot-probe-munch-03-2026-12-28)). QEMU smoke remains blocked on
-this host (no `qemu-system-aarch64`, no generic kernel build).
+**Status:** bring-up in progress (2026-12-29). MUNCH-00 live facts were captured
+read-only over rooted Android; MUNCH-01/02 added the device pack (`device.toml`, `kexts.toml`)
+and boot header v1 / gzip / appended-FDT packaging. The DSU RAM-boot path is now
+**verified (driver/rootfs)** on munch: the shim hands off the live FDT, the 32 GiB Android
+DSU (`root_part=dsu`) provides the iOS 27.3 root filesystem, the L11R panel binds to
+`NamiPanelL11R`, direct scanout hands off from the boot splash to `backboardd`, and
+SpringBoard loads the iOS 27.3 bring-up shims (`sweet_backlight_shim`, `sweet_cb_barrier`,
+`sweet_mad_shim`, `sweet_poster_shim`). The SM8250 data profile (`QcomSM8250Profile`)
+publishes the Adreno 650 `IOAcceleratorES` service, and with the missing `kregistry` /
+`rpmh_dict` board addresses supplied, the GPU driver boots the GMU and leaves the ring
+idle. `sweetbl_dcs=0` keeps the warm bootloader panel state while the AppleARMBacklight
+publishing crash is worked around (`sweetfb_hz=60`). Touchscreen (FT3658U) and full
+lock-screen/UI verification are still pending; the old MUNCH-03 probe note below predates
+this DSU bring-up. QEMU smoke remains blocked on this host (no `qemu-system-aarch64`).
 
 Facts below are redacted from the live `/sys/firmware/fdt` and `/proc`/`/dev/block` inspection of the
 connected munch. The raw FDT, full cmdline, generated TOML and logs were kept outside git; the raw FDT and
