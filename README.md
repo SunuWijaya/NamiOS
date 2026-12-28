@@ -19,7 +19,7 @@ interconnects** and a standalone Adreno Metal driver (`NamiMetal.bundle`).
 
 | | |
 |---|---|
-| **Target architecture** | Generic ARM64 / Qualcomm Snapdragon (Adreno A6xx, Hexagon ADSP, WCN399x, MPSS/IPA, UFS); current verified reference: Pixel 5 (`redfin` / SM7250) |
+| **Target architecture** | Generic ARM64 / Qualcomm Snapdragon (Adreno A6xx, Hexagon ADSP, WCN399x, MPSS/IPA, UFS); current verified reference: Pixel 5 (`redfin` / SM7250); bring-up in progress: POCO F4 / Redmi K40S (`munch` / SM8250-AC) |
 | **Kext architecture** | One-way `core/` ← `qcom/` / `periph/` layering (`call: 0, kpi: 0, qcom→periph: 0`), Apple kext-exported KPIs + `core/nami_kpi`, `36/36` versioned `NAMI_ABI_HEADER` ops tables, **17 modular drop-in `.kext` bundles** (2 generic `NamiCoreCrypto`/`NamiAMFI`, 7 `Qcom*` IP blocks, 8 optional `Nami*` peripheral ICs) prelinked onto a zero-driver `NAMI_NO_DRIVERS=1` base kernel (`SYS-29`/`SYS-31`/`SYS-33`/`SYS-34`) |
 | **iOS build** | iOS 27.3 (`24C69`), declarative iOS persona & ADT hardware overrides (`devices/<codename>/device.toml` → `tools/mkadt.py`) |
 | **Kernel** | Generic XNU `xnu-12377.121.6` + NamiOS (`MACHINE_CONFIG=NAMI`, `0` Apple `crypto` diffs, live FDT + `/chosen/nami-board`, `nami.*` sysctls, `Nami*` IOKit) |
@@ -36,8 +36,18 @@ interconnects** and a standalone Adreno Metal driver (`NamiMetal.bundle`).
 
 ## Status
 
-As of 27 December 2026 (verified on the `redfin` / SM7250 reference hardware). Live work and priorities live in
+As of 28 December 2026 (verified on the `redfin` / SM7250 reference hardware). Live work and priorities live in
 [tasks/INDEX.md](tasks/INDEX.md) and [docs/devices/redfin.md](docs/devices/redfin.md).
+
+### Bring-up: POCO F4 / Redmi K40S (`munch`)
+
+Experimental, RAM-only bring-up started 28 December 2026 on SM8250-AC / Snapdragon 870 / Adreno 650.
+
+| Area | Status |
+|---|---|
+| **Device pack** | [`devices/munch/`](devices/munch/README.md) is an experimental FDT-first pack selecting 9 existing generic/Qcom kexts |
+| **Boot path** | Boot header v1/gzip packaging and appended-DTB handoff added to the generic shim (host-tested); first `fastboot boot` probe was accepted by ABL, shim/FDT log not yet captured — not yet `verified (driver)` |
+| **Kernel / iOS** | XNU/iOS not booted on munch yet; UFS/DSU rootfs (32 GiB DSU plan), L11R display, FT3658U touch, Adreno 650 Metal, audio, Wi-Fi/BT, modem, sensors and camera remain to be brought up |
 
 ### Working
 
@@ -122,8 +132,8 @@ XNU or hardcoding per-phone constants (`SYS-11`–`SYS-30`):
 
 ## Porting to your device
 
-NamiOS ships with declarative device packs under [`devices/`](devices/) (reference `redfin` plus FDT-first experimental
-starters for `bramble`, `barbet`, `sunfish`, and `flame`). Any unrecognized ARM64 device automatically gets live FDT
+NamiOS ships with declarative device packs under [`devices/`](devices/) (reference `redfin` plus
+FDT-first experimental starters for `bramble`, `barbet`, `sunfish`, `flame`, and `munch`). Any unrecognized ARM64 device automatically gets live FDT
 discovery and the default wave-blue NamiOS bootfish.
 
 1. Pull your device's live Linux FDT (`/sys/firmware/fdt`) with `./devices/<codename>/pull-soc.sh --emit-toml`
@@ -188,7 +198,7 @@ More technical detail is in [docs/namios-architecture.md](docs/namios-architectu
 | [`metal/`](metal/README.md) | Standalone Adreno Metal driver (`NamiMetal.bundle`: `core/`, `plugin/`, `compiler/`, `transport/`, `tests/`, `bench/`) |
 | [`phone/`](phone) | Audio HAL, Bluetooth, `NamiHaptics.dylib`, `NamiFPS.dylib`, `namictl`, `namifpcd`, iOS 27 shims, on-device tools |
 | [`kexts/`](kexts/README.md) | Central drop-in kext registry (`base/`, `soc/qcom/`, `periph/*/`) with canonical `kext.toml` definitions (`SYS-38`) |
-| [`devices/`](devices) | Declarative device packs (`device.toml` + thin `kexts.toml` for `redfin`, `bramble`, `barbet`, `sunfish`, `flame`) |
+| [`devices/`](devices) | Declarative device packs (`device.toml` + thin `kexts.toml` for `redfin`, `bramble`, `barbet`, `sunfish`, `flame`, `munch`) |
 | [`installer/`](installer/README.md) | Device-pack-driven local installer (Web UI + CLI) to package TWRP-flashable ZIPs from your own IPSW/firmware |
 | [`tools/`](tools) | `mk-nami-kext.py`, `build-device-kexts.py`, `nami-kext-link.py`, `mk-release.py`, `gen-board.py`, `layer-audit.py`, `check-nami-abi.py`, `qemu-smoke.py`, `xnu-diff-audit.py`, `soc-args.py`, `pacstrip`, `pa27` |
 | [`state/`](state/README.md) | Tracked device manifest |
