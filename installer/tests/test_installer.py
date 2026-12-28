@@ -820,6 +820,11 @@ def test_munch_pack_fields_and_kext_selection(tmp_path: Path):
     assert (p.gpu, p.gpu_chip_id) == ("Adreno 650", 0x06050002)
     assert (p.status, p.fdt_first) == ("experimental", True)
     raw = tomllib.loads((REPO_ROOT / "devices/munch/device.toml").read_text(encoding="utf-8"))
+    assert raw["memory"]["high_phys_base"] == 0x100000000
+    assert raw["memory"]["high_mem_size"] == 0x17ec00000
+    assert raw["memory"]["panic_log_pa"] == 0x27f000000
+    assert raw["memory"]["splash_fb_size"] == 0x2300000
+    assert raw["boot"]["partition_size"] == 201326592
     assert raw["boot"]["header_version"] == "1"
     assert raw["boot"]["avb_footer"] is False
     assert raw["boot"]["base"] == "0x10000000"
@@ -832,8 +837,8 @@ def test_munch_pack_fields_and_kext_selection(tmp_path: Path):
 
     ks = tomllib.loads((REPO_ROOT / "devices/munch/kexts.toml").read_text(encoding="utf-8"))
     names = set(ks["pack"]["kexts"])
-    assert {"NamiCoreCrypto", "NamiAMFI", "QcomSoC", "QcomAdrenoA6xx", "QcomDisplayMDSS",
-            "QcomAudioADSP", "QcomModemIPA", "QcomCameraVenus", "NamiPMICQcom"} <= names
+    assert names == {"NamiCoreCrypto", "NamiAMFI", "QcomSoC", "QcomAdrenoA6xx", "QcomDisplayMDSS",
+                     "QcomAudioADSP", "QcomModemIPA", "QcomCameraVenus", "NamiPMICQcom"}
     forbidden = {"QcomWCN399x", "NamiPanelS6E3HC2", "NamiTouchSecTS", "NamiAmpCS35L41",
                  "NamiRT5514", "NamiHapticDRV2624", "NamiNFCST54J", "NamiFPC"}
     assert not (names & forbidden)

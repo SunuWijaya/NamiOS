@@ -15,7 +15,7 @@ NamiOS is built so **one board-agnostic ARM64 boot shim** (`shim/out/Image`) and
 | Porting Tier | Example Devices | Works Immediately | What You Add / Verify |
 |---|---|---|---|
 | **Tier 1 — Same SoC (SM7250 / `lito`)** | Pixel 4a 5G (`bramble`), Pixel 5a 5G (`barbet`) | Generic shim, generic kernel, FDT discovery, Adreno 620 (`NamiMetal` + kernel), IPA 4.7, WCN399x Wi-Fi/BT, ADSP, UFS | Live `/sys/firmware/fdt` check, 6 GB `[memory]` layout, 60 Hz panel DCS driver (`periph/nami_panel_*.c`), battery profile, device firmware |
-| **Tier 2 — Sibling Snapdragon A6xx** | Pixel 4a (`sunfish`, SM7150/A618), Pixel 4 (`flame`, SM8150/A640), SM8250 phones | Generic shim, generic kernel, FDT discovery (122+ SoC keys), `nami_a6xx_catalog.h` structural entries, DWC3 USB, WCN399x/ADSP | Boot header v2/v3 params, `NamiMetal` `ChipInfo` row in `metal/include/hakios-metal/a6xx_compute.hpp`, IPA SRAM row in `qcom/sweet_ipa.c`, panel driver, camera sensors |
+| **Tier 2 — Sibling Snapdragon A6xx** | Pixel 4a (`sunfish`, SM7150/A618), Pixel 4 (`flame`, SM8150/A640), SM8250 phones | Generic shim, generic kernel, FDT discovery (122+ SoC keys), `nami_a6xx_catalog.h` structural entries, DWC3 USB, WCN399x/ADSP | Boot header v1–v4 params (v1: gzip kernel + appended `SHIM_DTB`), `NamiMetal` `ChipInfo` row in `metal/include/hakios-metal/a6xx_compute.hpp`, IPA SRAM row in `qcom/sweet_ipa.c`, panel driver, camera sensors |
 | **Tier 3 — Other ARM64 SoCs** | Exynos, MediaTek, Tensor, QEMU `virt` | Generic shim (`simple-framebuffer` + `cntfrq_el0` + PSCI), `NAMI_NO_DRIVERS=1` base kernel (proven booting to BSD root-wait in ~2.2 s on QEMU `virt`) | Vendor FDT resolver (`__DATA_CONST,__nami_fdt`) + pluggable drivers behind `core/nami_*.h` (storage, display/panel, GPU, touch, connectivity) — see [Building, Creating, and Releasing Kexts](building-and-releasing-kexts.md) |
 
 ### Device packs currently in `devices/`
@@ -27,6 +27,7 @@ NamiOS is built so **one board-agnostic ARM64 boot shim** (`shim/out/Image`) and
 | [`devices/barbet/`](../devices/barbet/) | Google Pixel 5a (5G) | SM7250 / Adreno 620 | Experimental starter (FDT-first) | `barbet` (`>{(((o>`, emerald/coral) |
 | [`devices/sunfish/`](../devices/sunfish/) | Google Pixel 4a | SM7150 / Adreno 618 | Experimental starter (FDT-first) | `sunfish` (`><((*O>`, golden-amber) |
 | [`devices/flame/`](../devices/flame/) | Google Pixel 4 | SM8150 / Adreno 640 | Experimental starter (FDT-first) | `flame` (`>>(((o>`, vermilion/amber) |
+| [`devices/munch/`](../devices/munch/) | Xiaomi POCO F4 / Redmi K40S | SM8250-AC / Adreno 650 | Experimental starter (FDT-first, header v1; host-only, FDT handoff unvalidated) | `default` (`><(((o>`, wave-blue) |
 | *(any unlisted phone)* | Generic ARM64 | Any | Automatic fallback | `default` (`><(((o>`, wave-blue) |
 
 ---
@@ -53,7 +54,9 @@ python3 -I tools/soc-args.py /tmp/fdt.dtb --emit-toml
 Inspect `/memory` and `/reserved-memory` in your DTB (`dtc -I dtb -O dts /tmp/fdt.dtb`) to verify:
 - Contiguous RAM above 4 GiB (for `[memory]` `high_phys_base`, `high_mem_size`, `panic_log_pa`)
 - Splash framebuffer (`cont_splash_region` or `simple-framebuffer`) base & size (`[display]`)
-- Boot image header version (`2`, `3`, or `4`), `boot` partition size, and whether `vendor_boot` supplies the DTB (`v3`/`v4`) or `boot.img` carries it (`v2`).
+- Boot image header version (`1`, `2`, `3`, or `4`), `boot` partition size, and where the DTB comes from:
+  `boot.img` carries it (`v2`), `vendor_boot` supplies it (`v3`/`v4`), or header `v1` has no DTB fields and
+  needs the raw DTB appended with `SHIM_DTB` (see Step 5).
 
 ### Step 2 — Create `devices/<codename>/device.toml`
 
@@ -124,6 +127,13 @@ python3 tools/qemu-smoke.py
    ```bash
    NAMI_DEVICE=<codename> bash shim/build.sh /tmp/<codename>.payload /tmp/<codename>-boot.img
    ```
+   Header v1 devices (such as `munch`) are supported with `kernel_compression = "gzip"` in `[boot]` and an
+   appended raw DTB:
+   ```bash
+   NAMI_DEVICE=<codename> SHIM_DTB=/tmp/<codename>.dtb bash shim/build.sh /tmp/<codename>.payload /tmp/<codename>-boot.img
+   ```
+   `shim/build.sh` validates the DTB header (magic `d00dfeed`, totalsize, offsets) and stages the appended
+   kernel+DTB stream in a temp directory removed on exit, so no raw DTB is written under `shim/out/`.
 2. Boot from RAM only (never flashes storage):
    ```bash
    fastboot boot /tmp/<codename>-boot.img

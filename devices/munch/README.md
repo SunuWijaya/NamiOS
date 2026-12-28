@@ -2,9 +2,12 @@
 
 **Status:** experimental, **not verified at driver level** (2026-12-28). MUNCH-00 live facts were captured
 read-only over rooted Android; MUNCH-01/02 added the device pack (`device.toml`, `kexts.toml`) and boot
-header v1 / gzip / appended-FDT packaging; MUNCH-03 RAM-booted a probe-only image (no XNU payload) with the
-live FDT: `fastboot boot` was accepted and the phone returned to fastboot after ~83 s, consistent with the
-shim's first-probe path, but the on-screen shim/FDT log was **not** captured (see
+header v1 / gzip / appended-FDT packaging; MUNCH-03 RAM-booted a probe-only image (no XNU payload) built with
+the live FDT: `fastboot boot` was accepted and the phone returned to fastboot after ~83 s, consistent with the
+shim's first-probe path. This is **indirect timing evidence only** — the on-screen shim/FDT log was **not**
+captured, so the FDT handoff path (`x0` pointer or appended DTB after the decompressed image) is still
+**unvalidated on munch**. A real shim log must be captured and the FDT handoff confirmed before later layers
+rely on it (see
 ["First RAM-only boot probe"](#first-ram-only-boot-probe-munch-03-2026-12-28)). QEMU smoke remains blocked on
 this host (no `qemu-system-aarch64`, no generic kernel build).
 
@@ -36,7 +39,8 @@ Live `/memory` (`#address-cells = 2`, `#size-cells = 2`):
 | 1 | `0xc0000000` | `0x1c0000000` |
 
 Total `0x1fbb00000` = 8,517,582,848 bytes (~7.93 GiB). These are the live bank split; do not copy another
-8 GB device's `[memory]` layout — Task 2 pins `high_phys_base` / `high_mem_size` / `panic_log_pa` from these.
+8 GB device's `[memory]` layout — the munch pack pins `high_phys_base` / `high_mem_size` / `panic_log_pa` from
+these.
 
 ## Reserved memory
 
@@ -78,7 +82,7 @@ the live DT: the modem is an external `qcom,ext-sdx55m` (`/soc/qcom,mdm0`, baseb
   `60 Hz`, `sRGB` because the DT's `qcom,dsi-display-primary` default phandle points at
   `qcom,mdss_dsi_sim_video`; the bootloader cmdline overrides that with L11R. Do not copy the generated
   `[display]` / `[features]` block blindly (it also marks `touchid = true` from the Goodix fingerprint node).
-  Task 2 pins the live L11R values above.
+  The munch pack pins the live L11R values above.
 
 ## Touch, Bluetooth UART, GPU and key SoC facts
 
@@ -99,8 +103,9 @@ Not found by the current lito/redfin finders in the live munch DT: `mpss_mem`/`m
 `wlan_msa`/`wlan_wcss`, WLAN CE IRQs (no `qcom,icnss` node), `touch_se`/`haptics_se` (munch uses FocalTech and
 AW86927 instead), and the `cpufreq_*` / `lmh_*` nodes. `qup0_wrapper` currently finds
 `/soc/qcom,qupv3_2_geni_se@8c0000`; the three wrappers are `qupv3_0@9c0000`, `qupv3_1@ac0000`,
-`qupv3_2@8c0000`. `tools/soc-args.py --check` against today's lito code constants reports 56 of 124 agreeing
-(34 DIFF, 34 MISSING), as expected before Task 2 adds the munch pack values.
+`qupv3_2@8c0000`. `tools/soc-args.py --check` against the lito code constants reports 56 of 124 agreeing
+(34 DIFF, 34 MISSING); the munch pack is intentionally `fdt_first = true` and adds no `[soc]` values,
+relying on live FDT discovery at boot.
 
 ## Storage, `/data` and Android DSU availability
 
@@ -148,7 +153,9 @@ Current DSU metadata (read-only inspection, nothing modified):
   (probe-only, empty ramdisk, no XNU payload). Header v1, 2048-byte pages, base `0x10000000`, gzip-compressed
   shim, raw FDT appended to the kernel stream, no AVB footer; image size 935,936 bytes,
   **SHA-256 `ce1de1891aa30a902d2e67c1496b637992cb4344f7c994b172e4d15a6a617938`**. The raw FDT, probe
-  image and `.dtb-meta` sidecar stayed in a temp dir outside git and were deleted after the run.
+  image and `.dtb-meta` sidecar stayed in a temp dir outside git and were deleted after the run;
+  `shim/build.sh` validates `SHIM_DTB` and stages the appended kernel+DTB stream in a temp dir that is removed
+  on exit, so no raw DTB is written under `shim/out/`.
 - **Command (RAM only, no flash/erase/write):** `fastboot boot <probe.img>`
 - **Device gate:** `adb shell getprop ro.product.device` = `munch`; `fastboot getvar product` = `munch`,
   `current-slot: a`.
@@ -163,5 +170,12 @@ Current DSU metadata (read-only inspection, nothing modified):
   was booted. Host QEMU smoke (`tools/qemu-smoke.py`) is blocked on this host: `qemu-system-aarch64` is absent
   in Windows and WSL, and no `NAMI_NO_DRIVERS=1` kernel build exists (`--help` works; the smoke run exits 2
   with `ERROR: qemu-system-aarch64 not found`).
+- **FDT handoff (primary open risk):** header v1 has no DTB address field, so `shim/shim.c` assumes ABL either
+  passes a valid FDT pointer in `x0` or leaves the appended raw DTB adjacent to the decompressed shim image
+  (`_end` .. +64 KiB, 4-byte-aligned scan). If neither holds, `resolve_dtb()` fails and the shim halts with only
+  the RAM/PL011 log (no display can initialize without an FDT). That handoff has not been observed on munch:
+  capture a real shim log showing the `fdt:` / `display:` lines and confirm which FDT source ABL provides
+  before later layers rely on it.
 - **Next:** MUNCH-04 debug console/payload transport (or hands-free log capture) to read the shim FDT log on
-  hardware.
+  hardware and **validate the FDT handoff**; later layers must not rely on FDT until a real shim log confirms
+  it.

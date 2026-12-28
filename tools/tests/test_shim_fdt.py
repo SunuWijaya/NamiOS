@@ -153,6 +153,13 @@ int main(int argc, char **argv) {
         bad[0] = 0xd0; bad[1] = 0x0d; bad[2] = 0xfe; bad[3] = 0xed;
         bad[7] = 20;
         if (fdt_totalsize((uintptr_t)bad, 64) != 0) return 12;
+        /* Corrupted magic but otherwise plausible size and offsets */
+        uint8_t badmagic[64] = {0};
+        badmagic[0] = 0xde; badmagic[1] = 0x0d; badmagic[2] = 0xfe; badmagic[3] = 0xed;
+        badmagic[7] = 64;
+        badmagic[11] = 40;
+        badmagic[15] = 40;
+        if (fdt_totalsize((uintptr_t)badmagic, 64) != 0) return 13;
         printf("bad_ok=1\n");
         return 0;
     }
@@ -620,6 +627,27 @@ class AppendedDtbLocatorTests(unittest.TestCase):
         dtb = bytearray(self._dtb())
         struct.pack_into(">I", dtb, 4, 20)  # totalsize < header
         self.assertEqual(self._run(b"\xaa" * 64 + bytes(dtb)), "none")
+
+
+class MalformedFdtHeaderTests(unittest.TestCase):
+    def test_bad_header_cases(self):
+        cc = shutil.which("clang") or shutil.which("gcc")
+        if not cc:
+            self.skipTest("no C compiler for shim/fdt.c host harness")
+        with tempfile.TemporaryDirectory(prefix="shim-fdt-bad-") as td:
+            tmp = Path(td)
+            src = tmp / "harness.c"
+            src.write_text(HARNESS_C)
+            harness = tmp / "harness"
+            r = subprocess.run(
+                [cc, "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(SHIM_DIR),
+                 str(src), str(SHIM_DIR / "fdt.c"), "-o", str(harness)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = subprocess.run([str(harness), "--bad"], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("bad_ok=1", out.stdout)
 
 
 class ExistingRedfinFdtTests(unittest.TestCase):

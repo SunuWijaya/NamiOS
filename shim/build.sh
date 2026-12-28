@@ -3,15 +3,16 @@
 # compressed kernel) and wrap it into an Android boot image using `[boot]`
 # packaging parameters from `devices/${NAMI_DEVICE:-redfin}/device.toml`
 # (supporting header v0-v4, partition_size, os_version, os_patch_level,
-# header_cmdline, gzip/lz4/no compression, optional AVB footer, and a raw DTB
-# appended to the kernel stream for header v1 when SHIM_DTB is set).
+# header_cmdline, gzip/lz4/no compression, optional AVB footer, and for header
+# v1 when SHIM_DTB is set a validated raw DTB appended to the kernel stream in
+# a temporary directory that is removed on exit).
 #
 #   shim/build.sh [PAYLOAD] [OUT]   PAYLOAD: tools/mkpayload.py output (ramdisk);
 #                                   none -> probe-only image
 #   NAMI_DEVICE=redfin shim/build.sh "" OUT
 #                                   select device.toml for packaging (Image itself is board-agnostic)
 #   NAMI_DEVICE=munch SHIM_DTB=FILE shim/build.sh "" OUT
-#                                   append a raw DTB to the v1 kernel stream (HakiOS layout)
+#                                   append a validated raw DTB to the v1 kernel stream (HakiOS layout)
 #   SHIM_CFLAGS=-DSHIM_SHOWLOG shim/build.sh "" OUT
 #                                   show the logs on UFS on screen (showlog.c)
 #   SHIM_CFLAGS="-DSHIM_NO_UFS_WRITE -DSHIM_HOLDLOG" shim/build.sh "" OUT
@@ -22,6 +23,26 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT=$(cd .. && pwd)
+# Validate SHIM_DTB up front so bad input fails before compiling the shim.
+if [ -n "${SHIM_DTB:-}" ]; then
+	[ -f "$SHIM_DTB" ] || { echo "error: SHIM_DTB not found: $SHIM_DTB" >&2; exit 1; }
+	python3 -B - "$SHIM_DTB" <<'PY'
+import os, struct, sys
+path = sys.argv[1]
+size = os.path.getsize(path)
+with open(path, "rb") as f:
+    hdr = f.read(40)
+if len(hdr) < 40:
+    sys.exit(f"error: SHIM_DTB is too small to be an FDT ({len(hdr)} bytes): {path}")
+magic, total, off_struct, off_strings = struct.unpack_from(">IIII", hdr, 0)
+if magic != 0xd00dfeed:
+    sys.exit(f"error: SHIM_DTB is not an FDT (magic 0x{magic:08x}, expected 0xd00dfeed): {path}")
+if total < 40 or total > size:
+    sys.exit(f"error: SHIM_DTB has invalid totalsize {total} for a {size}-byte file: {path}")
+if off_struct < 40 or off_struct >= total or off_strings < 40 or off_strings > total:
+    sys.exit(f"error: SHIM_DTB has invalid header offsets (struct {off_struct}, strings {off_strings}, totalsize {total}): {path}")
+PY
+fi
 if [ -d /opt/homebrew/opt/llvm/bin ]; then
 	LLVM=/opt/homebrew/opt/llvm/bin LLD=/opt/homebrew/opt/lld/bin
 else
@@ -159,20 +180,25 @@ elif [ "$BOOT_COMPRESS" = "gzip" ]; then
 fi
 
 # Boot header v1 has no dtb_size/dtb_addr fields. Match the HakiOS mkboot.py
-# layout: kernel = compressed(kernel) + raw dtb, and record the DTB offset and
-# size beside the output image for the shim's appended-DTB fallback.
+# layout: kernel = compressed(kernel) + raw dtb. The appended stream is staged
+# in a temporary directory (never under shim/out/) and removed on exit. The
+# optional .dtb-meta sidecar beside OUT is host/debug metadata only: the shim
+# does not read it, and its offset is relative to the compressed kernel stream,
+# not to RAM after decompression.
 DTB_FOR_ARGS="${SHIM_DTB:-}"
 if [ "$BOOT_HDR_VER" = "1" ] && [ -n "${SHIM_DTB:-}" ]; then
-	[ -f "$SHIM_DTB" ] || { echo "error: SHIM_DTB not found: $SHIM_DTB" >&2; exit 1; }
 	COMPRESSED_SIZE=$(wc -c < "$KERNEL_BIN" | tr -d ' ')
 	DTB_SIZE=$(wc -c < "$SHIM_DTB" | tr -d ' ')
-	APPENDED_KERNEL="out/kernel-v1-dtb.bin"
+	APPEND_TMP=$(mktemp -d "${TMPDIR:-/tmp}/namios-shim-v1.XXXXXX")
+	trap 'rm -rf "$APPEND_TMP"' EXIT
+	APPENDED_KERNEL="$APPEND_TMP/kernel-v1-dtb.bin"
 	cat "$KERNEL_BIN" "$SHIM_DTB" > "$APPENDED_KERNEL"
 	KERNEL_BIN="$APPENDED_KERNEL"
+	printf '# host/debug metadata only (the shim does not read this sidecar)\n' > "${OUT}.dtb-meta"
 	printf 'dtb_offset=%s\ndtb_size=%s\ncompressed_kernel_size=%s\nkernel_size=%s\n' \
 		"$COMPRESSED_SIZE" "$DTB_SIZE" "$COMPRESSED_SIZE" \
-		"$((COMPRESSED_SIZE + DTB_SIZE))" > "${OUT}.dtb-meta"
-	echo "dtb: appended at +$COMPRESSED_SIZE ($DTB_SIZE bytes) to $KERNEL_BIN"
+		"$((COMPRESSED_SIZE + DTB_SIZE))" >> "${OUT}.dtb-meta"
+	echo "dtb: appended at +$COMPRESSED_SIZE ($DTB_SIZE bytes) in $APPENDED_KERNEL (removed on exit)"
 fi
 
 MK_ARGS_OUT=$(python3 -B - "$DEV_TOML" "$ROOT/shim" "$KERNEL_BIN" out/ramdisk.bin "$OUT" "$DTB_FOR_ARGS" <<'PY'
