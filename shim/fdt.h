@@ -42,6 +42,16 @@ struct fdt_volup_info {
 /* Return FDT header totalsize if `fdt` has valid magic and size <= max_size, else 0. */
 uint32_t fdt_totalsize(uintptr_t fdt, uint32_t max_size);
 
+#define FDT_APPENDED_NOT_FOUND	((uintptr_t)-1)
+
+/*
+ * Locate a raw FDT appended in a buffer at `base` of `len` bytes (for Android
+ * boot header v0/v1 images where no dtb_addr field exists). Scans 4-byte
+ * aligned offsets for a valid FDT header whose totalsize fits in the buffer
+ * and returns its byte offset from `base`, or FDT_APPENDED_NOT_FOUND.
+ */
+uintptr_t fdt_find_appended_dtb(uintptr_t base, uintptr_t len);
+
 /* Read a u32/u64 (cell-size agnostic) property of /chosen. Returns 0 if absent. */
 int fdt_chosen_u64(uintptr_t fdt, const char *prop, uint64_t *out);
 

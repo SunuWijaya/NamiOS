@@ -180,6 +180,22 @@ uint32_t fdt_totalsize(uintptr_t fdt, uint32_t max_size)
 	return total;
 }
 
+uintptr_t fdt_find_appended_dtb(uintptr_t base, uintptr_t len)
+{
+	if (!base || len < 40UL)
+		return FDT_APPENDED_NOT_FOUND;
+	uintptr_t start = (0UL - base) & 3UL;
+	for (uintptr_t off = start; off + 40UL <= len; off += 4UL) {
+		uintptr_t remaining = len - off;
+		uint32_t max_size = remaining > 0xffffffffUL ? 0xffffffffU
+							     : (uint32_t)remaining;
+		uint32_t total = fdt_totalsize(base + off, max_size);
+		if (total && (uintptr_t)total <= remaining)
+			return off;
+	}
+	return FDT_APPENDED_NOT_FOUND;
+}
+
 int fdt_chosen_u64(uintptr_t fdt, const char *prop, uint64_t *out)
 {
 	uintptr_t p, end, strings, str_end;

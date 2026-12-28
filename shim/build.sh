@@ -1,19 +1,24 @@
 #!/bin/bash
-# Build the board-agnostic ARM64 NamiOS boot shim (`shim/out/Image` + `Image.lz4`)
-# and wrap it into an Android boot image using `[boot]` packaging parameters from
-# `devices/${NAMI_DEVICE:-redfin}/device.toml` (supporting header v2/v3/v4,
-# partition_size, os_version, os_patch_level, header_cmdline, and optional AVB footer).
+# Build the board-agnostic ARM64 NamiOS boot shim (`shim/out/Image` +
+# compressed kernel) and wrap it into an Android boot image using `[boot]`
+# packaging parameters from `devices/${NAMI_DEVICE:-redfin}/device.toml`
+# (supporting header v0-v4, partition_size, os_version, os_patch_level,
+# header_cmdline, gzip/lz4/no compression, optional AVB footer, and a raw DTB
+# appended to the kernel stream for header v1 when SHIM_DTB is set).
 #
 #   shim/build.sh [PAYLOAD] [OUT]   PAYLOAD: tools/mkpayload.py output (ramdisk);
 #                                   none -> probe-only image
 #   NAMI_DEVICE=redfin shim/build.sh "" OUT
 #                                   select device.toml for packaging (Image itself is board-agnostic)
+#   NAMI_DEVICE=munch SHIM_DTB=FILE shim/build.sh "" OUT
+#                                   append a raw DTB to the v1 kernel stream (HakiOS layout)
 #   SHIM_CFLAGS=-DSHIM_SHOWLOG shim/build.sh "" OUT
 #                                   show the logs on UFS on screen (showlog.c)
 #   SHIM_CFLAGS="-DSHIM_NO_UFS_WRITE -DSHIM_HOLDLOG" shim/build.sh "" OUT
 #                                   first-probe mode: never write UFS, hold log on screen
 #
-# Needs llvm + lld + lz4 + mkbootimg (AOSP) + avbtool (when avb_footer is enabled).
+# Needs llvm + lld + lz4 + mkbootimg (AOSP), gzip when kernel_compression is
+# gzip, and avbtool only when avb_footer is enabled.
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT=$(cd .. && pwd)
@@ -47,11 +52,53 @@ $LLVM/llvm-objcopy -O binary out/shim.elf out/Image
 # Bootloaders copy the file; pad to image_size so .bss/stacks exist as zeroed bytes.
 size=$($LLVM/llvm-nm out/shim.elf | awk '$3=="_end"{print $1}')
 truncate -s $((16#$size)) out/Image
+OUT=${2:-out/shim-boot.img}
+
+# Read [boot] packaging settings from devices/${NAMI_DEVICE:-redfin}/device.toml
+# through shim/bootimg_cfg.py (the single source of defaults and mkbootimg
+# arguments; a missing device pack falls back to the redfin v3 defaults).
+DEV_NAME="${NAMI_DEVICE:-redfin}"
+DEV_TOML="$ROOT/devices/$DEV_NAME/device.toml"
+BOOT_CFG=$(python3 -B - "$DEV_TOML" "$ROOT/shim" <<'PY'
+import importlib.util, os, shlex, sys
+
+toml_path, shim_dir = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location(
+    "bootimg_cfg", os.path.join(shim_dir, "bootimg_cfg.py"))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+cfg = mod.boot_packaging(toml_path)
+
+def emit(k, v):
+    print(f"{k}={shlex.quote(str(v))}")
+
+emit("BOOT_HDR_VER", cfg["header_version"])
+emit("BOOT_PART_SIZE", cfg["partition_size"])
+emit("BOOT_OS_VER", cfg["os_version"])
+emit("BOOT_OS_PATCH", cfg["os_patch_level"])
+emit("BOOT_CMDLINE", cfg["header_cmdline"])
+emit("BOOT_AVB_FOOTER", "1" if cfg["avb_footer"] else "0")
+emit("BOOT_AVB_NAME", cfg["avb_partition_name"])
+emit("BOOT_COMPRESS", cfg["kernel_compression"])
+emit("BOOT_BASE", cfg["base"])
+emit("BOOT_PAGESIZE", cfg["pagesize"])
+emit("BOOT_KERNEL_OFF", cfg["kernel_offset"])
+emit("BOOT_RAMDISK_OFF", cfg["ramdisk_offset"])
+emit("BOOT_TAGS_OFF", cfg["tags_offset"])
+PY
+) || exit 1
+eval "$BOOT_CFG"
+
 # Google's ABL requires LZ4-compressed kernels (stock and TWRP are LZ4 frames).
 lz4 -q -9 -B7 -f out/Image out/Image.lz4
+IMAGE_LIST="out/Image out/Image.lz4"
+if [ "$BOOT_COMPRESS" = "gzip" ]; then
+	gzip -9 -n -c out/Image > out/Image.gz
+	IMAGE_LIST="$IMAGE_LIST out/Image.gz"
+fi
 
 if [ "${SHIM_IMAGE_ONLY:-0}" = "1" ]; then
-	ls -l out/Image out/Image.lz4
+	ls -l $IMAGE_LIST
 	exit 0
 fi
 
@@ -76,38 +123,6 @@ PY
 	fi
 fi
 
-# Read [boot] packaging settings from devices/${NAMI_DEVICE:-redfin}/device.toml,
-# falling back to safe defaults if packaging a standalone probe without a device pack.
-DEV_NAME="${NAMI_DEVICE:-redfin}"
-DEV_TOML="$ROOT/devices/$DEV_NAME/device.toml"
-eval "$(python3 - "$DEV_TOML" <<'PY'
-import os, shlex, sys, tomllib
-
-path = sys.argv[1]
-boot = {}
-if os.path.isfile(path):
-    with open(path, 'rb') as f:
-        boot = tomllib.load(f).get('boot') or {}
-
-def emit(k, v):
-    print(f"{k}={shlex.quote(str(v))}")
-
-emit("BOOT_HDR_VER", boot.get("header_version", "3"))
-emit("BOOT_PART_SIZE", boot.get("partition_size", 100663296))
-emit("BOOT_OS_VER", boot.get("os_version", "14.0.0"))
-emit("BOOT_OS_PATCH", boot.get("os_patch_level", "2023-11"))
-emit("BOOT_CMDLINE", boot.get("header_cmdline", "console=null"))
-emit("BOOT_AVB_FOOTER", "1" if boot.get("avb_footer", True) else "0")
-emit("BOOT_AVB_NAME", boot.get("avb_partition_name", "boot"))
-emit("BOOT_COMPRESS", boot.get("kernel_compression", "lz4"))
-emit("BOOT_BASE", boot.get("base", ""))
-emit("BOOT_PAGESIZE", boot.get("pagesize", ""))
-emit("BOOT_KERNEL_OFF", boot.get("kernel_offset", ""))
-emit("BOOT_RAMDISK_OFF", boot.get("ramdisk_offset", ""))
-emit("BOOT_TAGS_OFF", boot.get("tags_offset", ""))
-PY
-)"
-
 find_tool() {
 	local var="$1" bin="$2"
 	shift 2
@@ -131,6 +146,7 @@ find_tool() {
 }
 
 MKBOOTIMG=$(find_tool MKBOOTIMG mkbootimg \
+	"$ROOT/tools/agent/vendor/mkbootimg/mkbootimg.py" \
 	"$ROOT/downloads/mkbootimg/mkbootimg.py" \
 	"$HOME/redfin27-build/src/mkbootimg/mkbootimg.py" \
 	"$HOME/redfin-build/tools/mkbootimg/mkbootimg.py")
@@ -138,34 +154,50 @@ MKBOOTIMG=$(find_tool MKBOOTIMG mkbootimg \
 KERNEL_BIN="out/Image.lz4"
 if [ "$BOOT_COMPRESS" = "none" ] || [ "$BOOT_COMPRESS" = "raw" ]; then
 	KERNEL_BIN="out/Image"
+elif [ "$BOOT_COMPRESS" = "gzip" ]; then
+	KERNEL_BIN="out/Image.gz"
 fi
 
-OUT=${2:-out/shim-boot.img}
-MK_ARGS=(
-	--header_version "$BOOT_HDR_VER"
-	--kernel "$KERNEL_BIN"
-	--ramdisk out/ramdisk.bin
-	--os_version "$BOOT_OS_VER"
-	--os_patch_level "$BOOT_OS_PATCH"
-	--cmdline "$BOOT_CMDLINE"
-	-o "$OUT"
-)
-if [ "$BOOT_HDR_VER" = "2" ]; then
-	[ -n "$BOOT_BASE" ]        && MK_ARGS+=(--base "$BOOT_BASE")
-	[ -n "$BOOT_PAGESIZE" ]    && MK_ARGS+=(--pagesize "$BOOT_PAGESIZE")
-	[ -n "$BOOT_KERNEL_OFF" ]  && MK_ARGS+=(--kernel_offset "$BOOT_KERNEL_OFF")
-	[ -n "$BOOT_RAMDISK_OFF" ] && MK_ARGS+=(--ramdisk_offset "$BOOT_RAMDISK_OFF")
-	[ -n "$BOOT_TAGS_OFF" ]    && MK_ARGS+=(--tags_offset "$BOOT_TAGS_OFF")
-	[ -n "${SHIM_DTB:-}" ]     && MK_ARGS+=(--dtb "$SHIM_DTB")
+# Boot header v1 has no dtb_size/dtb_addr fields. Match the HakiOS mkboot.py
+# layout: kernel = compressed(kernel) + raw dtb, and record the DTB offset and
+# size beside the output image for the shim's appended-DTB fallback.
+DTB_FOR_ARGS="${SHIM_DTB:-}"
+if [ "$BOOT_HDR_VER" = "1" ] && [ -n "${SHIM_DTB:-}" ]; then
+	[ -f "$SHIM_DTB" ] || { echo "error: SHIM_DTB not found: $SHIM_DTB" >&2; exit 1; }
+	COMPRESSED_SIZE=$(wc -c < "$KERNEL_BIN" | tr -d ' ')
+	DTB_SIZE=$(wc -c < "$SHIM_DTB" | tr -d ' ')
+	APPENDED_KERNEL="out/kernel-v1-dtb.bin"
+	cat "$KERNEL_BIN" "$SHIM_DTB" > "$APPENDED_KERNEL"
+	KERNEL_BIN="$APPENDED_KERNEL"
+	printf 'dtb_offset=%s\ndtb_size=%s\ncompressed_kernel_size=%s\nkernel_size=%s\n' \
+		"$COMPRESSED_SIZE" "$DTB_SIZE" "$COMPRESSED_SIZE" \
+		"$((COMPRESSED_SIZE + DTB_SIZE))" > "${OUT}.dtb-meta"
+	echo "dtb: appended at +$COMPRESSED_SIZE ($DTB_SIZE bytes) to $KERNEL_BIN"
 fi
+
+MK_ARGS_OUT=$(python3 -B - "$DEV_TOML" "$ROOT/shim" "$KERNEL_BIN" out/ramdisk.bin "$OUT" "$DTB_FOR_ARGS" <<'PY'
+import importlib.util, os, shlex, sys
+
+toml_path, shim_dir, kernel, ramdisk, out, dtb = sys.argv[1:7]
+spec = importlib.util.spec_from_file_location(
+    "bootimg_cfg", os.path.join(shim_dir, "bootimg_cfg.py"))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+cfg = mod.boot_packaging(toml_path)
+args = mod.mkboot_args(cfg, kernel, ramdisk, out, dtb=dtb or None)
+print("MK_ARGS=(" + " ".join(shlex.quote(a) for a in args) + ")")
+PY
+) || exit 1
+eval "$MK_ARGS_OUT"
 $MKBOOTIMG "${MK_ARGS[@]}"
 
 if [ "$BOOT_AVB_FOOTER" = "1" ]; then
 	AVBTOOL=$(find_tool AVBTOOL avbtool \
+		"$ROOT/tools/agent/vendor/avb/avbtool.py" \
 		"$ROOT/downloads/avb/avbtool.py" \
 		"$HOME/redfin27-build/src/avb/avbtool.py" \
 		"$HOME/redfin-build/tools/avb/avbtool.py")
 	$AVBTOOL add_hash_footer --image "$OUT" \
 		--partition_size "$BOOT_PART_SIZE" --partition_name "$BOOT_AVB_NAME"
 fi
-ls -l out/Image out/Image.lz4 "$OUT"
+ls -l $IMAGE_LIST "$OUT"

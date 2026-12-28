@@ -10,14 +10,21 @@ Compiles shim/fdt.c directly on the host (-Wall -Wextra -Werror) and exercises:
 """
 import os
 import re
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent.parent
 SHIM_DIR = REPO / "shim"
 VBOOT_DTS = Path.home() / "redfin27-work/re/ife/vboot_0.dts"
+
+# Reuse the tools/tests FDT builder (test_periph_fdt.py) for synthetic DTBs.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_periph_fdt import build_dtb, cstr, u32s  # noqa: E402
 
 HARNESS_C = r"""
 #include <stdio.h>
@@ -512,6 +519,114 @@ def main():
             "spmi": "0:0:0:0:0:ee=0",
         }, "disabled")
         print("PASS: disabled nodes & unsupported format rejection")
+
+
+APPEND_HARNESS_C = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include "fdt.h"
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    FILE *f = fopen(argv[1], "rb");
+    if (!f) return 3;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) { fclose(f); return 4; }
+    size_t alloc = ((size_t)sz + 7) & ~7UL;
+    if (alloc == 0) alloc = 8;
+    uint8_t *buf = aligned_alloc(8, alloc);
+    if (!buf) { fclose(f); return 5; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return 6; }
+    fclose(f);
+    size_t len = (size_t)strtoull(argv[2], NULL, 0);
+    uintptr_t off = fdt_find_appended_dtb((uintptr_t)buf, (uintptr_t)len);
+    if (off == FDT_APPENDED_NOT_FOUND)
+        printf("none\n");
+    else
+        printf("%lu\n", (unsigned long)off);
+    free(buf);
+    return 0;
+}
+"""
+
+
+class AppendedDtbLocatorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cc = shutil.which("clang") or shutil.which("gcc")
+        if not cc:
+            raise unittest.SkipTest("no C compiler for shim/fdt.c host harness")
+        cls._tmp = tempfile.TemporaryDirectory(prefix="shim-fdt-append-")
+        cls._dir = Path(cls._tmp.name)
+        src = cls._dir / "append_harness.c"
+        src.write_text(APPEND_HARNESS_C)
+        cls._bin = cls._dir / "append_harness"
+        r = subprocess.run(
+            [cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+             "-I", str(SHIM_DIR), str(src), str(SHIM_DIR / "fdt.c"),
+             "-o", str(cls._bin)],
+            capture_output=True, text=True,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"append harness build failed:\n{r.stdout}{r.stderr}")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def _run(self, data: bytes, length: int | None = None) -> str:
+        p = self._dir / "blob.bin"
+        p.write_bytes(data)
+        n = len(data) if length is None else length
+        r = subprocess.run([str(self._bin), str(p), str(n)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def _dtb(self) -> bytes:
+        return build_dtb({
+            "props": {
+                "model": cstr("Synthetic Appended Board"),
+                "compatible": cstr("test,appended"),
+                "#address-cells": u32s(2),
+                "#size-cells": u32s(2),
+            },
+        })
+
+    def test_trailing_dtb_offset(self):
+        dtb = self._dtb()
+        self.assertEqual(self._run(b"\xaa" * 256 + dtb), "256")
+
+    def test_dtb_at_buffer_start(self):
+        self.assertEqual(self._run(self._dtb()), "0")
+
+    def test_dtb_after_aligned_padding(self):
+        dtb = self._dtb()
+        self.assertEqual(self._run(b"\xaa" * 128 + b"\x00" * 12 + dtb), "140")
+
+    def test_truncated_dtb_not_found(self):
+        dtb = self._dtb()
+        data = b"\xaa" * 256 + dtb
+        self.assertEqual(self._run(data, len(data) - 1), "none")
+
+    def test_no_dtb_not_found(self):
+        self.assertEqual(self._run(b"\xaa" * 128), "none")
+        self.assertEqual(self._run(b""), "none")
+        self.assertEqual(self._run(b"\x00" * 16), "none")
+
+    def test_malformed_fdt_magic_not_found(self):
+        dtb = bytearray(self._dtb())
+        struct.pack_into(">I", dtb, 4, 20)  # totalsize < header
+        self.assertEqual(self._run(b"\xaa" * 64 + bytes(dtb)), "none")
+
+
+class ExistingRedfinFdtTests(unittest.TestCase):
+    def test_redfin_fdt_script(self):
+        if not shutil.which("dtc"):
+            self.skipTest("dtc not installed")
+        main()
 
 
 if __name__ == "__main__":

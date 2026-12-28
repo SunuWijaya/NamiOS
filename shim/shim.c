@@ -46,6 +46,8 @@
 #define SMCCC_VERSION		0x80000000UL
 
 #define ERROR_SHOW_MS		10000	/* below the watchdog's 30 s */
+#define FDT_MAX_BYTES		(8U * 1024U * 1024U)
+#define APPENDED_DTB_SCAN_BYTES	(64U * 1024U)	/* alignment slack after _end */
 
 extern char _head[], _end[];
 
@@ -88,7 +90,7 @@ static volatile int in_exception;
 static void fdt_discover_hw(uintptr_t dtb)
 {
 	vzero(&hw, sizeof(hw));
-	if (!fdt_totalsize(dtb, 8U * 1024U * 1024U)) {
+	if (!fdt_totalsize(dtb, FDT_MAX_BYTES)) {
 		log_printf("fdt: invalid/absent at %lx\n", (uint64_t)dtb);
 		return;
 	}
@@ -444,9 +446,48 @@ static void save_before_jump(void)
 	save_log("jumping to xnu");
 }
 
+/*
+ * Boot header v1 has no dtb_addr field: if the bootloader does not pass a
+ * valid FDT in x0, look for the raw DTB that shim/build.sh appended after the
+ * compressed kernel stream. Some bootloaders copy the trailing bytes right
+ * after the decompressed image (_end); tolerate alignment padding after it.
+ */
+static uintptr_t resolve_dtb(uintptr_t dtb)
+{
+	if (fdt_totalsize(dtb, FDT_MAX_BYTES))
+		return dtb;
+
+	uintptr_t after = (uintptr_t)_end;
+	uint32_t total = fdt_totalsize(after, FDT_MAX_BYTES);
+	if (total) {
+		log_printf("fdt: x0 %lx is not an FDT; using appended DTB at %lx (%u bytes)\n",
+			   (uint64_t)dtb, (uint64_t)after, total);
+		return after;
+	}
+
+	uintptr_t off = fdt_find_appended_dtb(after, APPENDED_DTB_SCAN_BYTES);
+	if (off != FDT_APPENDED_NOT_FOUND) {
+		uintptr_t p = after + off;
+		total = fdt_totalsize(p, FDT_MAX_BYTES);
+		log_printf("fdt: x0 %lx is not an FDT; using appended DTB at %lx (+%lx, %u bytes)\n",
+			   (uint64_t)dtb, (uint64_t)p, (uint64_t)off, total);
+		return p;
+	}
+	return 0;
+}
+
 void shim_main(uintptr_t dtb)
 {
 	ticks_enter = ticks_now();
+	uintptr_t x0_dtb = dtb;
+	dtb = resolve_dtb(dtb);
+	if (!dtb) {
+		log_printf("fdt: no valid FDT in x0 (%lx) and none appended after %lx\n",
+			   (uint64_t)x0_dtb, (uint64_t)(uintptr_t)_end);
+		log_printf("fdt: refusing to boot without a device tree; halting\n");
+		for (;;)
+			__asm__ volatile("wfe");
+	}
 	uint64_t pl011_pa = 0;
 	if (fdt_find_compat_reg(dtb, "arm,pl011", (const char *)0, 0, &pl011_pa, 0) && pl011_pa)
 		log_set_pl011((uintptr_t)pl011_pa);
