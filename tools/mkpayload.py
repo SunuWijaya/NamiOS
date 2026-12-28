@@ -28,7 +28,8 @@ ADT and boot_args, inside topOfKernelData (never handed to the VM), and the
 ADT gets /chosen/memory-map "RAMDisk" = <phys, size> for IOFindBSDRoot to
 turn into md0 (boot with rd=md0).
 """
-import argparse, os, struct, sys
+import argparse, os, struct, sys, tomllib
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adt  # noqa: E402
@@ -182,14 +183,54 @@ def add_poke_to_adt(adt_blob, script):
 # PT_LOAD segment is b02 (paddr 0x5000, 0x68c bytes, relocatable): it goes at pil_gpu_region's start.
 GPU_FW = ('a650_gmu.bin', 'a650_sqe.fw', 'a620_zap.mdt', 'a620_zap.b02')
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CMDLINE = 'debug=0xc serial=3 cpus=1 keepsyms=1'
 
-def add_gpufw_to_adt(adt_blob, fw_dir):
+
+def _load_device_toml(device, repo_dir=None):
+    """Load devices/<device>/device.toml for an explicit device name."""
+    dev_name = str(device).strip()
+    if not dev_name:
+        raise ValueError('device name must be non-empty')
+    root = Path(repo_dir) if repo_dir is not None else REPO_ROOT
+    path = root / 'devices' / dev_name / 'device.toml'
+    if not path.is_file():
+        raise ValueError(f'missing device pack for {device!r}: {path}')
+    with path.open('rb') as f:
+        return tomllib.load(f)
+
+
+def gpu_fw_files(device=None, repo_dir=None):
+    """GPU boot firmware names for a device pack, or GPU_FW for no explicit device."""
+    if device is None:
+        return GPU_FW
+    data = _load_device_toml(device, repo_dir)
+    names = tuple(str(n) for n in ((data.get('firmware') or {}).get('gpu_boot_files') or ()))
+    if not names:
+        raise ValueError(f'device {device!r} has no [firmware].gpu_boot_files')
+    return names
+
+
+def payload_cmdline(device=None, repo_dir=None):
+    """Default boot cmdline from a device pack's [boot].minimal_cmdline (legacy default for no device)."""
+    if device is None:
+        return DEFAULT_CMDLINE
+    data = _load_device_toml(device, repo_dir)
+    tokens = tuple(str(t) for t in ((data.get('boot') or {}).get('minimal_cmdline') or ()))
+    if not tokens:
+        raise ValueError(f'device {device!r} has no [boot].minimal_cmdline')
+    return ' '.join(tokens)
+
+
+def add_gpufw_to_adt(adt_blob, fw_dir, names=GPU_FW):
     """Return the ADT with /chosen/gpufw,<file> = the Adreno firmware (bsd/dev/nami/qcom/nami_qcom_gpu.c)."""
     root, _ = adt.parse(adt_blob)
     chosen = next(c for c in root.children if c.name == 'chosen')
     chosen.props = [p for p in chosen.props if not p[0].startswith('gpufw,')]
-    for name in GPU_FW:
-        chosen.props.append(('gpufw,' + name, 0, open(os.path.join(fw_dir, name), 'rb').read()))
+    for name in names:
+        with open(os.path.join(fw_dir, name), 'rb') as f:
+            data = f.read()
+        chosen.props.append(('gpufw,' + name, 0, data))
     return adt.serialize(root)
 
 
@@ -208,8 +249,9 @@ PAYLOAD_MAGICS = {
 
 
 def build(kernel_path, adt_path, cmdline, ramdisk_path=None, poke_path=None, gpufw_dir=None, magic='sweet',
-          kext_paths=None, exports_dir=None, allow_abi_mismatch=False):
-    buf = bytearray(open(kernel_path, 'rb').read())
+          kext_paths=None, exports_dir=None, allow_abi_mismatch=False, device=None):
+    with open(kernel_path, 'rb') as f:
+        buf = bytearray(f.read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
     segs = [s for s in m['segs'] if s['vmsize']]
@@ -221,11 +263,14 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, poke_path=None, gpu
     kernel_end = max(s['vmaddr'] + s['vmsize'] for s in segs)
     kernel_end = (kernel_end + PAGE - 1) & ~(PAGE - 1)
 
-    adt_blob = open(adt_path, 'rb').read()
+    with open(adt_path, 'rb') as f:
+        adt_blob = f.read()
     if poke_path:
-        adt_blob = add_poke_to_adt(adt_blob, open(poke_path).read())
+        with open(poke_path) as f:
+            adt_blob = add_poke_to_adt(adt_blob, f.read())
+    fw_names = gpu_fw_files(device) if device is not None else GPU_FW
     if gpufw_dir:
-        adt_blob = add_gpufw_to_adt(adt_blob, gpufw_dir)
+        adt_blob = add_gpufw_to_adt(adt_blob, gpufw_dir, names=fw_names)
     # The ADT decides where the kernel's RAM is (mkadt.py --highmem).
     PHYS_BASE, MEM_SIZE = adt_dram(adt_blob)
     pieces = [(s['vmaddr'], s['vmsize'], buf[s['fileoff']:s['fileoff'] + s['filesize']]) for s in segs]
@@ -249,7 +294,8 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, poke_path=None, gpu
         kexts_info['region_pa'] = hex(kext_pa)
     ramdisk = None
     if ramdisk_path:
-        image = open(ramdisk_path, 'rb').read()
+        with open(ramdisk_path, 'rb') as f:
+            image = f.read()
         rd_size = (len(image) + PAGE - 1) & ~(PAGE - 1)
         rd_va = kernel_end
         kernel_end = rd_va + rd_size
@@ -288,10 +334,13 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, poke_path=None, gpu
     return bytes(out), info
 
 
-if __name__ == '__main__':
+def make_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument('kernel'); ap.add_argument('adt'); ap.add_argument('out')
-    ap.add_argument('--cmdline', default='debug=0xc serial=3 cpus=1 keepsyms=1')
+    ap.add_argument('--cmdline', default=None,
+                    help=f'kernel boot cmdline (default: device pack [boot].minimal_cmdline with --device, else "{DEFAULT_CMDLINE}")')
+    ap.add_argument('--device', default=None,
+                    help='device pack name (devices/<NAME>/device.toml) for GPU firmware names and default cmdline')
     ap.add_argument('--ramdisk', help='root image for md0 (boot with rd=md0)')
     ap.add_argument('--poke', help='register script for bsd/dev/nami/core/nami_poke.c (/chosen/sweet-poke)')
     ap.add_argument('--gpufw', help='Adreno firmware directory for bsd/dev/nami/qcom/nami_qcom_gpu.c (/chosen/gpufw,*)')
@@ -301,21 +350,33 @@ if __name__ == '__main__':
     ap.add_argument('--allow-abi-mismatch', action='store_true', help='test-only: allow ABI mismatch to test in-kernel rejection')
     ap.add_argument('--magic', choices=('sweet', 'nami'), default='sweet',
                     help='payload header/trailer magic (default: sweet for flashed shim compatibility)')
-    a = ap.parse_args()
+    return ap
+
+
+def main(argv=None):
+    a = make_parser().parse_args(argv)
     kext_list = []
     if a.kext or a.kext_dir:
         nkl = _load_kext_linker()
         kext_list = nkl.collect_kext_paths(a.kext, a.kext_dir)
+    cmdline = a.cmdline if a.cmdline is not None else payload_cmdline(a.device)
     blob, info = build(
-        a.kernel, a.adt, a.cmdline, a.ramdisk, a.poke, a.gpufw,
+        a.kernel, a.adt, cmdline, a.ramdisk, a.poke, a.gpufw,
         magic=a.magic,
         kext_paths=kext_list or None,
         exports_dir=a.exports_dir,
         allow_abi_mismatch=a.allow_abi_mismatch,
+        device=a.device,
     )
-    open(a.out, 'wb').write(blob)
+    with open(a.out, 'wb') as f:
+        f.write(blob)
     for k, v in info.items():
         if k != 'segs':
             print(f'{k}: {v}')
-    for s in info['segs']:
+    for s in info.get('segs', ()):
         print('  ', *s)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

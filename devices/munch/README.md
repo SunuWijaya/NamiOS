@@ -179,3 +179,22 @@ Current DSU metadata (read-only inspection, nothing modified):
 - **Next:** MUNCH-04 debug console/payload transport (or hands-free log capture) to read the shim FDT log on
   hardware and **validate the FDT handoff**; later layers must not rely on FDT until a real shim log confirms
   it.
+
+## Host-side payload build (MUNCH-04, 2026-12-28)
+
+`tools/mkadt.py` and `tools/mkpayload.py` take `--device munch` to consume this pack directly (host-only; no
+on-device verification yet):
+
+```sh
+python3 tools/mkadt.py /tmp/munch.adt --device munch --highmem
+python3 tools/mkpayload.py KERNEL /tmp/munch.adt OUT.img --device munch --gpufw FIRMWARE_DIR
+```
+
+- `mkadt.py --device munch` installs a validated `/chosen/nami-board` (metadata + `default-boot-args` +
+  board-only `mdss_carve`/`dsi_pkt_mem` under `fdt_first`).
+- With `--device munch`, `mkpayload.py` embeds only this pack's `[firmware].gpu_boot_files` (`a650_gmu.bin`,
+  `a650_sqe.fw`, `a650_zap.mdt`, `a650_zap.b02`; no `a620_zap.*`) and, when `--cmdline` is omitted, defaults to
+  `[boot].minimal_cmdline` (`debug=12 serial=1 cpus=8 keepsyms=1 rd=namiroot0`). Without `--device` the legacy
+  redfin/A620 firmware list and default cmdline stay unchanged; an explicit `--cmdline` always wins.
+- Pull the `a650_*` firmware from your own munch factory image into a local directory outside git before
+  passing it to `--gpufw`.
