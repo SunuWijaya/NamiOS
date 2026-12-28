@@ -7,8 +7,3 @@
 # kpi
 
 # hw
-hw periph/nami_cs35l41.c CS_DSP1_CTRL_BASE
-hw periph/nami_cs35l41.c CS_DSP1_MPU_BASE
-hw qcom/nami_qcom_gpu.c WIN_BASE
-hw qcom/nami_vmmu.c MDP_IOVA_BASE
-hw qcom/nami_wlan.c CE_PA

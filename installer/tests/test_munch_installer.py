@@ -214,18 +214,19 @@ def test_munch_boot_image_argv(tmp_path: Path, monkeypatch):
 
     calls: list[list[str]] = []
     logs: list[str] = []
-    real_run = builder_mod._run
+    real_run = builder_mod.run_tool
 
-    def spy(cmd, log, env=None, cwd=None):
+    def spy(script, args, repo_root=REPO_ROOT):
+        cmd = [str(script), *map(str, args)]
         calls.append(list(cmd))
         name = _script_name(cmd)
         if name in ("mkadt.py", "mkpayload.py", "mkbootimg.py"):
-            return real_run(cmd, log, env=env, cwd=cwd)
+            return real_run(script, args, repo_root)
         if name == "avbtool.py":
             raise AssertionError(f"avbtool must not be invoked when avb_footer=false: {cmd}")
-        return real_run(cmd, log, env=env, cwd=cwd)
+        return real_run(script, args, repo_root)
 
-    monkeypatch.setattr(builder_mod, "_run", spy)
+    monkeypatch.setattr(builder_mod, "run_tool", spy)
     boot_out = tmp_path / "namios-munch-boot.img"
     cmdline = build_cmdline("userdata", enable_touchid=False, device=munch)
     binfo = build_boot_image(
@@ -380,19 +381,20 @@ def test_v3_redfin_argv_unchanged(tmp_path: Path, monkeypatch):
         (gpufw / name).write_bytes(b"FW" + name.encode() + b"\x00" * 32)
 
     calls: list[list[str]] = []
-    real_run = builder_mod._run
+    real_run = builder_mod.run_tool
 
-    def spy(cmd, log, env=None, cwd=None):
+    def spy(script, args, repo_root=REPO_ROOT):
+        cmd = [str(script), *map(str, args)]
         calls.append(list(cmd))
         name = _script_name(cmd)
         if name in ("mkadt.py", "mkpayload.py", "mkbootimg.py"):
-            return real_run(cmd, log, env=env, cwd=cwd)
+            return real_run(script, args, repo_root)
         if name == "avbtool.py":
             # Keep the test light: argv is what matters here, not a 96 MiB sparse fill.
             return ""
-        return real_run(cmd, log, env=env, cwd=cwd)
+        return real_run(script, args, repo_root)
 
-    monkeypatch.setattr(builder_mod, "_run", spy)
+    monkeypatch.setattr(builder_mod, "run_tool", spy)
     boot_out = tmp_path / "namios-redfin-boot.img"
     cmdline = build_cmdline("userdata", enable_touchid=False, device=redfin)
     build_boot_image(

@@ -120,7 +120,8 @@ class Node:
         self.gid = gid
         self.mtime_ns = mtime_ns
         self.xattrs = xattrs or {}      # name (str) -> bytes
-        self.source = source            # regular file path on host
+        # regular file: a path on the host, or an object with `size` and `copy_to(f)` (installer/apfs.py, rootfs.py)
+        self.source = source
         self.target = target            # symlink target, bytes
         self.children = {}              # name -> Node, for directories
         self.oid = 0
@@ -375,7 +376,7 @@ class Volume:
                 self.siblings[node.oid] = slist
                 self.counts['hardlinks'] += len(slist) - 1
 
-        # Data streams: private id -> ('file', path, size) or ('spool', offset, size) or ('bytes', data)
+        # Data streams: private id -> ('file', path, size) or ('source', object, size) or ('spool', offset, size) or ('bytes', data)
         self.data = {}
         self.decmpfs = {}               # file oid -> (header, rsrc stream id)
         self.inline = {}                # file oid -> decmpfs attribute bytes
@@ -383,7 +384,7 @@ class Volume:
 
         files = [node for node, _p in self.items if stat.S_ISREG(node.mode) and node.hardlink_of is None]
         for node in files:
-            node.size = os.path.getsize(node.source)
+            node.size = node.source.size if hasattr(node.source, 'copy_to') else os.path.getsize(node.source)
 
         forks = iter(())
         if self.compress:
@@ -405,7 +406,8 @@ class Volume:
                     self.spool.write(rsrc)
                     self.decmpfs[node.oid] = (struct.pack('<IIQ', DECMPFS_MAGIC, DECMPFS_ZLIB_RSRC, node.size), sid)
                     continue
-            self.data[node.oid] = ('file', node.source, node.size)
+            kind = 'source' if hasattr(node.source, 'copy_to') else 'file'
+            self.data[node.oid] = (kind, node.source, node.size)
         if self.compress:
             pool.shutdown()
 
@@ -775,7 +777,8 @@ class Container:
         self.used_end = at
         return at
 
-    def write(self, path):
+    def write(self, path, progress=None):
+        """Write the image; progress(bytes written, bytes in all) is called as file contents go out."""
         bc = self.bc
         blocks = {}
         used = bytearray(div_up(bc, 8))
@@ -970,15 +973,21 @@ class Container:
         put(self.desc_base, bytes(cpm))
         put(self.desc_base + 1, bytes(nx))
 
-        with open(path, 'wb') as f:
+        fresh = os.path.exists(path) and os.path.getsize(path) == 0     # made sparse by the caller (Windows)
+        with open(path, 'r+b' if fresh else 'wb') as f:
             f.truncate(bc * BS)
             for bno in sorted(blocks):
                 f.seek(bno * BS)
                 f.write(blocks[bno])
+            total = sum(d[2] for v in self.vols for d in v.data.values())
+            done = 0
             for v in self.vols:
                 for sid, (start, _n) in sorted(v.extents.items(), key=lambda e: e[1][0]):
                     kind, where, size = v.data[sid]
                     f.seek(start * BS)
+                    done += size
+                    if progress is not None:
+                        progress(done, total)
                     if kind == 'file':
                         with open(where, 'rb') as src:
                             left = size
@@ -990,6 +999,10 @@ class Container:
                                 left -= len(chunk)
                     elif kind == 'bytes':
                         f.write(where)
+                    elif kind == 'source':
+                        where.copy_to(f)
+                        if f.tell() != start * BS + size:
+                            raise RuntimeError('%r is not %d bytes long' % (where, size))
                     else:
                         v.spool.seek(where)
                         f.write(v.spool.read(size))

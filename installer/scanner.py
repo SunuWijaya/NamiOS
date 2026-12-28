@@ -747,7 +747,7 @@ def scan_inputs(
                 if ipsw:
                     if ipsw.details.get("build_match"):
                         status = "ready"
-                        note = f"Verified {IOS_PRODUCT_MAIN} iOS {ipsw.details.get('product_version')} ({IOS_BUILD})"
+                        note = f"iOS {ipsw.details.get('product_version')} ({IOS_BUILD}), the right build"
                     else:
                         status = "warning"
                         note = f"Build is {ipsw.details.get('build')}, expected {IOS_BUILD}"
@@ -768,10 +768,10 @@ def scan_inputs(
                 complete_fw = any(x.details.get("has_gpu") for x in fw_items)
                 if "factory_zip" in kinds or complete_fw:
                     status = "ready"
-                    note = f"Complete {dev_label} vendor + modem firmware source ready"
+                    note = "The phone's firmware is here, with the modem's"
                 elif ("vendor_img" in kinds or "image_zip" in kinds) and "radio_img" in kinds:
                     status = "ready"
-                    note = f"{dev_label} vendor.img + radio.img ready"
+                    note = "vendor.img and radio.img are here"
                 elif "vendor_img" in kinds or "image_zip" in kinds:
                     status = "partial"
                     note = (
@@ -802,7 +802,7 @@ def scan_inputs(
                 kinds = {x.kind for x in items}
                 if "ipsw" in kinds or ("relinked_bkdm1" in kinds and "mesa_plist" in kinds):
                     status = "ready"
-                    note = "Touch ID enabled (libBKDM1 + biometrickitd.mesa)"
+                    note = "Touch ID will be set up"
                 else:
                     status = "partial"
                     note = "Need both libBKDM1.dylib and com.apple.biometrickitd.mesa.plist (or full iPhone14,6 IPSW)"
@@ -816,7 +816,7 @@ def scan_inputs(
                 has_persist = any(x.details.get("has_persist_sensors") or x.details.get("has_persist") for x in items)
                 if has_rmtfs and has_persist:
                     status = "ready"
-                    note = "Modem EFS (rmtfs) + /persist sensor calibration ready"
+                    note = "Modem data and sensor calibration are here"
                 else:
                     status = "partial"
                     parts = []
@@ -887,7 +887,7 @@ def scan_inputs(
     rec_gb = 1.0 if bringup else 55.0
     disk_ok = free_gb >= min_gb
     if not disk_ok:
-        warnings.append(f"Only {free_gb} GiB free at {check_path}; recommend at least {rec_gb} GiB.")
+        warnings.append(f"The disk has {free_gb:.0f} GB free, and the build needs about {rec_gb:.0f} GB. The folder for temporary files is {check_path}.")
 
     can_build = len(required_missing) == 0
     return {

@@ -5,15 +5,21 @@ kexts it needs by name in a short `devices/<codename>/kexts.toml`.
 
 How to write, build, pack and release kexts: [docs/building-and-releasing-kexts.md](../docs/building-and-releasing-kexts.md).
 
+Kexts that other people build and host are listed in [community/](community/README.md) and on the project website.
+
 ## The kexts
 
-All 17 are `verified` on the Pixel 5 (`redfin`). `NamiCoreCrypto`, `NamiAMFI` and `QcomSoC` have also run in QEMU.
+18 kexts are `verified` on the Pixel 5 (`redfin`) (17 logic drivers + `QcomSM7250Profile`). `NamiCoreCrypto`, `NamiAMFI` and `QcomSoC` have also run in QEMU. Two out-of-tree data-profile kexts (`QcomSM7150Profile`, `QcomSM8150Profile`) carry experimental sibling Snapdragon tables.
 
 | Kext | What it drives | Needs |
 |---|---|---|
 | **`base/`: any phone** | | |
 | `NamiCoreCrypto` | AES, SHA, HMAC and random numbers for the kernel (BearSSL) | – |
 | `NamiAMFI` | Code-signing, sandbox and entitlement policies | – |
+| **`data/qcom/`: pure-data SoC hardware profiles (`core/nami_profile`)** | | |
+| `QcomSM7250Profile` | SM7250 Adreno 620 (`gpu.a6xx`) & PM8150/PM7250B/PM8150L (`pmic.qcom`) tables | – |
+| `QcomSM7150Profile` | SM7150 Adreno 618 (`gpu.a6xx`) & PM6150/PM6150L (`pmic.qcom`) tables (`!in_tree`, experimental) | – |
+| `QcomSM8150Profile` | SM8150 Adreno 640 (`gpu.a6xx`) & PM8150/PM8150B/PM8150L (`pmic.qcom`) tables (`!in_tree`, experimental) | – |
 | **`soc/qcom/`: Qualcomm Snapdragon** | | |
 | `QcomSoC` | The foundation: power, clocks, pins, I²C/SPI, UFS, USB, CPU frequency, thermal, TrustZone, SMMU | – |
 | `QcomAdrenoA6xx` | Adreno 6xx GPU | `QcomSoC`, `QcomDisplayMDSS` |
@@ -40,11 +46,11 @@ pack both. Chips with a dash reach their bus through `core/nami_bus.h`, so they 
 
 | Phone | Kexts | Status |
 |---|---:|---|
-| Pixel 5 (`redfin`) | 17 | verified |
-| Pixel 4a 5G (`bramble`) | 15 | experimental, never booted |
-| Pixel 5a (`barbet`) | 14 | experimental, never booted |
-| Pixel 4a (`sunfish`) | 14 | experimental, never booted |
-| Pixel 4 (`flame`) | 10 | experimental, never booted |
+| Pixel 5 (`redfin`) | 18 | verified |
+| Pixel 4a 5G (`bramble`) | 16 | experimental, never booted |
+| Pixel 5a (`barbet`) | 15 | experimental, never booted |
+| Pixel 4a (`sunfish`) | 15 | experimental, never booted |
+| Pixel 4 (`flame`) | 11 | experimental, never booted |
 
 The other phones have a different panel (`sofef01` or `nt37280`) and STMicro FTM5 touch. **Neither has a kext yet**, which makes
 them good first contributions. Each `kexts.toml` says what it leaves out and why.

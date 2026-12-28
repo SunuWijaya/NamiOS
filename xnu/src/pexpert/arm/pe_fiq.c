@@ -168,6 +168,9 @@ pe_init_fiq()
 		}
 
 		gicr_size = gicr_size_prop;
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+		nami_gic_set_gicr_info(gicr_base, (uint64_t)(soc_base_phys + gicr_base_prop), gicr_size, gicr_stride);
+#endif
 	}
 
 	// Find the redistributor for this processor

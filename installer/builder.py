@@ -1,9 +1,10 @@
 """End-to-end rootless NamiOS build pipeline (APFS rootfs + AVB boot.img + TWRP ZIP).
 
-Reuses the battle-tested repository tools (tools/mkapfs.py, tools/mkadt.py, tools/mkpayload.py,
-tools/launchd-fips-noverify.py, tools/ios27root/gen-launchd-plist.py, tools/dsc-relink.py,
-tools/pacstrip/pacstrip.c, tools/agent/vendor/{mkbootimg,avb}) while orchestrating all user-supplied
-proprietary inputs completely outside git.
+Runs the repository's own scripts in this process (`tools.py`): tools/mkapfs.py, mkadt.py, mkpayload.py,
+launchd-fips-noverify.py, ios27root/gen-launchd-plist.py, dsc-relink.py and agent/vendor/{mkbootimg,avb}. The iOS
+system is put together in memory (`rootfs.py`) from Apple's disk images (`apfs.py`) and written straight into
+the APFS image, so the same build works on Linux, macOS and Windows with nothing else installed. Everything
+proprietary comes from the user and stays outside git.
 """
 
 from __future__ import annotations
@@ -11,7 +12,6 @@ from __future__ import annotations
 import concurrent.futures
 import datetime
 import gzip
-import hashlib
 import importlib
 import importlib.util
 import json
@@ -30,37 +30,32 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import InstallerError, REPO_ROOT, __version__
+from . import InstallerError, REPO_ROOT, __version__, adhoc, native
 from .catalog import (
     ACTIVE_DEVICE,
-    BOOT_AVB_SALT,
-    BOOT_HEADER_CMDLINE,
-    BOOT_HEADER_VERSION,
-    BOOT_OS_PATCH_LEVEL,
-    BOOT_OS_VERSION,
-    BOOT_PARTITION_SIZE,
     DEFAULT_ADT_CONFIG,
     DeviceProfile,
     IOS_BUILD,
-    IOS_VERSION,
     build_bringup_cmdline,
     build_cmdline,
     find_executable,
     load_device_profile,
 )
+from .apfs import ApfsVolume, read_volume
 from .extract import extract_ipsw_main, extract_ipsw_touchid_sources, extract_pixel_firmware
 from .kext_select import select_device_kexts
 from .oss_pack import (
     TOYBOX_LINKS,
-    ensure_pacstrip,
     find_staged_kernel,
     find_staged_kext_sdk,
     find_staged_kexts,
     resolve_oss_bundle,
     sha256_file,
 )
+from .rootfs import HostFile, Rootfs, programs
 from .scanner import scan_inputs
 from .sparse import raw_to_sparse
+from .tools import run_tool
 from .twrp import build_twrp_zip
 
 LogFn = Callable[[str], None]
@@ -89,7 +84,6 @@ class BuildConfig:
     dtb_path: Path | None = None   # required for Android boot header v2 devices (e.g. flame, sunfish)
     repo_root: Path = REPO_ROOT
     pf27_dir: Path | None = None
-    keep_stage: bool = False
 
 
 def _load_kext_linker(repo_root: Path = REPO_ROOT):
@@ -315,189 +309,65 @@ def dir_size_bytes(path: Path) -> int:
     return total
 
 
-class _ApfsMount:
-    """Context manager for rootless apfs-fuse read-only DMG mounts with guaranteed unmount."""
-
-    def __init__(self, dmg: Path, mount_dir: Path, link_dir: Path, tag: str) -> None:
-        self.dmg = dmg
-        self.mount_dir = mount_dir
-        self.link_path = link_dir / f"{tag}.dmg"
-        self.mounted = False
-
-    def __enter__(self) -> Path:
-        apfs_fuse = find_executable(("apfs-fuse",))
-        if not apfs_fuse:
-            raise InstallerError("Missing 'apfs-fuse' required to mount Apple APFS DMGs rootlessly.")
-        self.mount_dir.mkdir(parents=True, exist_ok=True)
-        # Symlink without commas so FUSE -o option parsing never breaks on iPhone12,3 paths
-        if self.link_path.exists() or self.link_path.is_symlink():
-            self.link_path.unlink()
-        os.symlink(self.dmg.resolve(), self.link_path)
-        r = subprocess.run([apfs_fuse, str(self.link_path), str(self.mount_dir)], capture_output=True, text=True)
-        if r.returncode != 0:
-            raise InstallerError(f"apfs-fuse failed for {self.dmg.name}: {r.stderr.strip()}")
-        self.mounted = True
-        root_sub = self.mount_dir / "root"
-        return root_sub if root_sub.is_dir() else self.mount_dir
-
-    def __exit__(self, *_exc: object) -> None:
-        if self.mounted:
-            for cmd in (["fusermount3", "-u", str(self.mount_dir)], ["fusermount", "-u", str(self.mount_dir)]):
-                if shutil.which(cmd[0]):
-                    r = subprocess.run(cmd, capture_output=True)
-                    if r.returncode == 0:
-                        break
-            self.mounted = False
-        self.link_path.unlink(missing_ok=True)
+DSC_DIR = "System/Library/Caches/com.apple.dyld"
+_SHARED_DIR_MODES = {"private/var/local/hmetal/cache": 0o1777, "private/var/db/hakios-metal-cache": 0o1777}
 
 
-def _run(cmd: list[str], log: LogFn, env: dict[str, str] | None = None, cwd: Path | None = None) -> str:
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=str(cwd) if cwd else None)
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()[-2000:]
-        raise InstallerError(f"Command failed ({proc.returncode}): {' '.join(cmd)}\n{err}")
-    return proc.stdout
+def _pacstrip_programs(tree: Rootfs, out_dir: Path, log: LogFn) -> int:
+    """Rewrite every arm64e program and library that is a file of its own (namitool macho-list)."""
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True)
+    found = [(path, node) for path, node in programs(tree.walk()) if not path.rsplit("/", 1)[-1].startswith("dyld_shared_cache")]
+    log(f"  copying {len(found)} arm64e programs out of the disk images...")
+
+    def fetch(i: int) -> Path:
+        copy = out_dir / f"{i:05d}"
+        with open(copy, "wb") as f:
+            found[i][1].source.copy_to(f)
+        return copy
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as ex:
+        copies = list(ex.map(fetch, range(len(found))))
+    names = out_dir / "list.txt"
+    names.write_text("".join(f"{c}\n" for c in copies), encoding="utf-8", newline="\n")
+    out = native.run(["macho-list", str(names)], "Rewriting the arm64e programs failed", log)
+    for (_path, node), copy in zip(found, copies):
+        node.source = HostFile(copy)
+    log(f"  {out.strip().splitlines()[-1]}")
+    return len(found)
 
 
-def _record_tree_manifest(src_dir: Path, prefix: str, manifest_path: Path) -> None:
-    prefix = prefix.strip("/")
-    with open(manifest_path, "a", encoding="utf-8", errors="surrogateescape") as out:
-        if not prefix:
-            st = os.lstat(src_dir)
-            out.write(f"{st.st_mode:o}\t{st.st_uid}\t{st.st_gid}\t.\n")
-        for dp, dns, fns in os.walk(src_dir):
-            for nm in dns + fns:
-                p = os.path.join(dp, nm)
-                rel = os.path.relpath(p, src_dir)
-                if rel == ".fseventsd" or rel.startswith(".fseventsd/"):
-                    continue
-                full_rel = f"{prefix}/{rel}" if prefix else rel
-                try:
-                    st = os.lstat(p)
-                except OSError:
-                    continue
-                out.write(f"{st.st_mode:o}\t{st.st_uid}\t{st.st_gid}\t{full_rel}\n")
+def _stripped_dsc(files: dict[str, Any], out_dir: Path, what: str, log: LogFn) -> Path:
+    """The dyld shared cache with its arm64e code rewritten, in `out_dir`; kept between builds."""
+    if (out_dir / "dyld_shared_cache_arm64e").is_file():
+        log(f"  reusing the rewritten {what} from {out_dir}")
+        return out_dir
+    if "dyld_shared_cache_arm64e" not in files:
+        raise InstallerError(f"The IPSW's SystemOS image does not contain the {what}.")
+    tmp = out_dir.with_name(out_dir.name + ".tmp")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    log(f"  copying and rewriting the {what} ({len(files)} files)...")
+
+    def fetch(name: str) -> None:
+        with open(tmp / name, "wb") as f:
+            files[name].copy_to(f)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        list(ex.map(fetch, files))
+    native.run(["cache-in-place", *(str(tmp / n) for n in sorted(files))], f"Rewriting the {what} failed", log)
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    os.replace(tmp, out_dir)
+    return out_dir
 
 
-_PRESERVED_DIR_MODES: dict[str, int] = {
-    "private/var/local/hmetal/cache": 0o1777,
-    "private/var/db/hakios-metal-cache": 0o1777,
-}
-
-
-def _record_fixed_tree_manifest(src_dir: Path, root_dir: Path, manifest_path: Path, uid: int = 0, gid: int = 0) -> None:
-    lines: list[str] = []
-    for dp, dns, fns in os.walk(src_dir):
-        for nm in dns:
-            p = Path(dp) / nm
-            rel = p.relative_to(root_dir).as_posix()
-            dmode = _PRESERVED_DIR_MODES.get(rel, 0o755)
-            lines.append(f"{stat.S_IFDIR | dmode:o}\t{uid}\t{gid}\t{rel}\n")
-        for nm in fns:
-            p = Path(dp) / nm
-            rel = p.relative_to(root_dir).as_posix()
-            if p.is_symlink():
-                lines.append(f"{stat.S_IFLNK | 0o777:o}\t{uid}\t{gid}\t{rel}\t{os.readlink(p)}\n")
-            else:
-                mode = p.stat().st_mode & 0o7777
-                if rel.endswith("/namictl"):
-                    mode = 0o4755
-                lines.append(f"{stat.S_IFREG | mode:o}\t{uid}\t{gid}\t{rel}\n")
-    with open(manifest_path, "a", encoding="utf-8", errors="surrogateescape") as out:
-        out.writelines(lines)
-
-
-def _inst_dir(root: Path, manifest: Path, uid: int, gid: int, mode: int, *rels: str) -> None:
-    with open(manifest, "a", encoding="utf-8", errors="surrogateescape") as mf:
-        for rel in rels:
-            rel_clean = rel.strip("/")
-            d = root / rel_clean
-            d.mkdir(parents=True, exist_ok=True)
-            os.chmod(d, 0o755)
-            mf.write(f"{stat.S_IFDIR | mode:o}\t{uid}\t{gid}\t{rel_clean}\n")
-
-
-def _inst_file_bytes(root: Path, manifest: Path, uid: int, gid: int, mode: int, rel: str, data: bytes) -> None:
-    rel_clean = rel.strip("/")
-    dst = root / rel_clean
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.write_bytes(data)
-    os.chmod(dst, mode | 0o600)
-    with open(manifest, "a", encoding="utf-8", errors="surrogateescape") as mf:
-        mf.write(f"{stat.S_IFREG | mode:o}\t{uid}\t{gid}\t{rel_clean}\n")
-
-
-def _inst_symlink(root: Path, manifest: Path, target: str, rel: str) -> None:
-    rel_clean = rel.strip("/")
-    dst = root / rel_clean
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists() or dst.is_symlink():
-        dst.unlink()
-    os.symlink(target, dst)
-    with open(manifest, "a", encoding="utf-8", errors="surrogateescape") as mf:
-        mf.write(f"{stat.S_IFLNK | 0o777:o}\t0\t0\t{rel_clean}\t{target}\n")
-
-
-def _pacstrip_all_machos(root: Path, pacstrip: Path, log: LogFn) -> int:
-    """Rewrite all standalone arm64e Mach-O binaries in rootfs + Cryptexes in parallel."""
-    targets: list[tuple[Path, os.stat_result]] = []
-    seen_inodes: set[tuple[int, int]] = set()
-
-    for dp, _dns, fns in os.walk(root):
-        for fn in fns:
-            if fn.startswith("dyld_shared_cache_arm64e"):
-                continue
-            p = Path(dp) / fn
-            try:
-                st = os.lstat(p)
-            except OSError:
-                continue
-            if not stat.S_ISREG(st.st_mode) or st.st_size < 4096:
-                continue
-            ino = (st.st_dev, st.st_ino)
-            if ino in seen_inodes:
-                continue
-            try:
-                with open(p, "rb") as f:
-                    hdr = f.read(12)
-            except OSError:
-                continue
-            if len(hdr) < 12:
-                continue
-            magic, cputype, cpusub = struct.unpack_from("<III", hdr, 0)
-            if magic == 0xFEEDFACF and cputype == 0x0100000C and (cpusub & 0xFF) == 2:
-                seen_inodes.add(ino)
-                targets.append((p, st))
-
-    def strip_one(item: tuple[Path, os.stat_result]) -> tuple[bool, Path, str]:
-        p, st = item
-        tmp = p.with_name(p.name + ".pacstrip")
-        r = subprocess.run([str(pacstrip), "macho", str(p), str(tmp)], capture_output=True, text=True)
-        if r.returncode != 0:
-            tmp.unlink(missing_ok=True)
-            return (False, p, r.stderr.strip())
-        data = tmp.read_bytes()
-        with open(p, "r+b") as dst:
-            dst.write(data)
-            dst.truncate(len(data))
-        tmp.unlink(missing_ok=True)
-        os.chmod(p, (st.st_mode & 0o7777) | 0o600)
-        return (True, p, "")
-
-    ok = 0
-    fails: list[tuple[Path, str]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 8) as ex:
-        for success, p, err in ex.map(strip_one, targets):
-            if success:
-                ok += 1
-            else:
-                fails.append((p, err))
-
-    log(f"  pacstrip macho: {ok}/{len(targets)} arm64e binaries stripped ({len(fails)} failed)")
-    if fails:
-        preview = "\n".join(f"  {p}: {e}" for p, e in fails[:10])
-        raise InstallerError(f"pacstrip failed on {len(fails)} Mach-O binary(ies):\n{preview}")
-    return ok
+def _dsc_files(tree: Rootfs, base: str) -> dict[str, Any]:
+    folder = tree.get(f"{base}/{DSC_DIR}" if base else DSC_DIR)
+    names = folder.children if folder is not None else {}
+    return {n: (c.hardlink_of or c).source for n, c in names.items() if n.startswith("dyld_shared_cache_arm64e")}
 
 
 def _prepare_touchid_files(
@@ -505,7 +375,6 @@ def _prepare_touchid_files(
     main_dsc_dir: Path,
     deployed_launchd_plist: Path,
     work_dir: Path,
-    pacstrip: Path,
     repo_root: Path,
     log: LogFn,
 ) -> tuple[Path, Path]:
@@ -517,84 +386,35 @@ def _prepare_touchid_files(
 
     if "libbkdm1" in touchid_sources and "mesa_plist" in touchid_sources:
         shutil.copy2(touchid_sources["libbkdm1"], out_dylib)
-        gen_plist = repo_root / "tools" / "ios27root" / "gen-launchd-plist.py"
-        _run(
-            [
-                sys.executable,
-                "-I",
-                str(gen_plist),
-                "--add-mesa",
-                str(deployed_launchd_plist),
-                str(touchid_sources["mesa_plist"]),
-                str(out_plist),
-            ],
-            log,
+        run_tool(
+            "tools/ios27root/gen-launchd-plist.py",
+            ["--add-mesa", deployed_launchd_plist, touchid_sources["mesa_plist"], out_plist],
+            repo_root,
         )
         return out_dylib, out_plist
 
-    # Full iPhone14,6 24C69 IPSW path: mount SystemOS + OS, strip SE DSC, dsc-relink libBKDM1, sign, extract mesa job
-    ldid = find_executable(("ldid",))
-    if not ldid:
-        raise InstallerError("Missing 'ldid' required to ad-hoc sign relinked libBKDM1.dylib for Touch ID.")
-
-    se_dsc_stripped = work_dir / "dsc-touchid-stripped"
+    # The whole iPhone14,6 24C69 IPSW: rewrite its cache, take libBKDM1 out of it, sign it, copy the mesa job
+    se_dsc = work_dir / "dsc-touchid-stripped"
+    with native.Decoder() as decoder:
+        if not (se_dsc / "dyld_shared_cache_arm64e").is_file():
+            se_sys = Rootfs(read_volume(touchid_sources["sysos_dmg"], decoder))
+            _stripped_dsc(_dsc_files(se_sys, ""), se_dsc, "Touch ID IPSW's dyld shared cache", log)
+        launchd = plistlib.loads(ApfsVolume(touchid_sources["os_dmg"], decoder=decoder).file("System/Library/xpc/launchd.plist").read())
+    mesa_job = launchd.get("LaunchDaemons", {}).get("/System/Library/LaunchDaemons/com.apple.biometrickitd.mesa.plist")
+    if not isinstance(mesa_job, dict):
+        raise InstallerError("Touch ID IPSW launchd.plist does not contain com.apple.biometrickitd.mesa")
     mesa_job_path = out_dir / "com.apple.biometrickitd.mesa.plist"
+    mesa_job_path.write_bytes(plistlib.dumps(mesa_job, fmt=plistlib.FMT_BINARY))
 
-    with tempfile.TemporaryDirectory(prefix="ios27-tid-mnt-") as mnt_base_s:
-        mnt_base = Path(mnt_base_s)
-        if not (se_dsc_stripped / "dyld_shared_cache_arm64e").is_file():
-            se_dsc_stripped.mkdir(parents=True, exist_ok=True)
-            with _ApfsMount(touchid_sources["sysos_dmg"], mnt_base / "se-sys", mnt_base, "se-sys") as se_sys:
-                dsc_src = se_sys / "System" / "Library" / "Caches" / "com.apple.dyld"
-                subcaches = sorted(str(p) for p in dsc_src.glob("dyld_shared_cache_arm64e*"))
-                if not subcaches:
-                    raise InstallerError("Touch ID IPSW SystemOS DMG does not contain dyld_shared_cache_arm64e*")
-                log(f"  stripping Touch ID IPSW DSC ({len(subcaches)} files) for libBKDM1.dylib...")
-                _run([str(pacstrip), "cache", str(se_dsc_stripped), *subcaches], log)
-
-        # Extract com.apple.biometrickitd.mesa job from Touch ID IPSW stock launchd.plist
-        if not mesa_job_path.is_file():
-            with _ApfsMount(touchid_sources["os_dmg"], mnt_base / "se-os", mnt_base, "se-os") as se_os:
-                se_lp = se_os / "System" / "Library" / "xpc" / "launchd.plist"
-                with open(se_lp, "rb") as f:
-                    d = plistlib.load(f)
-                mesa_job = d.get("LaunchDaemons", {}).get("/System/Library/LaunchDaemons/com.apple.biometrickitd.mesa.plist")
-                if not isinstance(mesa_job, dict):
-                    raise InstallerError("Touch ID IPSW launchd.plist does not contain com.apple.biometrickitd.mesa")
-                with open(mesa_job_path, "wb") as f:
-                    plistlib.dump(mesa_job, f, fmt=plistlib.FMT_BINARY)
-
-    if not out_dylib.is_file():
-        log("  relinking standalone /usr/lib/libBKDM1.dylib against main D421AP cache via tools/dsc-relink.py...")
-        relink = repo_root / "tools" / "dsc-relink.py"
-        _run(
-            [
-                sys.executable,
-                "-I",
-                str(relink),
-                str(se_dsc_stripped / "dyld_shared_cache_arm64e"),
-                "/usr/lib/libBKDM1.dylib",
-                str(out_dylib),
-                "--target",
-                str(main_dsc_dir / "dyld_shared_cache_arm64e"),
-            ],
-            log,
-        )
-        _run([ldid, "-Cadhoc", "-S", str(out_dylib)], log)
-
-    gen_plist = repo_root / "tools" / "ios27root" / "gen-launchd-plist.py"
-    _run(
-        [
-            sys.executable,
-            "-I",
-            str(gen_plist),
-            "--add-mesa",
-            str(deployed_launchd_plist),
-            str(mesa_job_path),
-            str(out_plist),
-        ],
-        log,
+    log("  relinking standalone /usr/lib/libBKDM1.dylib against main D421AP cache via tools/dsc-relink.py...")
+    run_tool(
+        "tools/dsc-relink.py",
+        [se_dsc / "dyld_shared_cache_arm64e", "/usr/lib/libBKDM1.dylib", out_dylib,
+         "--target", main_dsc_dir / "dyld_shared_cache_arm64e"],
+        repo_root,
     )
+    out_dylib.write_bytes(adhoc.sign(out_dylib.read_bytes(), "libBKDM1.dylib"))
+    run_tool("tools/ios27root/gen-launchd-plist.py", ["--add-mesa", deployed_launchd_plist, mesa_job_path, out_plist], repo_root)
     return out_dylib, out_plist
 
 
@@ -692,13 +512,7 @@ def build_boot_image(
     prof = device or ACTIVE_DEVICE
     header_version = str(prof.boot_header_version)
     tools_dir = repo_root / "tools"
-    mkb_py = tools_dir / "agent" / "vendor" / "mkbootimg" / "mkbootimg.py"
-    avb_py = tools_dir / "agent" / "vendor" / "avb" / "avbtool.py"
-    mkpayload_py = tools_dir / "mkpayload.py"
-    mkadt_py = tools_dir / "mkadt.py"
-    for req in (mkb_py, avb_py, mkpayload_py, mkadt_py):
-        if not req.is_file():
-            raise InstallerError(f"Missing required repo build tool: {req}")
+    mkbootimg, avbtool = "tools/agent/vendor/mkbootimg/mkbootimg.py", "tools/agent/vendor/avb/avbtool.py"
 
     if len(cmdline.encode("utf-8")) >= 608 - 16:
         raise InstallerError(f"Boot cmdline is too long ({len(cmdline)} bytes; max 591)")
@@ -716,9 +530,6 @@ def build_boot_image(
 
         # 1. Build base ADT with tools/mkadt.py for the target device pack
         adt_cmd = [
-            sys.executable,
-            "-I",
-            str(mkadt_py),
             str(adt_bin),
             "--device",
             prof.codename,
@@ -733,7 +544,7 @@ def build_boot_image(
         if enable_touchid:
             adt_cmd.append("--mesa")
         log(f"  building {prof.model} ({prof.codename}) Apple DeviceTree (mkadt.py)...")
-        _run(adt_cmd, log)
+        run_tool("tools/mkadt.py", adt_cmd, repo_root)
 
         # 2. Enforce canonical [adt] properties (osenvironment, Touch ID label, nami-board, nami-ios)
         if str(tools_dir) not in sys.path:
@@ -783,9 +594,6 @@ def build_boot_image(
         payload_bin = t / "sweet.payload"
         validated_kexts: list[dict[str, Any]] = []
         mp_cmd = [
-            sys.executable,
-            "-I",
-            str(mkpayload_py),
             str(kernel_path),
             str(adt_bin),
             str(payload_bin),
@@ -818,7 +626,7 @@ def build_boot_image(
                 + (f" + {prof.gpu} firmware" if has_gpufw else " (bring-up, no GPU fw)")
                 + " (mkpayload.py)..."
             )
-        mp_out = _run(mp_cmd, log)
+        mp_out = run_tool("tools/mkpayload.py", mp_cmd, repo_root)
 
         # 4. Wrap shim + payload in Android boot image (supports v2, v3, and v4 with boot/init_boot/vendor_boot)
         tmp_img = t / "boot.img"
@@ -832,10 +640,9 @@ def build_boot_image(
         def _avb_sign(img_path: Path, part_name: str, part_size: int) -> None:
             min_size = ((img_path.stat().st_size + 65536 + 0x100000 - 1) // 0x100000) * 0x100000
             eff_size = max(part_size, min_size)
-            _run(
+            run_tool(
+                avbtool,
                 [
-                    sys.executable,
-                    str(avb_py),
                     "add_hash_footer",
                     "--image",
                     str(img_path),
@@ -848,7 +655,7 @@ def build_boot_image(
                     "--hash_algorithm",
                     "sha256",
                 ],
-                log,
+                repo_root,
             )
 
         extra_outputs: dict[str, Any] = {}
@@ -861,7 +668,7 @@ def build_boot_image(
             cfg = bootimg_cfg.boot_packaging(str(repo_root / "devices" / prof.codename / "device.toml"))
             mkb_args = bootimg_cfg.mkboot_args(cfg, str(pack_path), str(payload_bin), str(tmp_img))
             log(f"  assembling Android v{hdr_ver} boot image (gzip shim + appended DTB, mkbootimg.py)...")
-            _run([sys.executable, str(mkb_py), *mkb_args], log)
+            run_tool(mkbootimg, mkb_args, repo_root)
             if not cfg["avb_footer"]:
                 log(f"  skipping AVB footer (disabled by device pack '{prof.codename}')")
             else:
@@ -871,8 +678,6 @@ def build_boot_image(
         else:
             log(f"  assembling Android v{hdr_ver} boot image (ramdisk={placement}, mkbootimg.py)...")
             mkb_cmd = [
-                sys.executable,
-                str(mkb_py),
                 "--header_version",
                 hdr_ver,
                 "--kernel",
@@ -899,7 +704,7 @@ def build_boot_image(
                 mkb_cmd += ["--dtb", str(dtb_path)]
             elif dtb_path is not None and dtb_path.is_file() and placement != "vendor_boot":
                 mkb_cmd += ["--dtb", str(dtb_path)]
-            _run(mkb_cmd, log)
+            run_tool(mkbootimg, mkb_cmd, repo_root)
 
             # 5. Add AVB hash footer (algorithm NONE, deterministic salt from device.toml)
             part_mib = prof.boot_partition_size // (1024 * 1024)
@@ -914,10 +719,9 @@ def build_boot_image(
                 else output_boot_img.with_name(f"{output_boot_img.stem}-init_boot.img")
             )
             log(f"  assembling Android v4 init_boot image ({ib_target.name})...")
-            _run(
+            run_tool(
+                mkbootimg,
                 [
-                    sys.executable,
-                    str(mkb_py),
                     "--header_version",
                     "4",
                     "--ramdisk",
@@ -929,7 +733,7 @@ def build_boot_image(
                     "--output",
                     str(tmp_init_boot),
                 ],
-                log,
+                repo_root,
             )
             _avb_sign(tmp_init_boot, "init_boot", prof.init_boot_partition_size)
             ib_target.parent.mkdir(parents=True, exist_ok=True)
@@ -948,8 +752,6 @@ def build_boot_image(
             )
             log(f"  assembling Android v4 vendor_boot image ({vb_target.name})...")
             vb_cmd = [
-                sys.executable,
-                str(mkb_py),
                 "--header_version",
                 "4",
                 "--pagesize",
@@ -967,7 +769,7 @@ def build_boot_image(
             ]
             if dtb_path is not None and dtb_path.is_file():
                 vb_cmd += ["--dtb", str(dtb_path)]
-            _run(vb_cmd, log)
+            run_tool(mkbootimg, vb_cmd, repo_root)
             _avb_sign(tmp_vendor_boot, "vendor_boot", prof.vendor_boot_partition_size)
             vb_target.parent.mkdir(parents=True, exist_ok=True)
             vb_part = vb_target.with_suffix(".img.part")
@@ -997,22 +799,30 @@ def build_boot_image(
     }
 
 
-def _seed_ios27_var_and_prefs(root: Path, manifest: Path, repo_root: Path, ssh_pubkey: Path | None, log: LogFn) -> None:
+def _inst_dir(tree: Rootfs, uid: int, gid: int, mode: int, *rels: str) -> None:
+    for rel in rels:
+        tree.mkdir(rel, mode, uid, gid)
+
+
+def _inst_file_bytes(tree: Rootfs, uid: int, gid: int, mode: int, rel: str, data: bytes) -> None:
+    tree.put(rel, data, mode, uid, gid)
+
+
+def _seed_ios27_var_and_prefs(tree: Rootfs, repo_root: Path, ssh_pubkey: Path | None, log: LogFn) -> None:
     """Seed required iOS 27.3 /private/var directories, keybags, prefs, and SSH authorized_keys."""
     # Container skeleton
     for sub, uid in (("Bundle", 33), ("Data/System", 0), ("Shared/SystemGroup", 0), ("Temp", 0)):
-        _inst_dir(root, manifest, uid, uid, 0o755, f"private/var/containers/{sub}")
+        _inst_dir(tree, uid, uid, 0o755, f"private/var/containers/{sub}")
 
     # logd stores
-    _inst_dir(root, manifest, 272, 272, 0o751, "private/var/db/diagnostics")
-    _inst_dir(root, manifest, 272, 272, 0o755, "private/var/db/uuidtext", "private/var/db/diagnostics/timesync")
+    _inst_dir(tree, 272, 272, 0o751, "private/var/db/diagnostics")
+    _inst_dir(tree, 272, 272, 0o755, "private/var/db/uuidtext", "private/var/db/diagnostics/timesync")
     for d in ("diagnostics", "uuidtext", "diagnostics/timesync"):
-        _inst_file_bytes(root, manifest, 272, 272, 0o644, f"private/var/db/{d}/.migrated", b"")
+        _inst_file_bytes(tree, 272, 272, 0o644, f"private/var/db/{d}/.migrated", b"")
 
     # /private/var skeleton + NamiMetal cache dirs
     _inst_dir(
-        root,
-        manifest,
+        tree,
         501,
         501,
         0o755,
@@ -1022,8 +832,7 @@ def _seed_ios27_var_and_prefs(root: Path, manifest: Path, repo_root: Path, ssh_p
         "private/var/mobile/Library/Preferences/ByHost",
     )
     _inst_dir(
-        root,
-        manifest,
+        tree,
         25,
         25,
         0o755,
@@ -1031,10 +840,9 @@ def _seed_ios27_var_and_prefs(root: Path, manifest: Path, repo_root: Path, ssh_p
         "private/var/wireless/Library",
         "private/var/wireless/Library/Preferences",
     )
-    _inst_dir(root, manifest, 501, 501, 0o700, "private/var/mobile/tmp")
+    _inst_dir(tree, 501, 501, 0o700, "private/var/mobile/tmp")
     _inst_dir(
-        root,
-        manifest,
+        tree,
         0,
         0,
         0o755,
@@ -1054,24 +862,24 @@ def _seed_ios27_var_and_prefs(root: Path, manifest: Path, repo_root: Path, ssh_p
         "private/var/local/fpc",
         "private/var/local/keystore",
     )
-    _inst_dir(root, manifest, 0, 0, 0o1777, "private/var/db/hakios-metal-cache", "private/var/local/hmetal/cache")
-    _inst_symlink(root, manifest, "/usr/share/zoneinfo.default", "private/var/db/timezone/zoneinfo")
-    _inst_symlink(root, manifest, "zoneinfo/UTC", "private/var/db/timezone/localtime")
+    _inst_dir(tree, 0, 0, 0o1777, "private/var/db/hakios-metal-cache", "private/var/local/hmetal/cache")
+    tree.symlink("/usr/share/zoneinfo.default", "private/var/db/timezone/zoneinfo")
+    tree.symlink("zoneinfo/UTC", "private/var/db/timezone/localtime")
 
     # Keybags (systembag.kb + persona.kb)
-    _inst_dir(root, manifest, 0, 0, 0o700, "private/var/keybags")
+    _inst_dir(tree, 0, 0, 0o700, "private/var/keybags")
     sysbag = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
         '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
         "<plist version=\"1.0\"><dict><key>KeyBagKeys</key><data>U1dFRVQ=</data></dict></plist>\n"
     ).encode("utf-8")
-    _inst_file_bytes(root, manifest, 0, 0, 0o600, "private/var/keybags/systembag.kb", sysbag)
+    _inst_file_bytes(tree, 0, 0, 0o600, "private/var/keybags/systembag.kb", sysbag)
     persona = plistlib.dumps(
         {"UsePersonaManifestVersion": 1, "UsePersonaGenerationID": 1, "UserPersonaDictionary": {}},
         fmt=plistlib.FMT_BINARY,
     )
-    _inst_file_bytes(root, manifest, 0, 0, 0o600, "private/var/keybags/persona.kb", persona)
+    _inst_file_bytes(tree, 0, 0, 0o600, "private/var/keybags/persona.kb", persona)
 
     # Stock repo preference templates (tools/ios27root/)
     tpl_dir = repo_root / "tools" / "ios27root"
@@ -1083,12 +891,11 @@ def _seed_ios27_var_and_prefs(root: Path, manifest: Path, repo_root: Path, ssh_p
     ):
         src = tpl_dir / fn
         if src.is_file():
-            _inst_file_bytes(root, manifest, 501, 501, 0o600, f"private/var/mobile/Library/Preferences/{fn}", src.read_bytes())
+            _inst_file_bytes(tree, 501, 501, 0o600, f"private/var/mobile/Library/Preferences/{fn}", src.read_bytes())
     sc_src = tpl_dir / "preferences.plist"
     if sc_src.is_file():
         _inst_file_bytes(
-            root,
-            manifest,
+            tree,
             0,
             0,
             0o644,
@@ -1098,23 +905,20 @@ def _seed_ios27_var_and_prefs(root: Path, manifest: Path, repo_root: Path, ssh_p
 
     # 24C69 build-stamped prefs (DataMigrator, Messages, MobileTimer, PurpleBuddy, Watchdog relaxation)
     build = IOS_BUILD
-    sv_path = root / "System" / "Library" / "CoreServices" / "SystemVersion.plist"
-    if sv_path.is_file():
-        try:
-            build = plistlib.loads(sv_path.read_bytes()).get("ProductBuildVersion", build)
-        except Exception:
-            pass
+    try:
+        build = plistlib.loads(tree.read("System/Library/CoreServices/SystemVersion.plist")).get("ProductBuildVersion", build)
+    except (InstallerError, plistlib.InvalidFileException):
+        pass
 
     def _merge_pref(rel: str, updates: dict[str, Any], uid: int, gid: int, mode: int, fmt=plistlib.FMT_BINARY) -> None:
-        dst = root / rel
         cur: dict[str, Any] = {}
-        if dst.is_file():
+        if tree.get(rel) is not None:
             try:
-                cur = plistlib.loads(dst.read_bytes())
+                cur = plistlib.loads(tree.read(rel))
             except Exception:
                 cur = {}
         cur.update(updates)
-        _inst_file_bytes(root, manifest, uid, gid, mode, rel, plistlib.dumps(cur, fmt=fmt))
+        _inst_file_bytes(tree, uid, gid, mode, rel, plistlib.dumps(cur, fmt=fmt))
 
     _merge_pref(
         "private/var/mobile/Library/Preferences/com.apple.migration.plist",
@@ -1180,10 +984,20 @@ def _seed_ios27_var_and_prefs(root: Path, manifest: Path, repo_root: Path, ssh_p
     if ssh_pubkey and ssh_pubkey.is_file():
         key_bytes = ssh_pubkey.read_bytes()
         for who, uid, gid in (("root", 0, 0), ("mobile", 501, 501)):
-            _inst_dir(root, manifest, uid, gid, 0o755, f"private/var/{who}")
-            _inst_dir(root, manifest, uid, gid, 0o700, f"private/var/{who}/.ssh")
-            _inst_file_bytes(root, manifest, uid, gid, 0o600, f"private/var/{who}/.ssh/authorized_keys", key_bytes)
+            _inst_dir(tree, uid, gid, 0o755, f"private/var/{who}")
+            _inst_dir(tree, uid, gid, 0o700, f"private/var/{who}/.ssh")
+            _inst_file_bytes(tree, uid, gid, 0o600, f"private/var/{who}/.ssh/authorized_keys", key_bytes)
         log(f"  installed SSH authorized_keys from {ssh_pubkey.name}")
+
+
+def _keep_kexts(kexts: list[Path], output_dir: Path) -> None:
+    """Keep the kext files next to the boot image: changing one kext later needs them all (kexts.py)."""
+    folder = output_dir / "kexts"
+    shutil.rmtree(folder, ignore_errors=True)
+    if kexts:
+        folder.mkdir(parents=True)
+        for k in kexts:
+            shutil.copyfile(k, folder / k.name)
 
 
 def run_build(
@@ -1305,6 +1119,7 @@ def run_build(
             device=prof,
             dtb_path=cfg.dtb_path,
         )
+        _keep_kexts(all_kexts, cfg.output_dir)
         (cfg.output_dir / f"namios-{prof.codename}-bringup.cmdline").write_text(cmdline + "\n", encoding="utf-8")
         (cfg.output_dir / f"namios-{prof.codename}-bringup-boot.sha256").write_text(
             f"{boot_info['sha256']}  {boot_img.name}\n", encoding="utf-8"
@@ -1337,17 +1152,17 @@ def run_build(
         )
         return summary
 
-    pacstrip = ensure_pacstrip(cfg.work_dir, oss_root, cfg.repo_root, log)
+    native.namitool(log)
 
     # ---- Stage 2: Extract Apple IPSWs ----
-    stage("extract_ipsw", 10, "Unpacking iOS 27.3 (24C69) IPSW & DeviceTree...")
+    stage("extract_ipsw", 10, "Decrypting iOS's disk images...")
     ipsw_main = extract_ipsw_main(slots["ipsw_main"]["artifacts"], cfg.work_dir, log)
     touchid_sources = (
         extract_ipsw_touchid_sources(slots["ipsw_touchid"]["artifacts"], cfg.work_dir, log) if use_touchid else {}
     )
 
     # ---- Stage 3: Extract Pixel 5 firmware & calibration ----
-    stage("extract_firmware", 24, "Extracting Pixel 5 hardware firmware & calibration...")
+    stage("extract_firmware", 24, "Unpacking the phone's firmware...")
     fw_stage = extract_pixel_firmware(
         slots["pixel_factory"]["artifacts"],
         slots["pixel_device_unique"]["artifacts"],
@@ -1355,263 +1170,112 @@ def run_build(
         log,
     )
 
-    # ---- Stage 4: Stage rootfs, pacstrip, patch launchd, install OSS + firmware ----
-    stage("stage_rootfs", 32, "Mounting Apple DMGs and staging iOS 27.3 rootfs (rootless)...")
-    rootfs_stage = cfg.work_dir / "rootfs-stage"
-    if rootfs_stage.exists():
-        shutil.rmtree(rootfs_stage)
-    rootfs_stage.mkdir(parents=True)
-    manifest = cfg.work_dir / "rootfs.manifest"
-    manifest.write_text("", encoding="utf-8")
+    # ---- Stage 4: Put the system together in memory; contents stay in Apple's images until Stage 5 ----
+    stage("stage_rootfs", 32, "Reading Apple's disk images...")
+    with native.Decoder() as decoder:
+        tree = Rootfs(read_volume(ipsw_main["os_dmg"], decoder))
+        tree.root.children.pop(".fseventsd", None)
+        tree.graft("private/preboot/Cryptexes/OS", read_volume(ipsw_main["sysos_dmg"], decoder))
+        tree.graft("private/preboot/Cryptexes/App", read_volume(ipsw_main["appos_dmg"], decoder))
 
-    dsc_cache_dir = cfg.work_dir / "dsc-d421-stripped"
-    rsync = find_executable(("rsync",))
-    if not rsync:
-        raise InstallerError("Missing 'rsync' required to stage the iOS rootfs.")
-
-    with tempfile.TemporaryDirectory(prefix="ios27-mnt-") as mnt_base_s:
-        mnt_base = Path(mnt_base_s)
-        with (
-            _ApfsMount(ipsw_main["os_dmg"], mnt_base / "os", mnt_base, "os") as os_src,
-            _ApfsMount(ipsw_main["sysos_dmg"], mnt_base / "sys", mnt_base, "sys") as sys_src,
-            _ApfsMount(ipsw_main["appos_dmg"], mnt_base / "app", mnt_base, "app") as app_src,
-        ):
-            log("  copying OS rootfs -> / ...")
-            _record_tree_manifest(os_src, "", manifest)
-            _run(
-                [rsync, "-aH", "--no-owner", "--no-group", "--chmod=u+rwX", "--exclude", "/.fseventsd", f"{os_src}/", f"{rootfs_stage}/"],
-                log,
-            )
-
-            stage("stage_rootfs", 42, "Copying SystemOS & AppOS Cryptexes + stripping arm64e DSC...")
-            sys_dst = rootfs_stage / "private" / "preboot" / "Cryptexes" / "OS"
-            sys_dst.mkdir(parents=True, exist_ok=True)
-            _record_tree_manifest(sys_src, "private/preboot/Cryptexes/OS", manifest)
-
-            if (dsc_cache_dir / "dyld_shared_cache_arm64e").is_file():
-                log(f"  reusing cached stripped 81-subcache DSC from {dsc_cache_dir}")
-                _run(
-                    [
-                        rsync,
-                        "-aH",
-                        "--no-owner",
-                        "--no-group",
-                        "--chmod=u+rwX",
-                        "--exclude",
-                        "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e*",
-                        f"{sys_src}/",
-                        f"{sys_dst}/",
-                    ],
-                    log,
-                )
-            else:
-                _run(
-                    [rsync, "-aH", "--no-owner", "--no-group", "--chmod=u+rwX", f"{sys_src}/", f"{sys_dst}/"],
-                    log,
-                )
-                dsc_in_dir = sys_dst / "System" / "Library" / "Caches" / "com.apple.dyld"
-                subcaches = sorted(str(p) for p in dsc_in_dir.glob("dyld_shared_cache_arm64e*"))
-                if not subcaches:
-                    raise InstallerError("SystemOS Cryptex does not contain dyld_shared_cache_arm64e*")
-                dsc_tmp = cfg.work_dir / ".dsc-strip.tmp"
-                if dsc_tmp.exists():
-                    shutil.rmtree(dsc_tmp)
-                dsc_tmp.mkdir(parents=True)
-                log(f"  running pacstrip cache on {len(subcaches)} DSC subcaches...")
-                _run([str(pacstrip), "cache", str(dsc_tmp), *subcaches], log)
-                if dsc_cache_dir.exists():
-                    shutil.rmtree(dsc_cache_dir)
-                os.replace(dsc_tmp, dsc_cache_dir)
-
-            dsc_target_dir = sys_dst / "System" / "Library" / "Caches" / "com.apple.dyld"
-            dsc_target_dir.mkdir(parents=True, exist_ok=True)
-            for f in dsc_cache_dir.glob("dyld_shared_cache_arm64e*"):
-                shutil.copy2(f, dsc_target_dir / f.name)
-
-            app_dst = rootfs_stage / "private" / "preboot" / "Cryptexes" / "App"
-            app_dst.mkdir(parents=True, exist_ok=True)
-            _record_tree_manifest(app_src, "private/preboot/Cryptexes/App", manifest)
-            _run([rsync, "-aH", "--no-owner", "--no-group", "--chmod=u+rwX", f"{app_src}/", f"{app_dst}/"], log)
-
-    # Free ~15 GiB of decrypted DMGs now that apfs-fuse is unmounted and rootfs is staged
-    if cfg.auto_clean:
-        ipsw_work_dir = cfg.work_dir / "ipsw-main"
-        if ipsw_work_dir.is_dir():
-            for dmg_f in ipsw_work_dir.glob("*.dmg*"):
-                dmg_f.unlink(missing_ok=True)
-            log("  freed temporary decrypted Apple DMGs (~15 GiB reclaimed before APFS pack)")
-
-    # Strip all standalone arm64e Mach-Os
-    stage("pacstrip", 52, "Rewriting standalone arm64e Mach-O binaries (pacstrip macho)...")
-    _pacstrip_all_machos(rootfs_stage, pacstrip, log)
-
-    # Hard-link DSC & Cryptex-only files to root paths
-    log("  hard-linking DSC and Cryptex files to root paths...")
-    dsc_root = rootfs_stage / "System" / "Library" / "Caches" / "com.apple.dyld"
-    dsc_root.mkdir(parents=True, exist_ok=True)
-    dsc_cryptex = rootfs_stage / "private" / "preboot" / "Cryptexes" / "OS" / "System" / "Library" / "Caches" / "com.apple.dyld"
-    for f in dsc_cryptex.iterdir():
-        dst = dsc_root / f.name
-        if dst.exists() or dst.is_symlink():
-            dst.unlink()
-        os.link(f, dst)
-
-    for cname in ("OS", "App"):
-        cbase = rootfs_stage / "private" / "preboot" / "Cryptexes" / cname
-        for dp, _dns, fns in os.walk(cbase):
-            for fn in fns:
-                src = Path(dp) / fn
-                rel = src.relative_to(cbase)
-                if rel.as_posix().startswith("System/Library/Caches/com.apple.dyld/"):
-                    continue
-                dst = rootfs_stage / rel
-                if not dst.exists() and not dst.is_symlink():
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    if src.is_symlink():
-                        os.symlink(os.readlink(src), dst)
-                    else:
-                        os.link(src, dst)
-
-    # Move /private/var/staged_system_apps/*.app -> /Applications/
-    staged_apps = rootfs_stage / "private" / "var" / "staged_system_apps"
-    if staged_apps.is_dir():
-        moved = 0
-        (rootfs_stage / "Applications").mkdir(exist_ok=True)
-        for app in sorted(staged_apps.glob("*.app")):
-            dst = rootfs_stage / "Applications" / app.name
-            if not dst.exists():
-                shutil.move(str(app), str(dst))
-                moved += 1
-        if moved > 0:
-            extra_lines = []
-            with open(manifest, "r", encoding="utf-8", errors="surrogateescape") as mf:
-                for line in mf:
-                    parts = line.rstrip("\n").split("\t")
-                    if len(parts) >= 4 and parts[3].startswith("private/var/staged_system_apps/"):
-                        parts[3] = "Applications/" + parts[3][len("private/var/staged_system_apps/") :]
-                        extra_lines.append("\t".join(parts) + "\n")
-            with open(manifest, "a", encoding="utf-8", errors="surrogateescape") as mf:
-                mf.writelines(extra_lines)
-            log(f"  moved {moved} staged system apps into /Applications/")
-
-    # Patch /sbin/launchd & /System/Library/xpc/launchd.plist
-    stage("patch_system", 60, "Patching launchd, generating launchd.plist, and overlaying NamiOS drivers...")
-    launchd_path = rootfs_stage / "sbin" / "launchd"
-    launchd_tmp = cfg.work_dir / "launchd.patched"
-    _run(
-        [
-            sys.executable,
-            "-I",
-            str(cfg.repo_root / "tools" / "launchd-fips-noverify.py"),
-            str(launchd_path),
-            str(launchd_tmp),
-            "--no-reboot-task",
-            "sysstatuscheck",
-        ],
-        log,
-    )
-    launchd_path.write_bytes(launchd_tmp.read_bytes())
-    launchd_tmp.unlink(missing_ok=True)
-
-    stock_lp = rootfs_stage / "System" / "Library" / "xpc" / "launchd.plist"
-    patched_lp = cfg.work_dir / "launchd.plist.patched"
-    _run(
-        [
-            sys.executable,
-            "-I",
-            str(cfg.repo_root / "tools" / "ios27root" / "gen-launchd-plist.py"),
-            str(stock_lp),
-            str(patched_lp),
-        ],
-        log,
-    )
-    stock_lp.write_bytes(patched_lp.read_bytes())
-
-    # Optional Touch ID: relink libBKDM1.dylib + mesa launchd.plist into /private/var/local/dsc-alt/
-    if use_touchid:
-        log("  preparing Touch ID support (libBKDM1.dylib + biometrickitd.mesa)...")
-        bkdm1, alt_lp = _prepare_touchid_files(
-            touchid_sources,
-            dsc_cache_dir,
-            patched_lp,
-            cfg.work_dir,
-            pacstrip,
-            cfg.repo_root,
-            log,
+        stage("stage_rootfs", 40, "Copying and rewriting the dyld shared cache...")
+        cryptex = "private/preboot/Cryptexes/OS"
+        dsc_cache_dir = _stripped_dsc(
+            _dsc_files(tree, cryptex), cfg.work_dir / "dsc-d421-stripped", "dyld shared cache", log
         )
-        _inst_dir(rootfs_stage, manifest, 0, 0, 0o755, "private/var/local/dsc-alt")
-        _inst_file_bytes(rootfs_stage, manifest, 0, 0, 0o755, "private/var/local/dsc-alt/libBKDM1.dylib", bkdm1.read_bytes())
-        _inst_file_bytes(rootfs_stage, manifest, 0, 0, 0o644, "private/var/local/dsc-alt/launchd.plist", alt_lp.read_bytes())
+        for name in _dsc_files(tree, cryptex):
+            node = tree.get(f"{cryptex}/{DSC_DIR}/{name}")
+            assert node is not None
+            (node.hardlink_of or node).source = HostFile(dsc_cache_dir / name)
 
-    # Seed /private/var skeleton, keybags, prefs, and SSH key
-    ssh_art = next(iter(slots["ssh_pubkey"]["artifacts"]), None)
-    ssh_pub = Path(ssh_art["path"]) if ssh_art else None
-    _seed_ios27_var_and_prefs(rootfs_stage, manifest, cfg.repo_root, ssh_pub, log)
+        stage("pacstrip", 50, "Rewriting the arm64e programs...")
+        _pacstrip_programs(tree, cfg.work_dir / "programs", log)
 
-    # Overlay open-source NamiOS components (NamiMetal, RedwoodAudio, shims, tools)
-    oss_rootfs = oss_root / "rootfs"
-    if oss_rootfs.is_dir():
-        log("  overlaying open-source NamiOS drivers, shims, and tools...")
-        shutil.copytree(oss_rootfs, rootfs_stage, dirs_exist_ok=True)
-        for sub in (
-            "System/Library/Extensions/NamiMetal.bundle",
-            "System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver",
-            "private/var/local/bin",
-            "private/var/local/lib",
-            "private/var/local/hmetal",
-        ):
-            p = rootfs_stage / sub
-            if p.is_dir():
-                _record_fixed_tree_manifest(p, rootfs_stage, manifest, uid=0, gid=0)
+        # The shared cache and what only the Cryptexes have, at their usual paths too
+        tree.mkdir(DSC_DIR)
+        for name in list(tree.mkdir(f"{cryptex}/{DSC_DIR}").children):
+            tree.link(f"{cryptex}/{DSC_DIR}/{name}", f"{DSC_DIR}/{name}")
+        for cname in ("OS", "App"):
+            tree.add_missing(f"private/preboot/Cryptexes/{cname}", skip=lambda rel: rel.startswith(DSC_DIR + "/"))
 
-    # Dropbear, /bin/sh, and toybox-full symlinks
-    if (rootfs_stage / "private" / "var" / "local" / "bin" / "dropbearmulti").is_file():
-        for link_name in ("dropbear", "dropbearkey", "scp"):
-            _inst_symlink(rootfs_stage, manifest, "dropbearmulti", f"private/var/local/bin/{link_name}")
-    if (rootfs_stage / "private" / "var" / "local" / "bin" / "dash").is_file():
-        _inst_symlink(rootfs_stage, manifest, "/var/local/bin/dash", "bin/sh")
-    if (rootfs_stage / "private" / "var" / "local" / "bin" / "toybox-full").is_file():
-        for applet in TOYBOX_LINKS:
-            _inst_symlink(rootfs_stage, manifest, "/var/local/bin/toybox-full", f"private/var/local/bin/{applet}")
+        # /private/var/staged_system_apps/*.app -> /Applications/
+        staged, apps = tree.get("private/var/staged_system_apps"), tree.mkdir("Applications")
+        moved = [n for n in sorted(staged.children) if n.endswith(".app") and n not in apps.children] if staged else []
+        for name in moved:
+            apps.children[name] = staged.children.pop(name)
+        if moved:
+            log(f"  moved {len(moved)} staged system apps into /Applications/")
 
-    # Install extracted Pixel 5 firmware, Hexagon sensor/audio trees, FPC TA, TZ persist
-    log("  installing Pixel 5 firmware, Hexagon sensor/ACDB trees, and per-device files...")
-    for src_sub, dst_rel in (
-        ("fw", "private/var/local/fw"),
-        ("hexagon", "private/var/local/hexagon"),
-        ("fpc", "private/var/local/fpc"),
-        ("tz", "private/var/local/tz"),
-    ):
-        src_d = fw_stage / src_sub
-        if src_d.is_dir():
-            dst_d = rootfs_stage / dst_rel
-            shutil.copytree(src_d, dst_d, dirs_exist_ok=True)
-            _record_fixed_tree_manifest(dst_d, rootfs_stage, manifest, uid=0, gid=0)
+        # Patch /sbin/launchd & /System/Library/xpc/launchd.plist
+        stage("patch_system", 58, "Adding NamiOS to the system...")
+        launchd_in, launchd_out = cfg.work_dir / "launchd.stock", cfg.work_dir / "launchd.patched"
+        launchd_in.write_bytes(tree.read("sbin/launchd"))
+        run_tool("tools/launchd-fips-noverify.py", [launchd_in, launchd_out, "--no-reboot-task", "sysstatuscheck"], cfg.repo_root)
+        tree.replace("sbin/launchd", launchd_out.read_bytes())
+        stock_lp, patched_lp = cfg.work_dir / "launchd.plist.stock", cfg.work_dir / "launchd.plist.patched"
+        stock_lp.write_bytes(tree.read("System/Library/xpc/launchd.plist"))
+        run_tool("tools/ios27root/gen-launchd-plist.py", [stock_lp, patched_lp], cfg.repo_root)
+        tree.replace("System/Library/xpc/launchd.plist", patched_lp.read_bytes())
 
-    # ---- Stage 5: Pack native APFS rootfs image ----
-    stage("pack_apfs", 68, f"Packing {cfg.apfs_size_gb} GiB native APFS rootfs (tools/mkapfs.py)...")
-    rootfs_img = cfg.output_dir / f"namios-{prof.codename}-{prof.ios_build}-{cfg.partition_name}.apfs.img"
-    _run(
-        [
-            sys.executable,
-            "-I",
-            str(cfg.repo_root / "tools" / "mkapfs.py"),
-            "--xattrs",
-            "--hardlinks",
-            "--cprotect-default",
-            "--size-gb",
-            str(cfg.apfs_size_gb),
-            "-o",
-            str(rootfs_img),
-            f"iOSRoot27={rootfs_stage},manifest={manifest}",
-        ],
-        log,
-    )
-    if not cfg.keep_stage:
-        shutil.rmtree(rootfs_stage, ignore_errors=True)
+        # Optional Touch ID: relink libBKDM1.dylib + mesa launchd.plist into /private/var/local/dsc-alt/
+        if use_touchid:
+            log("  preparing Touch ID support (libBKDM1.dylib + biometrickitd.mesa)...")
+            bkdm1, alt_lp = _prepare_touchid_files(
+                touchid_sources, dsc_cache_dir, patched_lp, cfg.work_dir, cfg.repo_root, log
+            )
+            tree.mkdir("private/var/local/dsc-alt", 0o755)
+            tree.put("private/var/local/dsc-alt/libBKDM1.dylib", bkdm1.read_bytes(), 0o755)
+            tree.put("private/var/local/dsc-alt/launchd.plist", alt_lp.read_bytes(), 0o644)
+
+        # Seed /private/var skeleton, keybags, prefs, and SSH key
+        ssh_art = next(iter(slots["ssh_pubkey"]["artifacts"]), None)
+        _seed_ios27_var_and_prefs(tree, cfg.repo_root, Path(ssh_art["path"]) if ssh_art else None, log)
+
+        # Overlay open-source NamiOS components (NamiMetal, RedwoodAudio, shims, tools)
+        oss_rootfs = oss_root / "rootfs"
+        if oss_rootfs.is_dir():
+            log("  overlaying open-source NamiOS drivers, shims, and tools...")
+            tree.copy_in(oss_rootfs, mode=lambda path, mode: 0o4755 if path.endswith("/namictl") else mode)
+            for rel, dir_mode in _SHARED_DIR_MODES.items():
+                tree.mkdir(rel, dir_mode)
+
+        # Dropbear, /bin/sh, and toybox-full symlinks
+        local_bin = "private/var/local/bin"
+        if tree.get(f"{local_bin}/dropbearmulti"):
+            for link_name in ("dropbear", "dropbearkey", "scp"):
+                tree.symlink("dropbearmulti", f"{local_bin}/{link_name}")
+        if tree.get(f"{local_bin}/dash"):
+            tree.symlink("/var/local/bin/dash", "bin/sh")
+        if tree.get(f"{local_bin}/toybox-full"):
+            for applet in TOYBOX_LINKS:
+                tree.symlink("/var/local/bin/toybox-full", f"{local_bin}/{applet}")
+
+        # Install extracted Pixel 5 firmware, Hexagon sensor/audio trees, FPC TA, TZ persist
+        log("  installing the phone's firmware, Hexagon sensor/ACDB trees, and per-device files...")
+        for sub in ("fw", "hexagon", "fpc", "tz"):
+            if (fw_stage / sub).is_dir():
+                tree.copy_in(fw_stage / sub, f"private/var/local/{sub}", mode=lambda _path, _mode: 0o644)
+
+        # ---- Stage 5: Pack native APFS rootfs image ----
+        stage("pack_apfs", 62, "Packing the iOS system...")
+        rootfs_img = cfg.output_dir / f"namios-{prof.codename}-{prof.ios_build}-{cfg.partition_name}.apfs.img"
+        shown = [0]
+
+        def packed(done: int, total: int) -> None:
+            tenth = done * 10 // max(1, total)
+            if tenth > shown[0]:
+                shown[0] = tenth
+                stage("pack_apfs", 62 + tenth * 18 // 10, f"Packing the iOS system: {done / (1 << 30):.1f} of {total / (1 << 30):.1f} GiB")
+
+        log(f"  {tree.write_apfs(rootfs_img, 'iOSRoot27', cfg.apfs_size_gb, progress=packed)}")
+    # Everything is in the image now
+    if cfg.auto_clean:
+        for dmg in (cfg.work_dir / "ipsw-main").glob("*.dmg"):
+            dmg.unlink()
+        log("  removed the decrypted Apple disk images from the work folder")
 
     # ---- Stage 6: Build AVB-signed boot.img ----
-    stage("build_boot", 80, f"Building AVB-signed {prof.model} boot.img (shim + XNU + ADT + GPU fw)...")
+    stage("build_boot", 80, "Building the boot image...")
     cmdline = build_cmdline(
         partition_name=cfg.partition_name,
         enable_touchid=use_touchid,
@@ -1634,6 +1298,7 @@ def run_build(
         device=prof,
         dtb_path=cfg.dtb_path,
     )
+    _keep_kexts(all_kexts, cfg.output_dir)
     (cfg.output_dir / f"namios-{prof.codename}-{prof.ios_build}-{cfg.partition_name}.cmdline").write_text(cmdline + "\n", encoding="utf-8")
 
     # ---- Stage 7: Package TWRP ZIP & optional Android sparse image ----
@@ -1643,7 +1308,7 @@ def run_build(
     }
 
     if cfg.make_twrp_zip:
-        stage("package_twrp", 86, "Creating TWRP flashable ZIP archive...")
+        stage("package_twrp", 86, "Packing the ZIP for TWRP...")
         twrp_zip = cfg.output_dir / f"namios-{prof.codename}-{prof.ios_build}-{cfg.partition_name}-twrp.zip"
         outputs["twrp_zip"] = build_twrp_zip(
             boot_img=boot_img,
@@ -1654,6 +1319,8 @@ def run_build(
             cmdline=cmdline,
             gzip_level=cfg.gzip_level,
             log=log,
+            progress=lambda n, total: on_stage and on_stage("package_twrp", 86 + 9 * n // total, "Packing the ZIP for TWRP..."),
+            device=prof,
         )
 
     if cfg.make_sparse_img:
@@ -1691,5 +1358,5 @@ def run_build(
         "outputs": outputs,
     }
     (cfg.output_dir / "build-summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    stage("done", 100, f"Build complete in {elapsed}s! Ready to flash via TWRP or USB.")
+    stage("done", 100, f"Built in {elapsed / 60:.0f} minutes.")
     return summary

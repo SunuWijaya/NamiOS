@@ -119,7 +119,28 @@ SYSCTL_UINT(_nami_power, OID_AUTO, spmi_lock_waits, CTLFLAG_RD | CTLFLAG_LOCKED,
 
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
+#include "nami_qcom_pmic_profile.h"
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+
+static const struct nami_qcom_pmic_profile *sp_pmic_prof;
+static const char *sp_pmic_owner = "none";
+
+static const struct nami_qcom_pmic_profile *
+sp_get_pmic_profile(void)
+{
+	if (sp_pmic_prof != NULL) {
+		return sp_pmic_prof;
+	}
+	struct nami_profile_info pinfo;
+	memset(&pinfo, 0, sizeof(pinfo));
+	const struct nami_qcom_pmic_profile *p =
+	    nami_qcom_pmic_profile_lookup(nami_board_codename(), nami_board_soc(), &pinfo);
+	if (p != NULL) {
+		sp_pmic_prof = p;
+		sp_pmic_owner = (pinfo.owner != NULL && pinfo.owner[0] != '\0') ? pinfo.owner : "profile";
+	}
+	return sp_pmic_prof;
+}
 
 #define SP_NO_APID    0xffffu
 #define SP_MAX_APIDS  1024u
@@ -314,12 +335,16 @@ sweet_spmi_init(void)
 		__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
 		return -1;
 	}
-	/* PON peripheral (SID 0, 0x0800..0x08ff) is standard across PMIC5/PMIC7 for reset forensics. */
-	(void)nami_spmi_register_range(0, 0x0800u, 0x08ffu, NAMI_SPMI_PERM_READ);
+	const struct nami_qcom_pmic_profile *prof = sp_get_pmic_profile();
+	if (prof != NULL && prof->pon_sid != NAMI_QCOM_PMIC_SID_NONE && prof->pon_base != 0) {
+		(void)nami_spmi_register_range(prof->pon_sid, prof->pon_base,
+		    (unsigned)(prof->pon_base | 0xffu), NAMI_SPMI_PERM_READ);
+	}
 	sp_ready = true;
 	__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
-	printf("SWEET BATTERY: SPMI arb=%#x (%s) ee=%u APIDs=%u\n",
-	    arb_version, arb_version >= 0x70000000u ? "v7" : "v5", sp_ee, sp_count);
+	printf("SWEET BATTERY: SPMI arb=%#x (%s) ee=%u APIDs=%u pmic_profile=%s(%s)\n",
+	    arb_version, arb_version >= 0x70000000u ? "v7" : "v5", sp_ee, sp_count,
+	    prof ? prof->name : "none", sp_pmic_owner);
 	sp_pon_boot();          /* 1129 */
 	sp_crumb_boot();        /* 1130 */
 	return 0;
@@ -409,10 +434,20 @@ sp_pon_boot(void)
 		printf("%s\n", sp_pon_line);
 		return;
 	}
+	const struct nami_qcom_pmic_profile *prof = sp_get_pmic_profile();
+	if (prof == NULL || prof->pon_sid == NAMI_QCOM_PMIC_SID_NONE || prof->pon_base == 0) {
+		snprintf(sp_pon_line, sizeof(sp_pon_line),
+		    "SWEET PON: no pmic.qcom profile loaded for %s; skipping PON forensics",
+		    nami_board_soc());
+		printf("%s\n", sp_pon_line);
+		return;
+	}
+	unsigned pon_sid = prof->pon_sid;
+	unsigned pon_base = prof->pon_base;
 	uint8_t r[0x20], spare = 0;
 	unsigned bad = 0;
 	for (unsigned i = 0; i < sizeof(r); ++i) {
-		if (sweet_spmi_read(0, 0x800 + i, &r[i]) != 0) {
+		if (sweet_spmi_read(pon_sid, pon_base + i, &r[i]) != 0) {
 			r[i] = 0xee;
 			bad++;
 			if (i < 4) {
@@ -420,12 +455,14 @@ sp_pon_boot(void)
 			}
 		}
 	}
-	if (bad && sweet_spmi_read(0, 0x800, &r[0]) != 0) {
-		strlcpy(sp_pon_line, "SWEET PON: read failed (no observer APID for 0:0x08?)", sizeof(sp_pon_line));
+	if (bad && sweet_spmi_read(pon_sid, pon_base, &r[0]) != 0) {
+		snprintf(sp_pon_line, sizeof(sp_pon_line),
+		    "SWEET PON: read failed (no observer APID for %u:%#x?)",
+		    pon_sid, pon_base >> 8);
 		printf("%s\n", sp_pon_line);
 		return;
 	}
-	bool spare_ok = sweet_spmi_read(0, 0x88f, &spare) == 0;
+	bool spare_ok = sweet_spmi_read(pon_sid, pon_base + prof->pon_soft_rb_spare, &spare) == 0;
 	static const char *const why[8] = { "hard_reset", "smpl", "rtc", "dc_chg", "usb_chg", "pon1", "cblpwr", "kpdpwr" };
 	static const char *const flt[16] = { "gp0", "gp1", "gp2", "gp3", "mbg", "ovlo", "uvlo", "avdd_rb", "b8", "b9",
 		                               "b10", "fault_n", "pbs_wdog", "pbs_nack", "restart_pon", "otst3" };
@@ -450,21 +487,18 @@ sp_pon_boot(void)
 	snprintf(sp_pon_line, sizeof(sp_pon_line), "SWEET PON: reason %s | warm %#x | fault %s (%#x) | s3 %#x | spare88f %s%#x |"
 	    " type %02x/%02x | 800-81f: %s%s", dec[0] ? dec : "none", r[0x0a], fdec[0] ? fdec : "none", fb, r[0x14],
 	    spare_ok ? "" : "?", spare, r[4], r[5], raw, bad ? " (some reads failed: ee)" : "");
-	/*
-	 * 1267: the PMIC5 (PM8150) PON_PBS reason block at 0x8c0-0x8cf (PON_REASON1 0xc0, WARM_RESET_REASON1/2 0xc2/0xc3,
-	 * ON_REASON 0xc4/0xc5, POFF_REASON1/2 0xc7/0xc8, FAULT_REASON1/2 0xcc/0xcd, S3_RESET_REASON 0xce as in Linux's
-	 * qpnp-power-on gen3 layout); 0x800-0x81f above is the gen1/2 layout. Raw bytes, read once at boot, read only.
-	 */
-	uint8_t g[0x10];
-	char graw[3 * 0x10 + 1];
-	for (unsigned i = 0; i < sizeof(g); ++i) {
-		if (sweet_spmi_read(0, 0x8c0 + i, &g[i]) != 0) {
-			g[i] = 0xee;
+	if (prof->pon_gen3_reason != 0) {
+		uint8_t g[0x10];
+		char graw[3 * 0x10 + 1];
+		for (unsigned i = 0; i < sizeof(g); ++i) {
+			if (sweet_spmi_read(pon_sid, pon_base + prof->pon_gen3_reason + i, &g[i]) != 0) {
+				g[i] = 0xee;
+			}
+			snprintf(graw + 3 * i, 4, "%02x%s", g[i], i == 0xf ? "" : " ");
 		}
-		snprintf(graw + 3 * i, 4, "%02x%s", g[i], i == 0xf ? "" : " ");
+		size_t n = strlen(sp_pon_line);
+		snprintf(sp_pon_line + n, sizeof(sp_pon_line) - n, " | 8c0-8cf: %s", graw);
 	}
-	size_t n = strlen(sp_pon_line);
-	snprintf(sp_pon_line + n, sizeof(sp_pon_line) - n, " | 8c0-8cf: %s", graw);
 	printf("%s\n", sp_pon_line);
 }
 
@@ -645,24 +679,25 @@ nami_spmi_write_quiet(unsigned sid, unsigned addr, uint8_t val)
  *     1 = UI Restart keeps PON_REASON_BOOTLOADER + IMEM cookie so ABL enters fastboot (current RAM-boot default).
  *     0 = UI Restart clears PON_SOFT_RB_SPARE[7:1] + IMEM cookie for normal PC-less reboot into boot_a.
  */
-#define SWEET_PON_PS_HOLD_CTL   0x085au
-#define SWEET_PON_PS_HOLD_CTL2  0x085bu
-#define SWEET_PON_SOFT_RB_SPARE 0x088fu
 #define SWEET_PON_RESET_EN      0x80u
 #define SWEET_PON_SHUTDOWN      0x4u
 
 /* sweet_reboot_fastboot + nami.power.reboot_fastboot live in core/nami_pmic.c */
 
 static int
-sp_pon_write_reg(unsigned addr, uint8_t val)
+sp_pon_write_reg(const struct nami_qcom_pmic_profile *prof, unsigned off, uint8_t val)
 {
-	if (addr != SWEET_PON_PS_HOLD_CTL && addr != SWEET_PON_PS_HOLD_CTL2 && addr != SWEET_PON_SOFT_RB_SPARE) {
+	if (prof == NULL || prof->pon_sid == NAMI_QCOM_PMIC_SID_NONE || prof->pon_base == 0) {
+		return -1;
+	}
+	if (off != prof->pon_ps_hold_ctl && off != prof->pon_ps_hold_ctl2 && off != prof->pon_soft_rb_spare) {
 		return -1;
 	}
 	if (!sp_ready) {
 		return -1;
 	}
-	uint16_t apid = sp_find_apid(0x0008u); /* SID 0, peripheral 0x08 (PON) */
+	unsigned ppid = ((unsigned)prof->pon_sid << 8) | ((unsigned)prof->pon_base >> 8);
+	uint16_t apid = sp_find_apid(ppid);
 	unsigned owner = apid == SP_NO_APID ? 7u : (sp_rd(sp_cfg, sp_owner_tbl_off + 4u * apid) & 7u);
 	vm_offset_t ch = (apid == SP_NO_APID || owner != sp_ee || sp_poisoned[apid]) ? 0 : sp_chnl_va(apid);
 	if (!ch) {
@@ -672,7 +707,7 @@ sp_pon_write_reg(unsigned addr, uint8_t val)
 	__asm__ volatile ("dmb oshst" ::: "memory");
 	*(volatile uint32_t *)(ch + 0x10u) = val;
 	__asm__ volatile ("dmb oshst" ::: "memory");
-	*(volatile uint32_t *)(ch + 0x00u) = ((addr & 0xffu) << 4);
+	*(volatile uint32_t *)(ch + 0x00u) = ((off & 0xffu) << 4);
 	__asm__ volatile ("dsb osh" ::: "memory");
 	for (unsigned t = 0; t < 1000; ++t) {
 		status = sp_rd(ch, 0x08u);
@@ -688,26 +723,35 @@ int sweet_pon_set_reboot_reason(uint8_t reason);
 int
 sweet_pon_set_reboot_reason(uint8_t reason)
 {
-	uint8_t cur = 0;
-	if (sweet_spmi_read(0, SWEET_PON_SOFT_RB_SPARE, &cur) != 0) {
+	const struct nami_qcom_pmic_profile *prof = sp_get_pmic_profile();
+	if (prof == NULL || prof->pon_sid == NAMI_QCOM_PMIC_SID_NONE || prof->pon_base == 0) {
 		return -1;
 	}
-	return sp_pon_write_reg(SWEET_PON_SOFT_RB_SPARE, (uint8_t)((cur & 1u) | ((reason & 0x7fu) << 1)));
+	uint8_t cur = 0;
+	if (sweet_spmi_read(prof->pon_sid, prof->pon_base + prof->pon_soft_rb_spare, &cur) != 0) {
+		return -1;
+	}
+	return sp_pon_write_reg(prof, prof->pon_soft_rb_spare,
+	    (uint8_t)((cur & 1u) | ((reason & 0x7fu) << 1)));
 }
 
 int sweet_pon_set_ps_hold_shutdown(void);
 int
 sweet_pon_set_ps_hold_shutdown(void)
 {
-	uint8_t ctl = 0, ctl2 = 0;
-	if (sweet_spmi_read(0, SWEET_PON_PS_HOLD_CTL, &ctl) != 0 ||
-	    sweet_spmi_read(0, SWEET_PON_PS_HOLD_CTL2, &ctl2) != 0) {
+	const struct nami_qcom_pmic_profile *prof = sp_get_pmic_profile();
+	if (prof == NULL || prof->pon_sid == NAMI_QCOM_PMIC_SID_NONE || prof->pon_base == 0) {
 		return -1;
 	}
-	int rc = sp_pon_write_reg(SWEET_PON_PS_HOLD_CTL2, (uint8_t)(ctl2 & ~SWEET_PON_RESET_EN));
+	uint8_t ctl = 0, ctl2 = 0;
+	if (sweet_spmi_read(prof->pon_sid, prof->pon_base + prof->pon_ps_hold_ctl, &ctl) != 0 ||
+	    sweet_spmi_read(prof->pon_sid, prof->pon_base + prof->pon_ps_hold_ctl2, &ctl2) != 0) {
+		return -1;
+	}
+	int rc = sp_pon_write_reg(prof, prof->pon_ps_hold_ctl2, (uint8_t)(ctl2 & ~SWEET_PON_RESET_EN));
 	delay(1000);
-	rc |= sp_pon_write_reg(SWEET_PON_PS_HOLD_CTL, (uint8_t)((ctl & ~0x0fu) | SWEET_PON_SHUTDOWN));
-	rc |= sp_pon_write_reg(SWEET_PON_PS_HOLD_CTL2, (uint8_t)(ctl2 | SWEET_PON_RESET_EN));
+	rc |= sp_pon_write_reg(prof, prof->pon_ps_hold_ctl, (uint8_t)((ctl & ~0x0fu) | SWEET_PON_SHUTDOWN));
+	rc |= sp_pon_write_reg(prof, prof->pon_ps_hold_ctl2, (uint8_t)(ctl2 | SWEET_PON_RESET_EN));
 	return rc;
 }
 

@@ -68,7 +68,48 @@ struct nami_irq_slot {
 static struct nami_irq_slot nami_spi[NAMI_SPI_MAX];
 static struct nami_irq_slot nami_espi[NAMI_ESPI_COUNT];
 static bool (*_Atomic nami_lpi_dispatcher)(uint32_t intid);
+static void (*_Atomic nami_gic_cpu_resume_hook)(vm_offset_t gicr_pe_base);
 static uint32_t _Atomic nami_spi_lock;
+static vm_offset_t nami_gicr_va_base;
+static uint64_t nami_gicr_phys_base;
+static vm_offset_t nami_gicr_region_size;
+static vm_offset_t nami_gicr_region_stride;
+
+void
+nami_gic_set_gicr_info(vm_offset_t va_base, uint64_t phys_base, vm_offset_t size, vm_offset_t stride)
+{
+	nami_gicr_va_base = va_base;
+	nami_gicr_phys_base = phys_base;
+	nami_gicr_region_size = size;
+	nami_gicr_region_stride = stride;
+}
+
+bool
+nami_gic_get_gicr_info(vm_offset_t *va_base_out, uint64_t *phys_base_out, vm_offset_t *size_out, vm_offset_t *stride_out)
+{
+	if (nami_gicr_va_base == 0 || nami_gicr_region_size == 0) {
+		return false;
+	}
+	if (va_base_out != NULL) {
+		*va_base_out = nami_gicr_va_base;
+	}
+	if (phys_base_out != NULL) {
+		*phys_base_out = nami_gicr_phys_base;
+	}
+	if (size_out != NULL) {
+		*size_out = nami_gicr_region_size;
+	}
+	if (stride_out != NULL) {
+		*stride_out = nami_gicr_region_stride;
+	}
+	return true;
+}
+
+void
+nami_gic_register_cpu_resume_hook(void (*fn)(vm_offset_t gicr_pe_base))
+{
+	os_atomic_store(&nami_gic_cpu_resume_hook, fn, release);
+}
 
 static uint32_t
 nami_gic_espi_limit(vm_offset_t gicd_base)
@@ -433,6 +474,10 @@ sweet_gic_cpu_resume(void)
 			nami_gic_write32(gicr_pe_base + GICR_ISENABLER0,
 			    (1U << sweet_vtimer_intid) | (1U << SWEET_IPI_SGI));
 			__builtin_arm_dsb(DSB_SY);
+		}
+		void (*resume_hook)(vm_offset_t) = os_atomic_load(&nami_gic_cpu_resume_hook, acquire);
+		if (resume_hook != NULL) {
+			resume_hook(gicr_pe_base);
 		}
 	}
 	__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | ICC_SRE_SRE);

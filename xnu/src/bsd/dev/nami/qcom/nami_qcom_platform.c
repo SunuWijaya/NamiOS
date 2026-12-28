@@ -20,6 +20,7 @@
 
 #include "nami_kpi.h"
 #include "nami_pmic.h"
+#include "nami_qcom_pmic_profile.h"
 #include "nami_reboot.h"
 #include "nami_rtc.h"
 #include "nami_stall.h"
@@ -105,8 +106,8 @@ static const struct nami_wdt_ops qcom_apss_wdt_ops = {
 	.pet_nosleep = qcom_wdt_pet_nosleep,
 };
 
-/* --- Qualcomm PM8150 SPMI Read-Only RTC (SID 0, peripheral 0x6000) --- */
-#define PM8150_RTC_RDATA0       0x6048u
+/* --- Qualcomm SPMI Read-Only RTC (driven by pmic.qcom data profile) --- */
+static bool qcom_rtc_missing_logged;
 
 static int
 qcom_pm8150_rtc_read_seconds(uint64_t *secs_out)
@@ -115,18 +116,31 @@ qcom_pm8150_rtc_read_seconds(uint64_t *secs_out)
 	if (secs_out == NULL) {
 		return -1;
 	}
-	(void)nami_pmic_register_range(0, 0x6000u, 0x60ffu, NAMI_PMIC_PERM_READ);
+	const struct nami_qcom_pmic_profile *prof =
+	    nami_qcom_pmic_profile_lookup(nami_board_codename(), nami_board_soc(), NULL);
+	if (prof == NULL || prof->rtc_sid == NAMI_QCOM_PMIC_SID_NONE || prof->rtc_rw_base == 0) {
+		if (!qcom_rtc_missing_logged) {
+			qcom_rtc_missing_logged = true;
+			printf("NAMI RTC: no pmic.qcom profile loaded for %s; RTC unavailable\n",
+			    nami_board_soc());
+		}
+		return -1;
+	}
+	unsigned rtc_sid = prof->rtc_sid;
+	unsigned rtc_base = prof->rtc_rw_base;
+	unsigned rdata0 = rtc_base + prof->rtc_rdata0_off;
+	(void)nami_pmic_register_range(rtc_sid, rtc_base, rtc_base | 0xffu, NAMI_PMIC_PERM_READ);
 	if (nami_pmic_init() != 0) {
 		return -1;
 	}
 	for (int tries = 0; tries < 3; tries++) {
 		for (unsigned i = 0; i < 4; i++) {
-			if (nami_pmic_read(0, PM8150_RTC_RDATA0 + i, &b[i]) != 0) {
+			if (nami_pmic_read(rtc_sid, rdata0 + i, &b[i]) != 0) {
 				return -1;
 			}
 		}
 		/* Low byte rolled over between reads: retry (matches Linux rtc-pm8xxx). */
-		if (nami_pmic_read(0, PM8150_RTC_RDATA0, &again) != 0) {
+		if (nami_pmic_read(rtc_sid, rdata0, &again) != 0) {
 			return -1;
 		}
 		if (again >= b[0]) {

@@ -29,7 +29,6 @@ except ImportError:  # pragma: no cover
     tomllib = None  # type: ignore
 
 from . import InstallerError, REPO_ROOT, __version__, default_pf27_dir
-from .catalog import find_executable
 
 LogFn = Callable[[str], None]
 
@@ -407,41 +406,6 @@ def discover_local_oss_sources(
         "userland_file_count": len(userland_files),
         "userland_files": {k: str(v) for k, v in sorted(userland_files.items())},
     }
-
-
-def ensure_pacstrip(work_dir: Path, oss_dir: Path | None, repo_root: Path, log: LogFn) -> Path:
-    """Return an executable host pacstrip binary, compiling tools/pacstrip/pacstrip.c if needed."""
-    candidates: list[Path] = []
-    if oss_dir:
-        candidates.append(oss_dir / "host" / "pacstrip")
-    candidates.extend(
-        [
-            work_dir / "host-tools" / "pacstrip",
-            Path.home() / "redfin27-build" / "tools" / "pacstrip",
-            repo_root / "tools" / "pacstrip" / "pacstrip",
-        ]
-    )
-    for c in candidates:
-        if c.is_file() and os.access(c, os.X_OK):
-            return c
-
-    src = repo_root / "tools" / "pacstrip" / "pacstrip.c"
-    if not src.is_file():
-        raise InstallerError(f"pacstrip binary not found and source {src} is missing.")
-    cc = find_executable(("gcc", "clang"))
-    if not cc:
-        raise InstallerError("Missing gcc/clang to compile tools/pacstrip/pacstrip.c (install gcc + libssl-dev).")
-    out = work_dir / "host-tools" / "pacstrip"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    log(f"Compiling host pacstrip from {src.name} with {Path(cc).name}...")
-    proc = subprocess.run(
-        [cc, "-O2", "-Wall", "-Wextra", str(src), "-o", str(out), "-lcrypto"],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        raise InstallerError(f"Failed to compile pacstrip (ensure libssl-dev is installed):\n{proc.stderr}")
-    return out
 
 
 def pack_oss_bundle(

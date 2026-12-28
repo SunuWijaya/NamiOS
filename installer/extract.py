@@ -1,10 +1,9 @@
 """Rootless extractors for user-supplied Apple IPSWs and Qualcomm device firmware.
 
 Every extracted proprietary file lives strictly inside the user's build work directory
-(never inside git). All extraction runs completely rootless on Linux/WSL using:
-  - Python zipfile + BuildManifest.plist + blacktop/ipsw (AEA decrypt, IM4P->ADT)
-  - Pure-Python FBPK + mtools mcopy (FAT modem partition)
-  - Pure-Python Android sparse decoder + e2fsprogs debugfs (vendor.img ext4)
+(never inside git). Nothing needs root or another program, on any system:
+  - `aea.py` and namitool decrypt the IPSW's disk images and unpack its device tree
+  - `sparse.py` and `ext4.py` read vendor.img, `sparse.py` and `fat.py` the modem partition in radio.img
 """
 
 from __future__ import annotations
@@ -13,33 +12,24 @@ import fnmatch
 import os
 import plistlib
 import shutil
-import subprocess
 import tarfile
-import tempfile
 import zipfile
 from pathlib import Path
 from typing import Callable
 
-from . import InstallerError
+from . import InstallerError, aea
 from .catalog import (
     ACTIVE_DEVICE,
     IOS_DEVICE_CLASS_MAIN,
     MAIN_IPSW_DEFAULTS,
     TOUCHID_IPSW_DEFAULTS,
     DeviceProfile,
-    find_executable,
 )
+from .ext4 import Ext4Image
+from .fat import FatImage
 from .sparse import extract_fbpk_entry, is_sparse, sparse_to_raw
 
 LogFn = Callable[[str], None]
-
-
-def _run(cmd: list[str], log: LogFn, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True)
-    if check and proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()[-1500:]
-        raise InstallerError(f"Command failed ({proc.returncode}): {' '.join(cmd)}\n{err}")
-    return proc
 
 
 def _extract_zip_member(zf: zipfile.ZipFile, member: str, dst: Path, log: LogFn) -> Path:
@@ -60,52 +50,39 @@ def _extract_zip_member(zf: zipfile.ZipFile, member: str, dst: Path, log: LogFn)
     return dst
 
 
-def decrypt_aea_dmg(aea_path: Path, out_dir: Path, log: LogFn, delete_aea_after: bool = True) -> Path:
-    """Decrypt an Apple .dmg.aea to .dmg using blacktop/ipsw, removing the .aea copy once done."""
-    target = out_dir / aea_path.name[:-4] if aea_path.name.endswith(".aea") else out_dir / (aea_path.stem + ".dmg")
-    if target.is_file() and target.stat().st_size > 1_000_000:
+def decrypt_aea_dmg(aea_path: Path, out_dir: Path, log: LogFn) -> Path:
+    """Decrypt a `.dmg.aea` that lies by itself in a folder."""
+    target = out_dir / aea_path.name.removesuffix(".aea")
+    if target.is_file():
         log(f"  cached decrypted {target.name} ({target.stat().st_size // (1024 * 1024)} MiB)")
-        if delete_aea_after and aea_path.is_file() and aea_path.parent.resolve() == out_dir.resolve():
-            aea_path.unlink(missing_ok=True)
         return target
-    ipsw_bin = find_executable(("ipsw",))
-    if not ipsw_bin:
-        raise InstallerError(
-            "Missing 'ipsw' CLI required to decrypt Apple .dmg.aea files. "
-            "Install blacktop/ipsw from https://github.com/blacktop/ipsw/releases."
-        )
-    log(f"  decrypting {aea_path.name} via ipsw fw aea (this fetches Apple's public FCS key if needed)...")
-    _run([ipsw_bin, "fw", "aea", "-o", str(out_dir), str(aea_path)], log)
-    if not target.is_file():
-        # Locate newly written .dmg matching stem
-        cands = sorted(out_dir.glob(f"{aea_path.stem}*"))
-        dmg = next((c for c in cands if c.suffix == ".dmg" and c.is_file()), None)
-        if not dmg:
-            raise InstallerError(f"ipsw fw aea succeeded but decrypted DMG not found for {aea_path.name}")
-        target = dmg
-    # Immediately remove extracted .dmg.aea copy inside work_dir to save ~10 GiB peak storage
-    if delete_aea_after and aea_path.is_file() and aea_path.parent.resolve() == out_dir.resolve():
-        aea_path.unlink(missing_ok=True)
-        log(f"  removed temporary {aea_path.name} (decrypted {target.name} ready)")
-    return target
+    return aea.decrypt(aea_path, target, log)
+
+
+def _ipsw_image(ipsw: Path, zf: zipfile.ZipFile, member: str, out_dir: Path, log: LogFn) -> Path:
+    """One disk image of an IPSW, decrypted; an encrypted one is read inside the IPSW, not copied out first."""
+    name = Path(member).name
+    if not name.endswith(".aea"):
+        return _extract_zip_member(zf, member, out_dir / name, log)
+    target = out_dir / name.removesuffix(".aea")
+    if target.is_file():
+        log(f"  cached decrypted {target.name} ({target.stat().st_size // (1024 * 1024)} MiB)")
+        return target
+    info = zf.getinfo(member)
+    if info.compress_type != zipfile.ZIP_STORED:
+        copy = _extract_zip_member(zf, member, out_dir / name, log)
+        try:
+            return aea.decrypt(copy, target, log)
+        finally:
+            copy.unlink(missing_ok=True)
+    return aea.decrypt(ipsw, target, log, member=info)
 
 
 def extract_devicetree_adt(im4p_path: Path, out_adt: Path, log: LogFn) -> Path:
-    """Decompress DeviceTree.*.im4p into raw Apple DeviceTree (.adt) using blacktop/ipsw."""
-    if out_adt.is_file() and out_adt.stat().st_size > 16384:
-        log(f"  cached DeviceTree ADT {out_adt.name} ({out_adt.stat().st_size} bytes)")
-        return out_adt
-    ipsw_bin = find_executable(("ipsw",))
-    if not ipsw_bin:
-        raise InstallerError(
-            "Missing 'ipsw' CLI required to extract DeviceTree.d421ap.im4p. "
-            "Install blacktop/ipsw from https://github.com/blacktop/ipsw/releases."
-        )
-    out_adt.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_adt.with_suffix(".adt.part")
+    """The raw Apple device tree (.adt) inside a DeviceTree.*.im4p."""
     log(f"  extracting Apple DeviceTree from {im4p_path.name}...")
-    _run([ipsw_bin, "img4", "im4p", "extract", "--output", str(tmp), str(im4p_path)], log)
-    os.replace(tmp, out_adt)
+    out_adt.parent.mkdir(parents=True, exist_ok=True)
+    out_adt.write_bytes(aea.im4p_payload(im4p_path.read_bytes(), im4p_path.name))
     return out_adt
 
 
@@ -142,20 +119,9 @@ def extract_ipsw_main(
                 or MAIN_IPSW_DEFAULTS["devicetree_im4p"]
             )
 
-            def _unpack_and_decrypt(member: str) -> Path:
-                raw_name = Path(member).name
-                if raw_name.endswith(".aea"):
-                    dec_target = out_dir / raw_name[:-4]
-                    if dec_target.is_file() and dec_target.stat().st_size > 1_000_000:
-                        log(f"  reusing cached decrypted {dec_target.name} ({dec_target.stat().st_size // (1024 * 1024)} MiB)")
-                        (out_dir / raw_name).unlink(missing_ok=True)
-                        return dec_target
-                extracted = _extract_zip_member(zf, member, out_dir / raw_name, log)
-                return decrypt_aea_dmg(extracted, out_dir, log, delete_aea_after=True) if extracted.name.endswith(".aea") else extracted
-
-            os_dmg = _unpack_and_decrypt(os_member)
-            sys_dmg = _unpack_and_decrypt(sys_member)
-            app_dmg = _unpack_and_decrypt(app_member)
+            os_dmg = _ipsw_image(ipsw_zip, zf, os_member, out_dir, log)
+            sys_dmg = _ipsw_image(ipsw_zip, zf, sys_member, out_dir, log)
+            app_dmg = _ipsw_image(ipsw_zip, zf, app_member, out_dir, log)
             adt_target = out_dir / "d421ap.adt"
             if adt_target.is_file() and adt_target.stat().st_size > 16384:
                 log(f"  reusing cached DeviceTree ADT {adt_target.name}")
@@ -234,19 +200,8 @@ def extract_ipsw_touchid_sources(
         sys_member = (
             manifest.get("Cryptex1,SystemOS", {}).get("Info", {}).get("Path") or TOUCHID_IPSW_DEFAULTS["sysos_aea"]
         )
-        def _unpack_tid(member: str) -> Path:
-            raw_name = Path(member).name
-            if raw_name.endswith(".aea"):
-                dec_target = out_dir / raw_name[:-4]
-                if dec_target.is_file() and dec_target.stat().st_size > 1_000_000:
-                    log(f"  reusing cached decrypted {dec_target.name}")
-                    (out_dir / raw_name).unlink(missing_ok=True)
-                    return dec_target
-            extracted = _extract_zip_member(zf, member, out_dir / raw_name, log)
-            return decrypt_aea_dmg(extracted, out_dir, log, delete_aea_after=True) if extracted.name.endswith(".aea") else extracted
-
-        os_dmg = _unpack_tid(os_member)
-        sys_dmg = _unpack_tid(sys_member)
+        os_dmg = _ipsw_image(ipsw_zip, zf, os_member, out_dir, log)
+        sys_dmg = _ipsw_image(ipsw_zip, zf, sys_member, out_dir, log)
     return {"os_dmg": os_dmg, "sysos_dmg": sys_dmg}
 
 
@@ -268,16 +223,6 @@ def _gpu_fw_patterns(device: DeviceProfile | None = None) -> tuple[str, ...]:
 
 def _wlan_board_data(device: DeviceProfile | None = None) -> str:
     return (device or ACTIVE_DEVICE).wlan_board_data.strip()
-
-
-def _debugfs_rdump(vendor_raw: Path, remote_dir: str, local_dst: Path, log: LogFn) -> bool:
-    """Use debugfs rdump to recursively extract a directory from an ext4 image rootlessly."""
-    debugfs = find_executable(("debugfs",))
-    if not debugfs:
-        raise InstallerError("Missing 'debugfs' (e2fsprogs) required to extract vendor.img rootlessly.")
-    local_dst.mkdir(parents=True, exist_ok=True)
-    proc = _run([debugfs, "-R", f"rdump {remote_dir} {local_dst}", str(vendor_raw)], log, check=False)
-    return proc.returncode == 0
 
 
 def _copy_matching(src_dir: Path, dst_dir: Path, patterns: tuple[str, ...]) -> int:
@@ -309,11 +254,15 @@ def _extract_vendor_img(vendor_img: Path, stage_root: Path, work_dir: Path, log:
     gpu_marker = dev.gpu_boot_fw_files[0] if dev.gpu_boot_fw_files else "a650_gmu.bin"
     if not (fw_dump / gpu_marker).is_file():
         log("  extracting /firmware, /etc/sensors, /etc/acdbdata, /dsp/adsp, /rfs/.../mbn from vendor.img...")
-        _debugfs_rdump(raw_vendor, "/firmware", dump_root, log)
-        _debugfs_rdump(raw_vendor, "/etc/sensors", dump_root / "etc", log)
-        _debugfs_rdump(raw_vendor, "/etc/acdbdata", dump_root / "etc", log)
-        _debugfs_rdump(raw_vendor, "/dsp/adsp", dump_root / "dsp", log)
-        _debugfs_rdump(raw_vendor, "/rfs/msm/mpss/readonly/vendor/mbn/mcfg_sw", dump_root / "mbn", log)
+        with Ext4Image(raw_vendor) as image:
+            for src, dst in (
+                ("/firmware", dump_root / "firmware"),
+                ("/etc/sensors", dump_root / "etc" / "sensors"),
+                ("/etc/acdbdata", dump_root / "etc" / "acdbdata"),
+                ("/dsp/adsp", dump_root / "dsp" / "adsp"),
+                ("/rfs/msm/mpss/readonly/vendor/mbn/mcfg_sw", dump_root / "mbn" / "mcfg_sw"),
+            ):
+                image.extract(src, dst)
 
     # 1. Boot ADT GPU firmware (gpufw/) + rootfs fw/
     gpu_patterns = _gpu_fw_patterns(dev)
@@ -375,15 +324,8 @@ def _extract_vendor_img(vendor_img: Path, stage_root: Path, work_dir: Path, log:
 
 
 def _extract_radio_img(radio_img: Path, stage_root: Path, work_dir: Path, log: LogFn) -> None:
-    """Extract modem.mdt/.bNN, modemr.jsn, and per-board RFC modules from radio.img."""
+    """Extract device modem.mdt/.bNN, modemr.jsn, and RFC modules from radio.img."""
     dev = ACTIVE_DEVICE
-    mcopy = find_executable(("mcopy",))
-    mdir = find_executable(("mdir",))
-    if not mcopy or not mdir:
-        raise InstallerError(
-            f"Missing 'mtools' (mcopy/mdir) required to read {dev.model} ({dev.codename}) radio.img rootlessly."
-        )
-
     modem_fat = work_dir / "pixel-extract" / "modem.fat"
     if not modem_fat.is_file():
         log(f"  unpacking FBPK modem partition from {radio_img.name}...")
@@ -392,28 +334,23 @@ def _extract_radio_img(radio_img: Path, stage_root: Path, work_dir: Path, log: L
     modem_dst = stage_root / "fw" / "modem"
     modem_dst.mkdir(parents=True, exist_ok=True)
 
-    # Extract ::/image/* (modem.mdt, modem.bNN, modemr.jsn — never overwrite vendor wlanmdsp/bdwlan!)
-    with tempfile.TemporaryDirectory(prefix="ios27-radio-") as td:
-        tmp = Path(td)
-        _run([mcopy, "-n", "-i", str(modem_fat), "::/image/*", str(tmp)], log, check=False)
-        n_modem = _copy_matching(tmp, modem_dst, ("modem.mdt", "modem.b[0-9][0-9]", "modemr.jsn"))
-        # Copy wlanmdsp/modemuw/bdwlan ONLY if vendor didn't already provide them
-        wlan_files = ["wlanmdsp.mbn", "modemuw.jsn", "bdwlan-redfin.bin", "bdwlan-u-redfin.bin"]
+    n_modem = n_rfc = 0
+    with FatImage(modem_fat) as fat:
+        # modem.mdt, modem.bNN, modemr.jsn; vendor.img's own WLAN files win over the ones here
+        spare_names = {"wlanmdsp.mbn", "modemuw.jsn", "bdwlan-redfin.bin", "bdwlan-u-redfin.bin"}
         wlan_board_data = _wlan_board_data(dev)
-        if wlan_board_data and wlan_board_data not in wlan_files:
-            wlan_files.append(wlan_board_data)
-        for fn in wlan_files:
-            if (tmp / fn).is_file() and not (modem_dst / fn).is_file():
-                shutil.copy2(tmp / fn, modem_dst / fn)
-
-        rfc_tmp = tmp / "rfc"
-        rfc_tmp.mkdir()
-        _run([mcopy, "-n", "-i", str(modem_fat), "::/image/modem_pr/so/*.mbn", str(rfc_tmp)], log, check=False)
-        n_rfc = 0
-        for f in rfc_tmp.iterdir():
-            if f.is_file() and f.suffix.lower() == ".mbn":
-                # tftp.c serves /readonly/firmware/image/modem_pr/so/NAME flat lowercased in /var/local/fw/modem/
-                shutil.copy2(f, modem_dst / f.name.lower())
+        if wlan_board_data:
+            spare_names.add(wlan_board_data)
+        for name, entry in fat.files("/image").items():
+            wanted = any(fnmatch.fnmatch(name, pat) for pat in ("modem.mdt", "modem.b[0-9][0-9]", "modemr.jsn"))
+            spare = name in spare_names
+            if wanted or (spare and not (modem_dst / name).is_file()):
+                (modem_dst / name).write_bytes(fat.read(entry))
+                n_modem += wanted
+        # tftp.c serves /readonly/firmware/image/modem_pr/so/NAME from /var/local/fw/modem/, flat and in lower case
+        for name, entry in fat.files("/image/modem_pr/so").items():
+            if name.lower().endswith(".mbn"):
+                (modem_dst / name.lower()).write_bytes(fat.read(entry))
                 n_rfc += 1
     log(f"  radio.img staged: modem={n_modem} files, RFC modules={n_rfc} .mbn files")
 

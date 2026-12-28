@@ -432,7 +432,7 @@ def apply_touchid_label(root, center=0.5, width=0.272):
 _NAMI_BOARD_RESERVED_KEYS = frozenset({
     'name', 'AAPL,phandle', 'codename', 'model', 'soc', 'gpu-model', 'cpu-name', 'wlan-board-data',
     'boot-fish', 'audio-cfg', 'audio-mic-codec', 'battery-profile', 'default-boot-args',
-    'display-panel', 'tlmm-pin-tiles', 'geni-clk-override',
+    'display-panel', 'tlmm-pin-tiles', 'geni-clk-override', 'ab-backend',
 })
 
 
@@ -836,6 +836,9 @@ def build_nami_board_node(device_data, phandle_val, fdt_only=False, fdt_source=N
     boot_fish = str((device_data.get('boot') or {}).get('fish') or dev['codename']).strip()
     if boot_fish:
         props.append(('boot-fish', cstr(boot_fish)))
+    storage = device_data.get('storage') or {}
+    ab_backend = str(storage.get('ab_backend') or 'none').strip().lower() or 'none'
+    props.append(('ab-backend', cstr(ab_backend)))
     fw = device_data.get('firmware') or {}
     if fw.get('wlan_board_data'):
         props.append(('wlan-board-data', cstr(str(fw['wlan_board_data']))))
@@ -1144,6 +1147,7 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
             ('codename', cstr('qemu-virt')),
             ('model', cstr('QEMU ARM Virtual Machine')),
             ('soc', cstr('qemu-virt')),
+            ('ab-backend', cstr('none')),
             ('default-boot-args', cstr('')),
         ]))
 

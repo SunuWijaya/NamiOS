@@ -1,0 +1,20 @@
+# QcomSM8150Profile — Standalone pure-data hardware profile kext for Qualcomm SM8150 (SYS-53).
+#
+# Experimental / unverified on silicon. Registers Adreno 640 (gpu.a6xx) and
+# PM8150+PM8150B+PM8150L (pmic.qcom) data profiles into core/nami_profile with
+# zero QcomSoC dependency.
+
+[kext]
+name = "QcomSM8150Profile"
+version = "1.0.0"
+kpi_abi_version = 1
+category = "data/qcom"
+status = "experimental"
+verified_on = []
+in_tree = false
+generic = false
+depends = []
+description = "Qualcomm SM8150 (msmnile) Adreno 640 & PM8150/PM8150B/PM8150L data profile"
+sources = [
+  "src/nami_qcom_sm8150_profile.c",
+]

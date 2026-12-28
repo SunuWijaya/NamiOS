@@ -23,6 +23,7 @@
 #include <kern/sched_prim.h>
 #include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm64/nami_board.h>
 #include <libkern/libkern.h>
 #include <libkern/crc.h>
 #include <os/atomic_private.h>
@@ -334,8 +335,34 @@ nami_blkdev_bootargs_slot_successful(const char *fdt_bootargs, bool *known_out)
 	return result;
 }
 
+enum nami_ab_backend
+nami_blkdev_parse_ab_backend(const char *name)
+{
+	if (name == NULL || name[0] == '\0' || strcmp(name, "none") == 0) {
+		return NAMI_AB_BACKEND_NONE;
+	}
+	if (strcmp(name, "qcom_gpt") == 0) {
+		return NAMI_AB_BACKEND_QCOM_GPT;
+	}
+	return NAMI_AB_BACKEND_UNSUPPORTED;
+}
+
+const char *
+nami_blkdev_ab_backend_name(enum nami_ab_backend backend)
+{
+	switch (backend) {
+	case NAMI_AB_BACKEND_QCOM_GPT:
+		return "qcom_gpt";
+	case NAMI_AB_BACKEND_NONE:
+		return "none";
+	default:
+		return "unsupported";
+	}
+}
+
 enum nami_slot_auto_decision
-nami_blkdev_eval_auto_mark(int slot_mark_enabled, bool writable, bool has_write_gpt,
+nami_blkdev_eval_auto_mark_for_backend(enum nami_ab_backend ab_backend,
+    int slot_mark_enabled, bool writable, bool has_write_gpt,
     const char *fdt_bootargs, char *reason_out, size_t reason_cap)
 {
 	char br[64];
@@ -347,6 +374,9 @@ nami_blkdev_eval_auto_mark(int slot_mark_enabled, bool writable, bool has_write_
 		}
 		memcpy(reason_out, br, n);
 		reason_out[n] = '\0';
+	}
+	if (ab_backend != NAMI_AB_BACKEND_QCOM_GPT) {
+		return NAMI_SLOT_AUTO_UNSUPPORTED_BACKEND;
 	}
 	if (slot_mark_enabled == 0) {
 		return NAMI_SLOT_AUTO_DISABLED;
@@ -365,6 +395,14 @@ nami_blkdev_eval_auto_mark(int slot_mark_enabled, bool writable, bool has_write_
 		return NAMI_SLOT_AUTO_ALREADY_SUCCESSFUL;
 	}
 	return NAMI_SLOT_AUTO_ARM;
+}
+
+enum nami_slot_auto_decision
+nami_blkdev_eval_auto_mark(int slot_mark_enabled, bool writable, bool has_write_gpt,
+    const char *fdt_bootargs, char *reason_out, size_t reason_cap)
+{
+	return nami_blkdev_eval_auto_mark_for_backend(NAMI_AB_BACKEND_QCOM_GPT,
+	    slot_mark_enabled, writable, has_write_gpt, fdt_bootargs, reason_out, reason_cap);
 }
 
 int
@@ -1309,6 +1347,8 @@ static int nami_storage_slot_mark = 1; /* 1 = enabled (fail-closed on RAM boots)
 static uint32_t nami_storage_slot_mark_delay_s = 60u;
 static int nami_slot_auto_chan;
 static char nami_slot_auto_state[96] = "init";
+static enum nami_ab_backend nb_ab_backend = NAMI_AB_BACKEND_NONE;
+static char nb_ab_backend_raw[32] = "none";
 
 static void
 nami_blkdev_format_slot_info(char *buf, size_t cap, const struct nami_gpt_slot_status *st,
@@ -1316,12 +1356,13 @@ nami_blkdev_format_slot_info(char *buf, size_t cap, const struct nami_gpt_slot_s
 {
 	uint64_t a = st->boot_a_attrs, b = st->boot_b_attrs;
 	snprintf(buf, cap,
-	    "mark=%d delay=%us auto=%s err=%d(%s) lun=%u bs=%u nent=%u pri_ok=%d bak_ok=%d match=%d "
+	    "ab_backend=%s mark=%d delay=%us auto=%s err=%d(%s) lun=%u bs=%u nent=%u pri_ok=%d bak_ok=%d match=%d "
 	    "pri_crc=0x%08x bak_crc=0x%08x ent_crc=0x%08x bak_ent=%llu(raw=%llu) "
 	    "active=%c(n=%u) "
 	    "boot_a=%s(0x%04llx:p%llu,a%llu,t%llu,s%llu,u%llu) "
 	    "boot_b=%s(0x%04llx:p%llu,a%llu,t%llu,s%llu,u%llu) "
 	    "bootreason=%s ram_boot=%d frames=%llu",
+	    nb_ab_backend_raw[0] ? nb_ab_backend_raw : "none",
 	    nami_storage_slot_mark, nami_storage_slot_mark_delay_s, nami_slot_auto_state,
 	    inspect_err,
 	    st->err_reason[0] ? st->err_reason : "ok",
@@ -1370,6 +1411,11 @@ nami_blkdev_query_fdt_bootreason(char *reason_out, size_t reason_cap)
 static int
 nami_blkdev_run_slot_op(bool do_mark, bool dry_run, struct nami_gpt_slot_status *st_out)
 {
+	if (nb_ab_backend != NAMI_AB_BACKEND_QCOM_GPT) {
+		memset(st_out, 0, sizeof(*st_out));
+		gpt_set_reason(st_out, "ab_backend unsupported/disabled");
+		return ENOTSUP;
+	}
 	if (!nb.ready || nb.ops == NULL) {
 		memset(st_out, 0, sizeof(*st_out));
 		gpt_set_reason(st_out, "block device not ready");
@@ -1475,6 +1521,11 @@ sysctl_nami_storage_slot_mark_now SYSCTL_HANDLER_ARGS
 		return EINVAL;
 	}
 	bool dry_run = (value == 2);
+	if (nb_ab_backend != NAMI_AB_BACKEND_QCOM_GPT) {
+		printf("NAMI GPT: refusing slot_mark_now=%d: board ab_backend=\"%s\" unsupported/disabled\n",
+		    value, nb_ab_backend_raw[0] ? nb_ab_backend_raw : "none");
+		return ENOTSUP;
+	}
 	if (!dry_run && nami_storage_slot_mark == 0) {
 		printf("NAMI GPT: refusing slot_mark_now=1 while nami.storage.slot_mark=0\n");
 		return EPERM;
@@ -1513,12 +1564,18 @@ nami_blk_slot_auto_thread(__unused void *arg, __unused wait_result_t wr)
 	thread_set_thread_name(current_thread(), "nami_slot_mark");
 	const char *fdt_ba = nami_blkdev_fdt_bootargs();
 	char reason[64];
-	enum nami_slot_auto_decision dec = nami_blkdev_eval_auto_mark(
-	    nami_storage_slot_mark, nb.part.writable,
+	enum nami_slot_auto_decision dec = nami_blkdev_eval_auto_mark_for_backend(
+	    nb_ab_backend, nami_storage_slot_mark, nb.part.writable,
 	    nb.ops != NULL && nb.ops->write_gpt_block != NULL,
 	    fdt_ba, reason, sizeof(reason));
 
 	switch (dec) {
+	case NAMI_SLOT_AUTO_UNSUPPORTED_BACKEND:
+		snprintf(nami_slot_auto_state, sizeof(nami_slot_auto_state),
+		    "skipped:ab-backend(%s)", nb_ab_backend_raw[0] ? nb_ab_backend_raw : "none");
+		printf("NAMI GPT: auto-mark skipped (board ab_backend=\"%s\" unsupported/disabled)\n",
+		    nb_ab_backend_raw[0] ? nb_ab_backend_raw : "none");
+		return;
 	case NAMI_SLOT_AUTO_DISABLED:
 		strlcpy(nami_slot_auto_state, "skipped:disabled", sizeof(nami_slot_auto_state));
 		printf("NAMI GPT: auto-mark skipped (nami.storage.slot_mark=0)\n");
@@ -2529,6 +2586,12 @@ nami_blkdev_attach_root(const char *rd_name)
 		    (unsigned long long)nami_blkdev_tail_blocks(nb.part.block_size));
 
 		{
+			if (!nami_board_prop_str("ab-backend", nb_ab_backend_raw, sizeof(nb_ab_backend_raw)) ||
+			    nb_ab_backend_raw[0] == '\0') {
+				strlcpy(nb_ab_backend_raw, "none", sizeof(nb_ab_backend_raw));
+			}
+			nb_ab_backend = nami_blkdev_parse_ab_backend(nb_ab_backend_raw);
+
 			uint32_t sm = 1u;
 			if (PE_parse_boot_argn("nami_slot_mark", &sm, sizeof(sm))) {
 				nami_storage_slot_mark = (sm != 0) ? 1 : 0;
@@ -2538,17 +2601,24 @@ nami_blkdev_attach_root(const char *rd_name)
 			    delay_arg >= 5u && delay_arg <= 600u) {
 				nami_storage_slot_mark_delay_s = delay_arg;
 			}
-			struct nami_gpt_slot_status st;
-			int serr = nami_blkdev_run_slot_op(false, true, &st);
-			char reason[48];
-			bool is_ram = nami_blkdev_query_fdt_bootreason(reason, sizeof(reason));
-			char info_line[512];
-			nami_blkdev_format_slot_info(info_line, sizeof(info_line), &st, serr, reason, is_ram);
-			printf("NAMI GPT: %s\n", info_line);
+			if (nb_ab_backend != NAMI_AB_BACKEND_QCOM_GPT) {
+				snprintf(nami_slot_auto_state, sizeof(nami_slot_auto_state),
+				    "skipped:ab-backend(%s)", nb_ab_backend_raw);
+				printf("NAMI GPT: A/B slot backend \"%s\" unsupported/disabled on this board; "
+				    "slot inspection and marking disabled\n", nb_ab_backend_raw);
+			} else {
+				struct nami_gpt_slot_status st;
+				int serr = nami_blkdev_run_slot_op(false, true, &st);
+				char reason[48];
+				bool is_ram = nami_blkdev_query_fdt_bootreason(reason, sizeof(reason));
+				char info_line[512];
+				nami_blkdev_format_slot_info(info_line, sizeof(info_line), &st, serr, reason, is_ram);
+				printf("NAMI GPT: %s\n", info_line);
 
-			thread_t slot_th;
-			if (kernel_thread_start(nami_blk_slot_auto_thread, NULL, &slot_th) == KERN_SUCCESS) {
-				thread_deallocate(slot_th);
+				thread_t slot_th;
+				if (kernel_thread_start(nami_blk_slot_auto_thread, NULL, &slot_th) == KERN_SUCCESS) {
+					thread_deallocate(slot_th);
+				}
 			}
 		}
 

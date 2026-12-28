@@ -37,7 +37,11 @@ Nothing from Apple's iOS, Google's images, or Qualcomm's firmware is included in
   - `phone/fps/heic_vt.c` (adapted from `darwin/userland/heic_vt.c`, CMPhoto `UseVTDecompression` interposer)
   (Note: no files are copied from `hakios_device_google_sunfish`, which has no root `LICENSE` file.)
 - **libdeflate** (Eric Biggers & Google LLC, MIT) and **libzbitmap** (Corellium LLC / Ernesto A. Fernández,
-  MIT): decompression libraries bundled inside `xnu/src/bsd/miscfs/apfs/`.
+  MIT): decompression libraries bundled inside `xnu/src/bsd/miscfs/apfs/`. libzbitmap is also in `tools/namitool/zbitmap/`.
+- **LZFSE** (Apple Inc., <https://github.com/lzfse/lzfse>, BSD-3-Clause): the decoder in `tools/namitool/lzfse/`
+  ([text](tools/namitool/lzfse/LICENSE)).
+- **The installer programs** in the releases also contain **Python** (PSF licence), the **PyInstaller** bootloader (GPL-2.0-or-later with an
+  exception that allows any program to be packed with it) and **certifi**'s list of certificate authorities (Mozilla, MPL-2.0).
 - **Project Relish / ios-guacamole** (coreycusick, <https://github.com/project-relish/ProjectRelish> &
   <https://github.com/coreycusick/ios-guacamole>, MIT / APSL-2.0): SM8150 `xnu-12377` + `Sweet*` iOS 27
   bridge design (`tb24`, `spawnattr27`, `pac-emul`, `swap27`, `hid-abi26`, `rename-swap-purgeable`, `cpemul-vfs`,

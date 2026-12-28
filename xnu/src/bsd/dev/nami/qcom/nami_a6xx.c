@@ -15,8 +15,9 @@
 #include <string.h>
 #endif
 #include "nami_a6xx.h"
-#include "nami_a6xx_catalog.h"
+#include "nami_a6xx_profile.h"
 #include "../core/nami_fdt.h"
+#include "../core/nami_profile.h"
 #ifdef KERNEL
 #include "../core/nami_gpu.h"
 #endif
@@ -84,7 +85,8 @@ static uint64_t a6_pa_rpmh_dict, a6_pa_zap, a6_pa_kregistry;
 static uint32_t a6_sid_gpu, a6_mask_gpu, a6_sid_gmu, a6_mask_gmu, a6_sid_gmu_aux, a6_mask_gmu_aux;
 static bool a6_addrs_ready;
 
-static const struct a6xx_chip_desc *a6_chip;
+static const struct nami_a6xx_profile *a6_chip;
+static const char *a6_profile_owner = "none";
 static uint32_t a6_detected_chip_id;
 static const char *a6_chip_src = "uninit";
 
@@ -207,11 +209,12 @@ static uint32_t a6_detect_chip_id(const char **src_out)
 	}
 	const char *model = nami_board_gpu_model();
 	if (model && model[0] != '\0') {
-		for (size_t i = 0; i < sizeof(a6xx_chip_catalog) / sizeof(a6xx_chip_catalog[0]); i++) {
-			if (strcmp(model, a6xx_chip_catalog[i].name) == 0) {
-				*src_out = "adt:gpu-model";
-				return a6xx_chip_catalog[i].chip_id;
-			}
+		const struct nami_a6xx_profile *mp = (const struct nami_a6xx_profile *)
+		    nami_profile_find(NAMI_A6XX_PROFILE_DOMAIN, model,
+		        NAMI_A6XX_PROFILE_ABI_VERSION, sizeof(struct nami_a6xx_profile));
+		if (mp != NULL && mp->chip_id != 0) {
+			*src_out = "adt:gpu-model";
+			return mp->chip_id;
 		}
 	}
 #endif
@@ -219,7 +222,7 @@ static uint32_t a6_detect_chip_id(const char **src_out)
 	return 0;
 }
 
-static void a6_resolve_fw_names(const struct a6xx_chip_desc *chip)
+static void a6_resolve_fw_names(const struct nami_a6xx_profile *chip)
 {
 	a6_str_copy(a6_fw_gmu, sizeof(a6_fw_gmu), chip->gmu_fw);
 	a6_str_copy(a6_fw_sqe, sizeof(a6_fw_sqe), chip->sqe_fw);
@@ -298,7 +301,7 @@ void a6_bcm_names(const char **mc, const char **sh)
 		*sh = (a6_chip && a6_chip->bcm_sh) ? a6_chip->bcm_sh : "SH0";
 }
 
-static void a6_opp_init_from_fdt(const struct a6xx_chip_desc *chip);
+static void a6_opp_init_from_fdt(const struct nami_a6xx_profile *chip);
 
 /*
  * Derive the GPU framebuffer alias (a6_pa_fb, a6_fb_size, a6_fb_buf_off) from
@@ -373,7 +376,7 @@ static bool a6_init_fb_alias(void)
 
 #ifdef KERNEL
 static void
-a6_publish_gpu_caps(const struct a6xx_chip_desc *chip, uint32_t cid)
+a6_publish_gpu_caps(const struct nami_a6xx_profile *chip, uint32_t cid)
 {
 	struct nami_gpu_caps caps;
 	bzero(&caps, sizeof(caps));
@@ -409,13 +412,37 @@ a6_board_addrs_init(void)
 		return true;
 	}
 	uint32_t cid = a6_detect_chip_id(&a6_chip_src);
-	const struct a6xx_chip_desc *chip = a6xx_catalog_find(cid);
+	struct nami_profile_info pinfo;
+	memset(&pinfo, 0, sizeof(pinfo));
+	const struct nami_a6xx_profile *chip = NULL;
+	if (cid != 0) {
+		char cid_key[16];
+		snprintf(cid_key, sizeof(cid_key), "0x%08x", cid);
+		chip = (const struct nami_a6xx_profile *)nami_profile_find_ex(
+		    NAMI_A6XX_PROFILE_DOMAIN, cid_key,
+		    NAMI_A6XX_PROFILE_ABI_VERSION, sizeof(struct nami_a6xx_profile), &pinfo);
+	}
+#ifdef KERNEL
 	if (chip == NULL) {
-		a6_log("unsupported Adreno chip_id 0x%08x (src=%s), leaving GPU uninitialized\n",
+		const char *model = nami_board_gpu_model();
+		if (model && model[0] != '\0') {
+			chip = (const struct nami_a6xx_profile *)nami_profile_find_ex(
+			    NAMI_A6XX_PROFILE_DOMAIN, model,
+			    NAMI_A6XX_PROFILE_ABI_VERSION, sizeof(struct nami_a6xx_profile), &pinfo);
+			if (chip != NULL && cid == 0) {
+				cid = chip->chip_id;
+				a6_chip_src = "adt:gpu-model";
+			}
+		}
+	}
+#endif
+	if (chip == NULL) {
+		a6_log("no gpu.a6xx profile loaded for chip_id 0x%08x (src=%s); refusing GPU start\n",
 		    cid, a6_chip_src);
 		return false;
 	}
 	a6_chip = chip;
+	a6_profile_owner = (pinfo.owner != NULL && pinfo.owner[0] != '\0') ? pinfo.owner : "profile";
 	a6_detected_chip_id = cid;
 	a6_resolve_fw_names(chip);
 	a6_opp_init_from_fdt(chip);
@@ -450,8 +477,8 @@ a6_board_addrs_init(void)
 #ifdef KERNEL
 	a6_publish_gpu_caps(chip, cid);
 #endif
-	a6_log("catalog: %s chip_id 0x%08x (src=%s, verified=%d, hfi=v%u, gmem=%uKB, fw=%s/%s/%s)\n",
-	    chip->name, cid, a6_chip_src, chip->silicon_verified ? 1 : 0, chip->hfi_version,
+	a6_log("profile: %s (%s) chip_id 0x%08x (src=%s, verified=%d, hfi=v%u, gmem=%uKB, fw=%s/%s/%s)\n",
+	    chip->name, a6_profile_owner, cid, a6_chip_src, chip->silicon_verified ? 1 : 0, chip->hfi_version,
 	    chip->gmem_size >> 10, a6_fw_gmu, a6_fw_sqe, a6_fw_zap_mdt);
 	return true;
 }
@@ -888,13 +915,6 @@ static uint32_t cmddb_addr(const char *id);
  */
 static void rpmh_init(void)
 {
-	static const uint32_t rsc_seq[] = { 0xeaaae5a0, 0xe1a1ebab, 0xa2e0a581, 0xecac82e2, 0x0020edad };
-	static const uint32_t rscc[][2] = {
-		{ 0x0004, 1u << 24 }, { 0x000b, 1 }, { 0x000e, 0 }, { 0x000d, 0 }, { 0x0010, 0 }, { 0x000f, 0 },
-		{ 0x0012, 0x80000000 }, { 0x0011, 0 }, { 0x0100, 0 }, { 0x0008, 0x4520 }, { 0x0009, 0x4510 },
-		{ 0x000a, 0x4514 },
-	};
-	static const uint32_t seq[] = { 0xfebea1e1, 0xa5a4a3a2, 0x8382a6e0, 0xbce3e284, 0x002081fc };
 	uint32_t mx = 0x30010, cx = 0x30000, xo = 0x30090, vrm = 0;
 	uint32_t a;
 	if ((a = cmddb_addr("mx.lvl")) != 0)
@@ -914,12 +934,18 @@ static void rpmh_init(void)
 		{ 0x15db, 2 }, { 0x15dd, 0x10108 }, { 0x15de, cx }, { 0x15df, tcs3_cx }, { 0x15e1, 0x10108 },
 		{ 0x15e2, xo }, { 0x15e3, 3 },
 	};
-	for (unsigned i = 0; i < sizeof(rscc) / sizeof(rscc[0]); i++)
-		wr32(RSCC_REG(rscc[i][0]), rscc[i][1]);
-	for (unsigned i = 0; i < sizeof(rsc_seq) / sizeof(rsc_seq[0]); i++)
-		wr32(RSCC_REG(0x0180 + i), rsc_seq[i]);
-	for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++)
-		wr32(PDC_SEQ + 4 * i, seq[i]);
+	if (a6_chip->rscc_regs != NULL) {
+		for (uint32_t i = 0; i < a6_chip->rscc_reg_count; i++)
+			wr32(RSCC_REG(a6_chip->rscc_regs[i].reg), a6_chip->rscc_regs[i].val);
+	}
+	if (a6_chip->rsc_seq != NULL) {
+		for (uint32_t i = 0; i < a6_chip->rsc_seq_count; i++)
+			wr32(RSCC_REG(0x0180 + i), a6_chip->rsc_seq[i]);
+	}
+	if (a6_chip->pdc_seq != NULL) {
+		for (uint32_t i = 0; i < a6_chip->pdc_seq_count; i++)
+			wr32(PDC_SEQ + 4 * i, a6_chip->pdc_seq[i]);
+	}
 	for (unsigned i = 0; i < sizeof(pdc) / sizeof(pdc[0]); i++)
 		wr32(PDC_REG(pdc[i][0]), pdc[i][1]);
 	if (vrm) {
@@ -1099,7 +1125,7 @@ static uint32_t a6_opp_corner(const struct nami_fdt_opp *o)
 }
 
 static uint32_t a6_find_opp_corner(const struct nami_fdt_opp *tbl, uint32_t ntbl, uint64_t hz,
-				   const struct a6xx_chip_desc *chip)
+				   const struct nami_a6xx_profile *chip)
 {
 	for (uint32_t i = 0; i < ntbl; i++) {
 		if (tbl[i].hz == hz) {
@@ -1147,7 +1173,7 @@ static nami_fdt_node_t a6_fdt_find_gmu_node(void)
 	return nami_fdt_find_by_name_prefix(NAMI_FDT_NODE_INVALID, "gmu@");
 }
 
-static bool a6_parse_fdt_gpu_opps(const struct a6xx_chip_desc *chip)
+static bool a6_parse_fdt_gpu_opps(const struct nami_a6xx_profile *chip)
 {
 	nami_fdt_node_t gpu_node = a6_fdt_find_gpu_node();
 	if (gpu_node < 0)
@@ -1293,7 +1319,7 @@ static bool a6_parse_fdt_gmu_opps(void)
 	return true;
 }
 
-static void a6_opp_init_from_fdt(const struct a6xx_chip_desc *chip)
+static void a6_opp_init_from_fdt(const struct nami_a6xx_profile *chip)
 {
 	if (!a6_parse_fdt_gpu_opps(chip)) {
 		uint32_t n = chip->fallback_gpu_n;
@@ -1327,8 +1353,8 @@ static void a6_opp_init_from_fdt(const struct a6xx_chip_desc *chip)
 
 void a6_chip_info_str(char *buf, size_t len)
 {
-	int o = snprintf(buf, len, "chip_id=0x%08x name=%s src=%s verified=%d hfi=v%u gmem=%uKB fw=%s,%s,%s,%s opp(%s)=",
-	    a6_detected_chip_id, a6_chip_name(), a6_chip_src,
+	int o = snprintf(buf, len, "chip_id=0x%08x name=%s profile=%s src=%s verified=%d hfi=v%u gmem=%uKB fw=%s,%s,%s,%s opp(%s)=",
+	    a6_detected_chip_id, a6_chip_name(), a6_profile_owner, a6_chip_src,
 	    (a6_chip && a6_chip->silicon_verified) ? 1 : 0,
 	    a6_chip ? a6_chip->hfi_version : 0u,
 	    a6_chip ? (a6_chip->gmem_size >> 10) : 0u,

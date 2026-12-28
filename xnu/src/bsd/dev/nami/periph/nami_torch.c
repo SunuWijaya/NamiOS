@@ -56,6 +56,7 @@
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
 #include "nami_spmi.h"
+#include "nami_qcom_pmic_profile.h"
 #include "nami_kpi.h"
 
 extern int sweet_thermal_torch_dc(void);        /* 1062: sweet_thermal.c */
@@ -169,63 +170,86 @@ tc_probe_fdt(void)
 		return tc.fdt_ok;
 	}
 	tc.fdt_probed = true;
-	if (!nami_fdt_available()) {
-		printf("SWEET TORCH: no live FDT, skipping\n");
-		return false;
-	}
-	nami_fdt_node_t node = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-flash-led-v2");
-	if (node == NAMI_FDT_NODE_INVALID) {
-		printf("SWEET TORCH: no qcom,qpnp-flash-led-v2 in FDT, skipping\n");
-		return false;
-	}
-	unsigned fl_sid = 0;
-	uint32_t fl_base = 0;
-	if (!tc_fdt_pmic_sid(node, &fl_sid) ||
-	    !nami_fdt_get_u32_index(node, "reg", 0, &fl_base) || fl_base > 0xff00u) {
-		printf("SWEET TORCH: qcom,qpnp-flash-led-v2 missing SPMI SID/reg in FDT, skipping\n");
-		return false;
-	}
-	uint8_t mask = 0;
-	for (nami_fdt_node_t ch = nami_fdt_first_child(node); ch != NAMI_FDT_NODE_INVALID;
-	    ch = nami_fdt_next_sibling(ch)) {
-		if (!nami_fdt_node_enabled(ch)) {
-			continue;
-		}
-		const char *lbl = nami_fdt_get_string(ch, "label");
-		uint32_t id = 0;
-		if (lbl && strcmp(lbl, "torch") == 0 &&
-		    nami_fdt_get_u32(ch, "qcom,id", &id) && id < FL_MAX_CH) {
-			mask |= (uint8_t)(1u << id);
-		}
-	}
-	if (mask == 0) {
-		mask = 0x1u;
-	}
-	tc.fl_sid = fl_sid;
-	tc.fl_base = fl_base;
-	tc.ch_mask = mask;
 
-	/* Locate the companion PMIC temp-alarm (same PMIC pair: sid & ~1 or sid). */
-	tc.has_alarm = false;
-	unsigned pair_sid = fl_sid & ~1u;
-	nami_fdt_node_t an = NAMI_FDT_NODE_INVALID;
-	while ((an = nami_fdt_next_node(an, NULL)) != NAMI_FDT_NODE_INVALID) {
-		if (!nami_fdt_node_enabled(an) || !nami_fdt_node_is_compatible(an, "qcom,spmi-temp-alarm")) {
-			continue;
-		}
-		unsigned asid = 0;
-		uint32_t abase = 0;
-		if (tc_fdt_pmic_sid(an, &asid) &&
-		    nami_fdt_get_u32_index(an, "reg", 0, &abase) && abase <= 0xff00u &&
-		    (asid == pair_sid || asid == fl_sid)) {
+	/* Seed defaults from registered pmic.qcom data profile (SYS-53). */
+	struct nami_profile_info pinfo;
+	memset(&pinfo, 0, sizeof(pinfo));
+	const struct nami_qcom_pmic_profile *prof =
+	    nami_qcom_pmic_profile_lookup(nami_board_codename(), nami_board_soc(), &pinfo);
+	bool from_prof = false;
+	if (prof != NULL && prof->flash_sid != NAMI_QCOM_PMIC_SID_NONE && prof->flash_base != 0) {
+		from_prof = true;
+		tc.fl_sid = prof->flash_sid;
+		tc.fl_base = prof->flash_base;
+		tc.ch_mask = prof->flash_ch_mask ? prof->flash_ch_mask : 0x1u;
+		if (prof->temp_alarm_sid != NAMI_QCOM_PMIC_SID_NONE && prof->temp_alarm_base != 0) {
 			tc.has_alarm = true;
-			tc.alarm_sid = asid;
-			tc.alarm_base = abase;
-			break;
+			tc.alarm_sid = prof->temp_alarm_sid;
+			tc.alarm_base = prof->temp_alarm_base;
 		}
+	}
+
+	bool from_fdt = false;
+	if (nami_fdt_available()) {
+		nami_fdt_node_t node = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-flash-led-v2");
+		if (node != NAMI_FDT_NODE_INVALID) {
+			unsigned fl_sid = 0;
+			uint32_t fl_base = 0;
+			if (tc_fdt_pmic_sid(node, &fl_sid) &&
+			    nami_fdt_get_u32_index(node, "reg", 0, &fl_base) && fl_base <= 0xff00u) {
+				uint8_t mask = 0;
+				for (nami_fdt_node_t ch = nami_fdt_first_child(node); ch != NAMI_FDT_NODE_INVALID;
+				    ch = nami_fdt_next_sibling(ch)) {
+					if (!nami_fdt_node_enabled(ch)) {
+						continue;
+					}
+					const char *lbl = nami_fdt_get_string(ch, "label");
+					uint32_t id = 0;
+					if (lbl && strcmp(lbl, "torch") == 0 &&
+					    nami_fdt_get_u32(ch, "qcom,id", &id) && id < FL_MAX_CH) {
+						mask |= (uint8_t)(1u << id);
+					}
+				}
+				if (mask == 0) {
+					mask = 0x1u;
+				}
+				from_fdt = true;
+				tc.fl_sid = fl_sid;
+				tc.fl_base = fl_base;
+				tc.ch_mask = mask;
+
+				/* Locate the companion PMIC temp-alarm (same PMIC pair: sid & ~1 or sid). */
+				unsigned pair_sid = fl_sid & ~1u;
+				nami_fdt_node_t an = NAMI_FDT_NODE_INVALID;
+				while ((an = nami_fdt_next_node(an, NULL)) != NAMI_FDT_NODE_INVALID) {
+					if (!nami_fdt_node_enabled(an) ||
+					    !nami_fdt_node_is_compatible(an, "qcom,spmi-temp-alarm")) {
+						continue;
+					}
+					unsigned asid = 0;
+					uint32_t abase = 0;
+					if (tc_fdt_pmic_sid(an, &asid) &&
+					    nami_fdt_get_u32_index(an, "reg", 0, &abase) && abase <= 0xff00u &&
+					    (asid == pair_sid || asid == fl_sid)) {
+						tc.has_alarm = true;
+						tc.alarm_sid = asid;
+						tc.alarm_base = abase;
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	if (!from_prof && !from_fdt) {
+		printf("SWEET TORCH: no pmic.qcom profile or FDT qcom,qpnp-flash-led-v2, skipping\n");
+		return false;
 	}
 	tc.fdt_ok = true;
-	printf("SWEET TORCH: FDT bound flash=%u:%#x ch_mask=%#x alarm=%s",
+	const char *bind_src = (from_prof && from_fdt) ? "profile+fdt" :
+	    (from_prof ? "profile" : "fdt");
+	printf("SWEET TORCH: %s(%s) bound flash=%u:%#x ch_mask=%#x alarm=%s",
+	    bind_src, (from_prof && pinfo.owner) ? pinfo.owner : "none",
 	    tc.fl_sid, tc.fl_base, tc.ch_mask, tc.has_alarm ? "" : "none");
 	if (tc.has_alarm) {
 		printf("%u:%#x\n", tc.alarm_sid, tc.alarm_base);

@@ -1081,7 +1081,29 @@ test_krn22_gpt_slot_mark_and_powercut(void)
 	assert(nami_blkdev_eval_auto_mark(1, true, true, ba_slot_unmarked, reason, sizeof(reason)) == NAMI_SLOT_AUTO_ARM);
 	assert(strcmp(reason, "reboot") == 0);
 
-	printf("  [PASS] KRN-22 GPT slot inspect/mark, ABL quirk, power-cut atomicity & auto-mark rules\n");
+	/*
+	 * 7. SYS-52: device.toml [storage].ab_backend gating (fail-closed for none / unknown backends).
+	 */
+	assert(nami_blkdev_parse_ab_backend("qcom_gpt") == NAMI_AB_BACKEND_QCOM_GPT);
+	assert(nami_blkdev_parse_ab_backend("none") == NAMI_AB_BACKEND_NONE);
+	assert(nami_blkdev_parse_ab_backend("") == NAMI_AB_BACKEND_NONE);
+	assert(nami_blkdev_parse_ab_backend(NULL) == NAMI_AB_BACKEND_NONE);
+	assert(nami_blkdev_parse_ab_backend("aosp_misc") == NAMI_AB_BACKEND_UNSUPPORTED);
+	assert(nami_blkdev_parse_ab_backend("emmc_misc") == NAMI_AB_BACKEND_UNSUPPORTED);
+	assert(strcmp(nami_blkdev_ab_backend_name(NAMI_AB_BACKEND_QCOM_GPT), "qcom_gpt") == 0);
+	assert(strcmp(nami_blkdev_ab_backend_name(NAMI_AB_BACKEND_NONE), "none") == 0);
+	assert(strcmp(nami_blkdev_ab_backend_name(NAMI_AB_BACKEND_UNSUPPORTED), "unsupported") == 0);
+
+	assert(nami_blkdev_eval_auto_mark_for_backend(NAMI_AB_BACKEND_NONE, 1, true, true,
+	    ba_slot_unmarked, reason, sizeof(reason)) == NAMI_SLOT_AUTO_UNSUPPORTED_BACKEND);
+	assert(nami_blkdev_eval_auto_mark_for_backend(NAMI_AB_BACKEND_UNSUPPORTED, 1, true, true,
+	    ba_slot_unmarked, reason, sizeof(reason)) == NAMI_SLOT_AUTO_UNSUPPORTED_BACKEND);
+	assert(nami_blkdev_eval_auto_mark_for_backend(NAMI_AB_BACKEND_QCOM_GPT, 1, true, true,
+	    ba_slot_unmarked, reason, sizeof(reason)) == NAMI_SLOT_AUTO_ARM);
+	assert(nami_blkdev_eval_auto_mark_for_backend(NAMI_AB_BACKEND_QCOM_GPT, 1, true, true,
+	    ba_ram_unmarked, reason, sizeof(reason)) == NAMI_SLOT_AUTO_RAM_BOOT);
+
+	printf("  [PASS] KRN-22 GPT slot inspect/mark, ABL quirk, power-cut atomicity & ab_backend gating\n");
 }
 
 int

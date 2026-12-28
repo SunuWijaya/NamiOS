@@ -1,0 +1,19 @@
+# QcomSM7250Profile — Pure-data hardware profile kext for Qualcomm SM7250 (SYS-53).
+#
+# Registers Adreno 620 (gpu.a6xx) and PM8150+PM7250B+PM8150L (pmic.qcom) tables
+# into core/nami_profile with zero QcomSoC dependency.
+
+[kext]
+name = "QcomSM7250Profile"
+version = "1.0.0"
+kpi_abi_version = 1
+category = "data/qcom"
+status = "verified"
+verified_on = ["redfin"]
+in_tree = true
+generic = false
+depends = []
+description = "Qualcomm SM7250 (lito) Adreno 620 & PM8150/PM7250B/PM8150L data profile"
+sources = [
+  "xnu/src/bsd/dev/nami/qcom/nami_qcom_sm7250_profile.c",
+]

@@ -20,18 +20,20 @@ Why chunked gzip streaming?
 
 from __future__ import annotations
 
+import collections
+import concurrent.futures
 import gzip
 import hashlib
+import io
 import json
 import os
-import tempfile
 import time
 import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
-from . import __version__
-from .catalog import ACTIVE_DEVICE, DeviceProfile, IOS_BUILD, IOS_VERSION, PIXEL_CODENAME
+from . import InstallerError, __version__
+from .catalog import ACTIVE_DEVICE, DeviceProfile
 
 LogFn = Callable[[str], None]
 ProgressFn = Callable[[int, int], None]
@@ -235,6 +237,23 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _compress_slice(image: Path, offset: int, size: int, level: int, name: str) -> tuple[str, bytes | None]:
+    """SHA-256 of a slice of the image, and the slice as a gzip file; None instead if it is all zeros."""
+    raw_h, out, zeros = hashlib.sha256(), io.BytesIO(), bytes(4 * 1024 * 1024)
+    empty = True
+    with open(image, "rb") as f, gzip.GzipFile(filename=name, mode="wb", fileobj=out, compresslevel=level, mtime=0) as gzf:
+        f.seek(offset)
+        while size > 0:
+            buf = f.read(min(len(zeros), size))
+            if not buf:
+                raise InstallerError(f"{image.name} is shorter than expected.")
+            raw_h.update(buf)
+            empty = empty and buf == zeros[:len(buf)]
+            gzf.write(buf)
+            size -= len(buf)
+    return raw_h.hexdigest(), None if empty else out.getvalue()
+
+
 def build_twrp_zip(
     boot_img: Path,
     rootfs_img: Path,
@@ -284,79 +303,30 @@ def build_twrp_zip(
             # 1. Add boot.img (stored uncompressed; already LZ4+kernel)
             zf.write(boot_img, arcname="boot.img", compress_type=zipfile.ZIP_STORED)
 
-            # 2. Stream rootfs in chunk_mib slices, skipping all-zero slices cleanly
-            with open(rootfs_img, "rb") as rf, tempfile.TemporaryDirectory(prefix="ios27-twrp-chunk-") as td:
-                chunk_tmp = Path(td) / "chunk.gz"
+            # 2. The rootfs in chunk_mib slices, compressed a few at a time and stored in order; empty ones are only listed
+            workers = min(4, os.cpu_count() or 1)
+            with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+                waiting: collections.deque = collections.deque()
+                todo = iter(range(total_chunks))
                 for idx in range(total_chunks):
-                    offset_bytes = idx * chunk_bytes
-                    offset_mib = idx * chunk_mib
-                    want = min(chunk_bytes, rootfs_size - offset_bytes)
-
-                    # Read slice in 4 MiB sub-buffers to compute raw sha256 & detect all-zero slices
-                    raw_h = hashlib.sha256()
-                    all_zero = True
-                    rem = want
-                    rf.seek(offset_bytes)
-                    while rem > 0:
-                        buf = rf.read(min(4 * 1024 * 1024, rem))
-                        if not buf:
-                            break
-                        raw_h.update(buf)
-                        if all_zero and any(buf):
-                            all_zero = False
-                        rem -= len(buf)
-
-                    raw_sha = raw_h.hexdigest()
-                    idx_str = f"{idx:03d}"
-
-                    if all_zero:
-                        chunk_rows.append(
-                            {
-                                "idx": idx_str,
-                                "offset_mib": offset_mib,
-                                "raw_bytes": want,
-                                "gz_bytes": 0,
-                                "gz_sha256": "-",
-                                "raw_sha256": raw_sha,
-                                "zero_only": True,
-                            }
-                        )
-                    else:
+                    while len(waiting) < workers and (nxt := next(todo, None)) is not None:
+                        size = min(chunk_bytes, rootfs_size - nxt * chunk_bytes)
+                        waiting.append(pool.submit(_compress_slice, rootfs_img, nxt * chunk_bytes, size, gzip_level, f"chunk-{nxt:03d}.img"))
+                    raw_sha, packed = waiting.popleft().result()
+                    if packed is not None:
                         non_zero_chunks += 1
-                        gz_h = hashlib.sha256()
-                        rf.seek(offset_bytes)
-                        with open(chunk_tmp, "wb") as gz_raw:
-                            with gzip.GzipFile(
-                                filename=f"chunk-{idx_str}.img",
-                                mode="wb",
-                                fileobj=gz_raw,
-                                compresslevel=gzip_level,
-                                mtime=0,
-                            ) as gzf:
-                                rem = want
-                                while rem > 0:
-                                    buf = rf.read(min(4 * 1024 * 1024, rem))
-                                    if not buf:
-                                        break
-                                    gzf.write(buf)
-                                    rem -= len(buf)
-                        gz_sz = chunk_tmp.stat().st_size
-                        gz_sha = _sha256_file(chunk_tmp)
-                        total_gz_bytes += gz_sz
-                        zf.write(chunk_tmp, arcname=f"rootfs/chunk-{idx_str}.gz", compress_type=zipfile.ZIP_STORED)
-                        chunk_tmp.unlink(missing_ok=True)
-                        chunk_rows.append(
-                            {
-                                "idx": idx_str,
-                                "offset_mib": offset_mib,
-                                "raw_bytes": want,
-                                "gz_bytes": gz_sz,
-                                "gz_sha256": gz_sha,
-                                "raw_sha256": raw_sha,
-                                "zero_only": False,
-                            }
-                        )
-
+                        total_gz_bytes += len(packed)
+                        zf.writestr(f"rootfs/chunk-{idx:03d}.gz", packed, compress_type=zipfile.ZIP_STORED)
+                    chunk_rows.append(
+                        {
+                            "idx": f"{idx:03d}",
+                            "offset_mib": idx * chunk_mib,
+                            "raw_bytes": min(chunk_bytes, rootfs_size - idx * chunk_bytes),
+                            "gz_sha256": hashlib.sha256(packed).hexdigest() if packed is not None else "-",
+                            "raw_sha256": raw_sha,
+                            "zero_only": packed is None,
+                        }
+                    )
                     if progress:
                         progress(idx + 1, total_chunks)
 

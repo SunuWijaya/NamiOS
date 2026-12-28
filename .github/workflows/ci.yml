@@ -22,7 +22,7 @@ jobs:
       - name: Install host tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq device-tree-compiler python3-pytest
+          sudo apt-get install -y -qq device-tree-compiler python3-pytest llvm lld
 
       - name: Secret & proprietary-file scan
         run: |
@@ -47,6 +47,9 @@ jobs:
       - name: Kext registry, device manifests & XNU source sync check
         run: python3 tools/build-device-kexts.py --all-devices --check-sync
 
+      - name: Website sources & community kext list check
+        run: python3 tools/build-site.py --check
+
       - name: XNU diff hygiene & rebaseability audit
         run: python3 tools/xnu-diff-audit.py --check
 
@@ -55,6 +58,15 @@ jobs:
 
       - name: Host tools unit tests
         run: python3 -m unittest discover -s tools/tests -p 'test_*.py' -v
+
+      - name: Block device & A/B backend unit tests (test_nami_blkdev.c)
+        run: |
+          cc -O2 -Wall -Wextra -Werror -Ixnu/src/bsd/dev/nami/core \
+            tools/test_nami_blkdev.c xnu/src/bsd/dev/nami/core/nami_blkdev.c -o /tmp/ci-test-nami-blkdev
+          /tmp/ci-test-nami-blkdev
+
+      - name: External kext SDK & -DNAMI_KPI_ABI_V1_COMPAT=0 guard
+        run: python3 tools/tests/test_sys52_sdk_v2_guard.py -v
 
       - name: Per-device bootfish render & Pixel 5 parity test
         run: |

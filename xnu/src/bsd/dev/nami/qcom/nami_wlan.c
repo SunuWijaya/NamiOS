@@ -166,8 +166,14 @@ static uint32_t wl_msa_size = 0x00200000U;
 
 #define WLAN_PA         wl_wlan_pa
 #define WLAN_MAP_SIZE   0x00280000U
-#define CE_PA           (WLAN_PA + 0x240000ULL)
+#define WLAN_CE_OFF     0x00240000ULL   /* Copy Engine register block offset within WCSS MMIO */
 #define SHADOW_PA       (WLAN_PA + 0x32000ULL)
+
+static inline uint64_t
+wlan_ce_pa(void)
+{
+	return WLAN_PA + WLAN_CE_OFF;
+}
 
 #define POOL_PA         wl_pool_pa
 #define POOL_SIZE       0x01000000ULL
@@ -1602,8 +1608,8 @@ static int ce_host_tx(uint32_t c) { return c == 0 || c == 3 || c == 4; }
 static uint32_t ce_tx_slots(uint32_t c) { return MIN(ce[c].src_n, (uint32_t)TX_SLOTS_MAX); }
 static uint32_t ce_tx_sz(uint32_t c) { return ce_attr[c].src_max; }
 static uint32_t ce_pow2(uint32_t n) { uint32_t p = 1; while (p < n) p <<= 1; return p; }
-static uint32_t ce_rd(uint32_t c, uint32_t o) { return rd32(CE_PA + (uint64_t)c * 0x1000ULL + o); }
-static void ce_wr(uint32_t c, uint32_t o, uint32_t v) { wr32(CE_PA + (uint64_t)c * 0x1000ULL + o, v); }
+static uint32_t ce_rd(uint32_t c, uint32_t o) { return rd32(wlan_ce_pa() + (uint64_t)c * 0x1000ULL + o); }
+static void ce_wr(uint32_t c, uint32_t o, uint32_t v) { wr32(wlan_ce_pa() + (uint64_t)c * 0x1000ULL + o, v); }
 
 static void
 sw_ce_irq(void *arg)
@@ -1739,8 +1745,8 @@ ce_start(void)
 			return -1;
 		}
 	}
-	wr32(CE_PA + WRAP_RRI_LO, (uint32_t)rri_pa);
-	wr32(CE_PA + WRAP_RRI_HI, (uint32_t)(rri_pa >> 32) & ADDR_HI_MASK);
+	wr32(wlan_ce_pa() + WRAP_RRI_LO, (uint32_t)rri_pa);
+	wr32(wlan_ce_pa() + WRAP_RRI_HI, (uint32_t)(rri_pa >> 32) & ADDR_HI_MASK);
 	for (uint32_t c = 0; c < CE_COUNT; c++) {
 		ce_wr(c, CTRL1, ce_rd(c, CTRL1) | CTRL1_RRI_UPD);
 	}

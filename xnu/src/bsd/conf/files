@@ -117,8 +117,10 @@ bsd/dev/nami/core/nami_cpu_topo.c	standard
 bsd/dev/nami/qcom/nami_qcom_fdt.c	optional config_nami_drivers
 bsd/dev/nami/core/nami_startup.c		standard
 bsd/dev/nami/core/nami_kext.c			standard
+bsd/dev/nami/core/nami_profile.c		standard
 bsd/dev/nami/core/nami_log.c		standard
 bsd/dev/nami/core/nami_bus.c		standard
+bsd/dev/nami/core/nami_pcie.c		standard
 bsd/dev/nami/core/nami_blkdev.c		standard
 bsd/dev/nami/core/nami_liblp.c		standard
 bsd/dev/nami/core/nami_haptic.c		standard
@@ -143,6 +145,7 @@ bsd/dev/nami/core/nami_battery.c		standard
 bsd/dev/nami/core/nami_camera.c		standard
 bsd/dev/nami/qcom/nami_qcom_scm.c		optional config_nami_drivers
 bsd/dev/nami/qcom/nami_qcom_platform.c		optional config_nami_drivers
+bsd/dev/nami/qcom/nami_qcom_sm7250_profile.c	optional config_nami_drivers
 bsd/dev/nami/qcom/nami_usb.c			optional config_nami_drivers
 bsd/dev/nami/core/nami_sample.c			standard
 bsd/dev/nami/qcom/nami_qcom_cpufreq.c			optional config_nami_drivers

@@ -28,6 +28,8 @@
 #include <os/atomic_private.h>
 #include "nami_fdt.h"
 #include "nami_pmem.h"
+#include "nami_startup.h"
+#include "nami_sysctl.h"
 #include "nami_kpi.h"
 
 extern kern_return_t clear_wait(thread_t thread, wait_result_t result);
@@ -55,6 +57,17 @@ extern int  nami_gic_irq_attach(uint32_t intid, uint32_t flags, void (*fn)(void 
 extern int  nami_gic_irq_detach(uint32_t intid);
 extern void nami_gic_irq_set_mask(uint32_t intid, bool masked);
 extern int  nami_gic_irq_set_affinity(uint32_t intid, uint64_t mpidr_or_any);
+
+/* GICv3 ITS/LPI backend in osfmk/platform/nami/nami_gic_its.c (SYS-50) */
+extern void nami_gic_its_init(void);
+extern bool nami_gic_its_available(void);
+extern int  nami_gic_its_alloc_msi(uint32_t its_phandle, uint32_t device_id,
+                uint32_t count, struct nami_msi_msg *out_msgs);
+extern void nami_gic_its_free_msi(uint32_t its_phandle, uint32_t device_id,
+                uint32_t count, const struct nami_msi_msg *msgs);
+extern int  nami_gic_its_msi_attach(uint32_t intid, void (*handler)(void *arg), void *arg);
+extern int  nami_gic_its_msi_detach(uint32_t intid);
+extern void nami_gic_its_msi_set_mask(uint32_t intid, bool masked);
 
 /*
  * nami_kpi_abi_version: runtime ABI handshake for separately-compiled drop-in
@@ -355,6 +368,60 @@ int
 nami_kpi_irq_set_affinity(uint32_t intid, uint64_t mpidr_or_any)
 {
 	return nami_gic_irq_set_affinity(intid, mpidr_or_any);
+}
+
+/*
+ * GICv3 ITS / MSI-LPI KPIs (SYS-50): delegate to osfmk/platform/nami/nami_gic_its.c.
+ */
+static int g_nami_its_ready_sysctl;
+
+static void
+nami_kpi_its_startup(void)
+{
+	nami_gic_its_init();
+	g_nami_its_ready_sysctl = nami_gic_its_available() ? 1 : 0;
+}
+NAMI_STARTUP_ENTRY(4, "gic-its", nami_kpi_its_startup);
+
+SYSCTL_INT(_nami_board, OID_AUTO, its_ready, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &g_nami_its_ready_sysctl, 0, "GICv3 ITS LPI controller initialized (1=ready, 0=absent)");
+
+bool
+nami_kpi_its_available(void)
+{
+	return nami_gic_its_available();
+}
+
+int
+nami_kpi_its_alloc_msi(uint32_t its_phandle, uint32_t device_id,
+    uint32_t count, struct nami_msi_msg *out_msgs)
+{
+	return nami_gic_its_alloc_msi(its_phandle, device_id, count, out_msgs);
+}
+
+void
+nami_kpi_its_free_msi(uint32_t its_phandle, uint32_t device_id,
+    uint32_t count, const struct nami_msi_msg *msgs)
+{
+	nami_gic_its_free_msi(its_phandle, device_id, count, msgs);
+}
+
+int
+nami_kpi_its_msi_attach(uint32_t intid, nami_irq_handler_t handler, void *arg)
+{
+	return nami_gic_its_msi_attach(intid, handler, arg);
+}
+
+int
+nami_kpi_its_msi_detach(uint32_t intid)
+{
+	return nami_gic_its_msi_detach(intid);
+}
+
+void
+nami_kpi_its_msi_set_mask(uint32_t intid, bool masked)
+{
+	nami_gic_its_msi_set_mask(intid, masked);
 }
 
 /*

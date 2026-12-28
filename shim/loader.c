@@ -176,6 +176,29 @@ int loader_peek_memory(uintptr_t dtb, uint64_t *phys_base, uint64_t *mem_size)
 	return 1;
 }
 
+int loader_peek_adt(uintptr_t dtb, uintptr_t *adt_pa, uint32_t *adt_size)
+{
+	uint64_t rd_start = 0, rd_end = 0;
+	if (!fdt_chosen_u64(dtb, "linux,initrd-start", &rd_start) ||
+	    !fdt_chosen_u64(dtb, "linux,initrd-end", &rd_end))
+		return 0;
+	uintptr_t pa = find_payload(dtb);
+	if (!pa || pa < rd_start || pa >= rd_end)
+		return 0;
+	static uint64_t hdr[(sizeof(struct payload) + 15) / 16 * 2] __attribute__((aligned(16)));
+	copy_wide((uintptr_t)hdr, pa, sizeof(hdr));
+	const struct payload *p = (const struct payload *)hdr;
+	if (p->version != 1 || p->nsegs > MAX_SEGS || p->adt_size < 8 ||
+	    p->adt_size > (4ULL << 20) || p->adt_off > rd_end - pa ||
+	    p->adt_size > (rd_end - pa) - p->adt_off)
+		return 0;
+	if (adt_pa)
+		*adt_pa = pa + (uintptr_t)p->adt_off;
+	if (adt_size)
+		*adt_size = (uint32_t)p->adt_size;
+	return 1;
+}
+
 /* Last, so that the log is complete; its newest part when it does not fit. */
 static void shimlog_hand_over(uintptr_t at)
 {
@@ -240,8 +263,22 @@ const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 
 	/* ADT, boot_args, optional ABL FDT + trailer, then shimlog; everything below topOfKernelData is ours. */
 	uintptr_t adt_pa = p->kernel_end + pa_of_va_base;
-	copy_wide(adt_pa, pa + p->adt_off, p->adt_size);
-	uintptr_t ba_pa = (adt_pa + p->adt_size + PAGE_16K - 1) & ~(PAGE_16K - 1);
+	uint32_t adt_size = (uint32_t)p->adt_size;
+	copy_wide(adt_pa, pa + p->adt_off, adt_size);
+	uint32_t max_adt_size = adt_size;
+	if (p->phys_base + p->mem_size > adt_pa + PAGE_16K + SHIMLOG_SIZE) {
+		uint64_t avail = (p->phys_base + p->mem_size) - adt_pa - PAGE_16K - SHIMLOG_SIZE;
+		if (avail > 0x400000ULL)
+			avail = 0x400000ULL;
+		if ((uint32_t)avail > max_adt_size)
+			max_adt_size = (uint32_t)avail;
+	}
+	if (ramlog_patch_adt(adt_pa, &adt_size, max_adt_size)) {
+		log_printf("loader: adt ramlog mirror=%lx mailbox=%lx (adt %u -> %u B)\n",
+			   ramlog_mirror_pa(), ramlog_mailbox_pa(),
+			   (uint32_t)p->adt_size, adt_size);
+	}
+	uintptr_t ba_pa = (adt_pa + adt_size + PAGE_16K - 1) & ~(PAGE_16K - 1);
 	uintptr_t fdt_pa = ba_pa + PAGE_16K;
 	uint32_t fdt_size = fdt_totalsize(dtb, NAMI_FDT_MAX_SIZE);
 	uintptr_t fdt_region = 0;
@@ -294,7 +331,7 @@ const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 	ba->Video.v_height = fb->height;
 	ba->Video.v_depth = 32;
 	ba->deviceTreeP = adt_pa - pa_of_va_base;	/* xnu reads it with the MMU on: a VA */
-	ba->deviceTreeLength = (uint32_t)p->adt_size;
+	ba->deviceTreeLength = adt_size;
 	for (int i = 0; i < BOOT_LINE_LENGTH; i++)
 		ba->CommandLine[i] = i < BOOT_LINE_LENGTH - 16 ? p->cmdline[i] : 0;
 	int verbose = fb->verbose;	/* Volume Up, or -v in the boot-args */

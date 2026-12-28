@@ -100,3 +100,15 @@ Evidence: SYS-48 537228d6: test_unpacked_sdk_builds_the_same_kext_on_its_own; pe
 ### L24 · 2026-12-28 11:03 · SYS-48/claude · r27-ins03-1 (5F3F5777) · observed
 mk-release.py / pack-oss take NamiMetal.bundle and the phone tools from the builds that state/redfin.toml records as installed on the phone, not the newest ones, so a stale record silently ships old binaries. Before a release, compare NamiMetal's sha256 with the current metal-mesa build, or pass --pf27 a folder that holds only the wanted builds (then the packer falls back to the newest match in builds/{shim,hmetal-mesa,ios27-userland}).
 Evidence: v27.3-alpha3's NamiMetal a968245c = builds/metal-mesa/4703684602 (GPU-47), although GPU-51 and GPU-53 were merged; discover_local_oss_sources() in installer/oss_pack.py
+
+### L25 · 2026-12-28 11:57 · INS-05/claude · r27-krn22-2 (0CF33956) · observed
+The whole boot-image packing chain (mkpayload.py with nami-kext-link.py, AOSP mkbootimg.py, avbtool add_hash_footer) is plain-stdlib Python and runs unchanged in Pyodide/WebAssembly, so a web page can link kexts onto the base kernel; the only non-reproducible input is mkadt.py's 256-byte os.urandom random-seed in /chosen. The NAMIKEXT manifest inside a finished boot.img (64-byte header, 240-byte entries) lists every kext's name, version and ABI, but holds no checksum, and the kexts in it are already relocated: a swap needs the original .kext files.
+Evidence: Pyodide 314.0.8 in node, v27.3-alpha4 kernel + 17 kexts: mkpayload 1.1-1.3 s; with the same ADT, native and wasm boot.img both sha256 a21be16313ef72c4
+
+### L26 · 2026-12-28 13:23 · INS-06/claude · r27-sys52-3 (A98E20A7) · observed
+The disk images of an iOS 27.3 IPSW (*.dmg.aea, AEA1 profile 1) carry their key wrapped in their own header: field com.apple.wkms.fcs-response holds enc-request and wrapped-key (HPKE base mode, DHKEM P-256, HKDF-SHA-256, AES-256-GCM, empty info and aad), and com.apple.wkms.fcs-key-url names the PKCS #8 private key that Apple serves to anyone, by a redirect to cdn-apple.com. The members lie uncompressed in the ZIP, so they can be decrypted in place without unpacking the IPSW first.
+Evidence: installer/aea.py, tools/namitool (task/INS-06 0487b33a): same DMG bytes as the ipsw tool for both 24C69 IPSWs
+
+### L27 · 2026-12-28 13:23 · INS-06/claude · r27-sys52-3 (A98E20A7) · inferred
+Apple's system image has 5,277 groups of hard links (26,733 names; the largest group has 6,208). An rsync without -H, as in the installer before INS-06 and tools/mkios27root-wsl.sh, turns them into separate copies, so images built that way have only 132 groups. bsd/miscfs/apfs reads and writes sibling records, so links can stay links; no image with all of them has started on the phone yet.
+Evidence: comparison of old and new trees, tasks/INS-06.md result log; apfs_fsw.c sib_put/sib_del

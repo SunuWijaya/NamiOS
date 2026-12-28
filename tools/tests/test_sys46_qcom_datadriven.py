@@ -842,7 +842,7 @@ class Sys46QcomDataDrivenTests(unittest.TestCase):
 
     def test_sibling_device_packs_hardware_accuracy_and_sync(self):
         sync = bdk.check_all_devices_kexts_sync(repo_root=REPO_ROOT)
-        self.assertEqual(sync["registry_count"], 17)
+        self.assertEqual(sync["registry_count"], 20)
         by_dev = {d["device"]: set(d["kexts"]) for d in sync["devices"]}
         self.assertNotIn("NamiTouchSecTS", by_dev["bramble"])
         self.assertIn("NamiRT5514", by_dev["bramble"])

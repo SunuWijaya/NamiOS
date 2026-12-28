@@ -249,6 +249,63 @@ int fdt_chosen_u64(uintptr_t fdt, const char *prop, uint64_t *out)
 	return 0;
 }
 
+int fdt_chosen_u32_cells(uintptr_t fdt, const char *prop, uint32_t *a, uint32_t *b)
+{
+	uintptr_t p, end, strings, str_end;
+	if (!fdt_bounds(fdt, &p, &end, &strings, &str_end))
+		return 0;
+	int depth = 0, in_chosen = 0;
+
+	while (p + 4 <= end) {
+		uint32_t tok = be32(p);
+		p += 4;
+		switch (tok) {
+		case FDT_BEGIN_NODE: {
+			uintptr_t name = p;
+			depth++;
+			in_chosen = (depth == 2 && streq_dev(name, end, "chosen"));
+			p = align4(skip_str_bounded(p, end));
+			break;
+		}
+		case FDT_END_NODE:
+			if (in_chosen)
+				return 0;
+			if (depth > 0)
+				depth--;
+			break;
+		case FDT_PROP: {
+			if (p + 8 > end)
+				return 0;
+			uint32_t len = be32(p), nameoff = be32(p + 4);
+			uintptr_t val = p + 8;
+			if (len > end - val)
+				return 0;
+			if (in_chosen && nameoff < str_end - strings &&
+			    streq_dev(strings + nameoff, str_end, prop)) {
+				if (len == 4) {
+					if (a) *a = be32(val);
+					if (b) *b = 0;
+					return 1;
+				}
+				if (len == 8) {
+					if (a) *a = be32(val);
+					if (b) *b = be32(val + 4);
+					return 2;
+				}
+				return 0;
+			}
+			p = align4(val + len);
+			break;
+		}
+		case FDT_NOP:
+			break;
+		default:
+			return 0;
+		}
+	}
+	return 0;
+}
+
 /* --- Structured single-pass tree walker with ancestor cells/ranges --- */
 
 struct fdt_level {
@@ -296,6 +353,12 @@ struct fdt_node_view {
 	int has_gicr_stride;
 	uint32_t linux_code;
 	int has_linux_code;
+	uintptr_t method_ptr;
+	uint32_t method_len;
+	uint32_t sys_reset_id;
+	int has_sys_reset_id;
+	int has_qcom_sys_reset;
+	int has_qcom_store_reason;
 };
 
 static void clear_view(struct fdt_node_view *v, int depth, uintptr_t name, uintptr_t end)
@@ -318,6 +381,10 @@ static void clear_view(struct fdt_node_view *v, int depth, uintptr_t name, uintp
 	v->qcom_ee = 0; v->has_qcom_ee = 0;
 	v->gicr_stride = 0; v->has_gicr_stride = 0;
 	v->linux_code = 0; v->has_linux_code = 0;
+	v->method_ptr = 0; v->method_len = 0;
+	v->sys_reset_id = 0; v->has_sys_reset_id = 0;
+	v->has_qcom_sys_reset = 0;
+	v->has_qcom_store_reason = 0;
 }
 
 static int node_is_disabled(const struct fdt_node_view *v)
@@ -521,6 +588,16 @@ static void fdt_walk(uintptr_t fdt, fdt_visit_fn fn, void *ctx)
 				} else if (streq_dev(pn, str_end, "linux,code") && len == 4) {
 					cur.linux_code = be32(val);
 					cur.has_linux_code = 1;
+				} else if (streq_dev(pn, str_end, "method")) {
+					cur.method_ptr = val;
+					cur.method_len = len;
+				} else if (streq_dev(pn, str_end, "sys_reset") && len == 4) {
+					cur.sys_reset_id = be32(val);
+					cur.has_sys_reset_id = 1;
+				} else if (streq_dev(pn, str_end, "qcom,system-reset")) {
+					cur.has_qcom_sys_reset = 1;
+				} else if (streq_dev(pn, str_end, "qcom,store-hard-reset-reason")) {
+					cur.has_qcom_store_reason = 1;
 				}
 			}
 			p = align4(val + len);
@@ -657,6 +734,62 @@ int fdt_memory_ranges(uintptr_t fdt, struct fdt_mem_region *out, int max_regions
 		return 0;
 	struct mem_ctx ctx = { out, max_regions, 0 };
 	fdt_walk(fdt, visit_memory, &ctx);
+	return ctx.count;
+}
+
+static int visit_reserved_memory(const struct fdt_level *stack, const struct fdt_node_view *v, void *arg)
+{
+	struct mem_ctx *c = (struct mem_ctx *)arg;
+	if (v->depth < 3 || !stack[v->depth - 1].is_reserved_mem || !v->reg_ptr || !v->reg_len)
+		return 0;
+	uint32_t ac = stack[v->depth - 1].addr_cells;
+	uint32_t sc = stack[v->depth - 1].size_cells;
+	if (!ac || ac > 4 || !sc || sc > 4)
+		return 0;
+	uint32_t stride = (ac + sc) * 4U;
+	uint32_t n = v->reg_len / stride;
+	for (uint32_t i = 0; i < n && c->count < c->max_regions; i++) {
+		uint64_t base = 0, size = 0;
+		if (read_reg_entry(stack, v, i, 1, &base, &size) && size != 0 && base + size > base) {
+			c->out[c->count].base = base;
+			c->out[c->count].size = size;
+			c->count++;
+		}
+	}
+	return 0;
+}
+
+int fdt_reserved_ranges(uintptr_t fdt, struct fdt_mem_region *out, int max_regions)
+{
+	if (!out || max_regions <= 0)
+		return 0;
+	uint32_t total = fdt_totalsize(fdt, FDT_DEFAULT_MAX_SIZE);
+	if (!total)
+		return 0;
+
+	struct mem_ctx ctx = { out, max_regions, 0 };
+
+	/* 1. FDT header /memreserve/ block (off_mem_rsvmap at +16): BE (u64 addr, u64 size) pairs. */
+	uint32_t off_rsv = be32(fdt + 16);
+	if (off_rsv >= 40U && (off_rsv & 3U) == 0 && off_rsv < total) {
+		uintptr_t p = fdt + off_rsv;
+		uintptr_t limit = fdt + total;
+		while (p + 16 <= limit) {
+			uint64_t addr = read_cells(p, 2);
+			uint64_t size = read_cells(p + 8, 2);
+			p += 16;
+			if (addr == 0 && size == 0)
+				break;
+			if (size != 0 && addr + size > addr && ctx.count < ctx.max_regions) {
+				ctx.out[ctx.count].base = addr;
+				ctx.out[ctx.count].size = size;
+				ctx.count++;
+			}
+		}
+	}
+
+	/* 2. Fixed `reg` children under /reserved-memory. */
+	fdt_walk(fdt, visit_reserved_memory, &ctx);
 	return ctx.count;
 }
 
@@ -955,49 +1088,96 @@ int fdt_find_pmic_volup(uintptr_t fdt, struct fdt_volup_info *out)
 	return cctx.found;
 }
 
-int fdt_psci_is_hvc(uintptr_t fdt)
-{
-	uintptr_t p, end, strings, str_end;
-	if (!fdt_bounds(fdt, &p, &end, &strings, &str_end))
-		return 0;
-	int depth = 0, in_psci = 0;
+struct pon_ctx {
+	struct fdt_pmic_pon_info *out;
+	int found;
+};
 
-	while (p + 4 <= end) {
-		uint32_t tok = be32(p);
-		p += 4;
-		switch (tok) {
-		case FDT_BEGIN_NODE: {
-			uintptr_t name = p;
-			depth++;
-			in_psci = (depth == 2 && (streq_dev(name, end, "psci") ||
-						  strprefix_dev(name, end, "psci@")));
-			p = align4(skip_str_bounded(p, end));
-			break;
-		}
-		case FDT_END_NODE:
-			if (in_psci)
-				return 0;
-			if (depth > 0)
-				depth--;
-			break;
-		case FDT_PROP: {
-			if (p + 8 > end)
-				return 0;
-			uint32_t len = be32(p), nameoff = be32(p + 4);
-			uintptr_t val = p + 8;
-			if (len > end - val)
-				return 0;
-			if (in_psci && nameoff < str_end - strings &&
-			    streq_dev(strings + nameoff, str_end, "method"))
-				return strlist_has(val, len, "hvc");
-			p = align4(val + len);
-			break;
-		}
-		case FDT_NOP:
-			break;
-		default:
-			return 0;
+static int visit_pmic_pon(const struct fdt_level *stack, const struct fdt_node_view *v, void *arg)
+{
+	struct pon_ctx *c = (struct pon_ctx *)arg;
+	if (!v->compat_ptr || !v->reg_ptr || v->reg_len < 4)
+		return 0;
+	int is_pon = strlist_has(v->compat_ptr, v->compat_len, "qcom,qpnp-power-on") ||
+		     strlist_has(v->compat_ptr, v->compat_len, "qcom,pm8916-pon") ||
+		     strlist_has(v->compat_ptr, v->compat_len, "qcom,pm8998-pon") ||
+		     strlist_has(v->compat_ptr, v->compat_len, "qcom,pmk8350-pon");
+	if (!is_pon)
+		return 0;
+	uint32_t base = be32(v->reg_ptr);
+	if (!base)
+		return 0;
+	for (int anc = v->depth - 1; anc >= 1; anc--) {
+		if (stack[anc].is_spmi_pmic && stack[anc].pmic_sid <= 15U) {
+			c->out->sid = stack[anc].pmic_sid;
+			c->out->base = base;
+			c->out->has_system_reset = v->has_qcom_sys_reset;
+			c->out->has_store_reason = v->has_qcom_store_reason;
+			c->out->pshold_ctl = v->has_qcom_sys_reset ? (base + 0x5aU) : 0U;
+			c->out->pshold_ctl2 = v->has_qcom_sys_reset ? (base + 0x5bU) : 0U;
+			c->out->spare_reg = v->has_qcom_store_reason ? (base + 0x8fU) : 0U;
+			c->found = 1;
+			return 1;
 		}
 	}
 	return 0;
+}
+
+int fdt_find_pmic_pon(uintptr_t fdt, struct fdt_pmic_pon_info *out)
+{
+	if (!out)
+		return 0;
+	out->sid = 0;
+	out->base = 0;
+	out->spare_reg = 0;
+	out->pshold_ctl = 0;
+	out->pshold_ctl2 = 0;
+	out->has_system_reset = 0;
+	out->has_store_reason = 0;
+	struct pon_ctx ctx = { out, 0 };
+	fdt_walk(fdt, visit_pmic_pon, &ctx);
+	return ctx.found;
+}
+
+struct psci_ctx {
+	struct fdt_psci_info *out;
+	int found;
+};
+
+static int visit_psci(const struct fdt_level *stack, const struct fdt_node_view *v, void *arg)
+{
+	(void)stack;
+	struct psci_ctx *c = (struct psci_ctx *)arg;
+	int match = (v->depth == 2 && (streq_dev(v->name_ptr, v->name_end, "psci") ||
+				       strprefix_dev(v->name_ptr, v->name_end, "psci@")));
+	if (!match && v->compat_ptr) {
+		match = strlist_has(v->compat_ptr, v->compat_len, "arm,psci-1.0") ||
+			strlist_has(v->compat_ptr, v->compat_len, "arm,psci-0.2") ||
+			strlist_has(v->compat_ptr, v->compat_len, "arm,psci");
+	}
+	if (!match)
+		return 0;
+	c->out->found = 1;
+	c->out->use_hvc = (v->method_ptr && strlist_has(v->method_ptr, v->method_len, "hvc")) ? 1 : 0;
+	c->out->sys_reset_id = v->has_sys_reset_id ? v->sys_reset_id : 0U;
+	c->found = 1;
+	return 1;
+}
+
+int fdt_find_psci(uintptr_t fdt, struct fdt_psci_info *out)
+{
+	if (!out)
+		return 0;
+	out->found = 0;
+	out->use_hvc = 0;
+	out->sys_reset_id = 0;
+	struct psci_ctx ctx = { out, 0 };
+	fdt_walk(fdt, visit_psci, &ctx);
+	return ctx.found;
+}
+
+int fdt_psci_is_hvc(uintptr_t fdt)
+{
+	struct fdt_psci_info info;
+	return fdt_find_psci(fdt, &info) ? info.use_hvc : 0;
 }

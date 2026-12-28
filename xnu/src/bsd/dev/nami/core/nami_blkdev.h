@@ -241,18 +241,33 @@ bool     nami_blkdev_bootreason_is_bootloader(const char *fdt_bootargs,
  */
 bool     nami_blkdev_bootargs_slot_successful(const char *fdt_bootargs, bool *known_out);
 
+/* Board-configured A/B boot-slot metadata backend (/chosen/nami-board/ab-backend, SYS-52). */
+enum nami_ab_backend {
+	NAMI_AB_BACKEND_NONE        = 0, /* Disabled / absent (safe default for unknown boards) */
+	NAMI_AB_BACKEND_QCOM_GPT    = 1, /* Qualcomm ABL GPT partition attribute bits (boot_a/boot_b) */
+	NAMI_AB_BACKEND_UNSUPPORTED = 2, /* Declared backend not implemented yet (e.g. aosp_misc) */
+};
+
+enum nami_ab_backend nami_blkdev_parse_ab_backend(const char *name);
+const char          *nami_blkdev_ab_backend_name(enum nami_ab_backend backend);
+
 /* KRN-22 (Step 5): Fail-closed auto-mark eligibility decision. */
 enum nami_slot_auto_decision {
-	NAMI_SLOT_AUTO_ARM                = 0, /* Real flashed slot boot, unmarked: wait for frame + delay */
-	NAMI_SLOT_AUTO_DISABLED           = 1, /* nami.storage.slot_mark == 0 */
-	NAMI_SLOT_AUTO_READONLY           = 2, /* Root read-only or backend has no write_gpt_block */
-	NAMI_SLOT_AUTO_NO_BOOTREASON      = 3, /* Missing FDT /chosen/bootargs or androidboot.bootreason */
-	NAMI_SLOT_AUTO_RAM_BOOT           = 4, /* Bootloader/fastboot RAM boot (bootreason has bootloader/fastboot) */
-	NAMI_SLOT_AUTO_ALREADY_SUCCESSFUL = 5, /* ABL already reported androidboot.slot_successful=yes */
+	NAMI_SLOT_AUTO_ARM                 = 0, /* Real flashed slot boot, unmarked: wait for frame + delay */
+	NAMI_SLOT_AUTO_DISABLED            = 1, /* nami.storage.slot_mark == 0 */
+	NAMI_SLOT_AUTO_READONLY            = 2, /* Root read-only or backend has no write_gpt_block */
+	NAMI_SLOT_AUTO_NO_BOOTREASON       = 3, /* Missing FDT /chosen/bootargs or androidboot.bootreason */
+	NAMI_SLOT_AUTO_RAM_BOOT            = 4, /* Bootloader/fastboot RAM boot (bootreason has bootloader/fastboot) */
+	NAMI_SLOT_AUTO_ALREADY_SUCCESSFUL  = 5, /* ABL already reported androidboot.slot_successful=yes */
+	NAMI_SLOT_AUTO_UNSUPPORTED_BACKEND = 6, /* Board ab_backend != qcom_gpt (none or unsupported) */
 };
 
 enum nami_slot_auto_decision
          nami_blkdev_eval_auto_mark(int slot_mark_enabled, bool writable, bool has_write_gpt,
+             const char *fdt_bootargs, char *reason_out, size_t reason_cap);
+enum nami_slot_auto_decision
+         nami_blkdev_eval_auto_mark_for_backend(enum nami_ab_backend ab_backend,
+             int slot_mark_enabled, bool writable, bool has_write_gpt,
              const char *fdt_bootargs, char *reason_out, size_t reason_cap);
 
 /*

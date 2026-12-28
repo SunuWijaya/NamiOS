@@ -1,9 +1,8 @@
 /*
- * SMMU probe mode (built with -DSHIM_SMMUPROBE): read-only dump of the apps
- * SMMU (MMU-500 at 0x15000000) as ABL leaves it, for the USB stream 0x140:
- * which SMR matches it, its S2CR, and the context bank's translation regime,
- * plus a walk of the bank's stage-1 tables for ABL's USB buffer and for
- * candidate DMA addresses.
+ * SMMU probe mode (built with -DSHIM_SMMUPROBE): read-only dump of the FDT- or
+ * board-configured apps SMMU (MMU-500) as ABL leaves it, for the USB stream
+ * 0x140: which SMR matches it, its S2CR, and the context bank's translation
+ * regime, plus a walk of the bank's stage-1 tables.
  */
 #ifdef SHIM_SMMUPROBE
 #include <stdint.h>
@@ -11,9 +10,8 @@
 #include "smmuprobe.h"
 #include "util.h"
 
-#define AS		0x15000000UL
-#define SMR(n)		(AS + 0x800 + 4UL * (n))
-#define S2CR(n)		(AS + 0xc00 + 4UL * (n))
+#define SMR(base, n)	((base) + 0x800UL + 4UL * (n))
+#define S2CR(base, n)	((base) + 0xc00UL + 4UL * (n))
 
 static uint64_t rd64(uintptr_t a)
 {
@@ -40,22 +38,26 @@ static void walk(uintptr_t cb, uint64_t va)
 	}
 }
 
-void smmuprobe_run(void)
+void smmuprobe_run(uintptr_t smmu_base)
 {
-	uint32_t idr0 = rd32(AS + 0x20), idr1 = rd32(AS + 0x24);
+	if (!smmu_base) {
+		log_printf("smmu: absent in FDT/board config, skipped\n");
+		return;
+	}
+	uint32_t idr0 = rd32(smmu_base + 0x20), idr1 = rd32(smmu_base + 0x24);
 	unsigned nsmr = idr0 & 0xff, ncb = idr1 & 0xff;
 	unsigned pagesz = (idr1 >> 31) ? 0x10000 : 0x1000;
 	unsigned numpage = 1u << (((idr1 >> 28) & 7) + 1);
-	uintptr_t cbbase = AS + (uintptr_t)numpage * pagesz;
-	log_printf("smmu: apps cr0 %x idr0 %x idr1 %x nsmr %u ncb %u cbbase %lx\n", rd32(AS), idr0,
-		   idr1, nsmr, ncb, (uint64_t)cbbase);
+	uintptr_t cbbase = smmu_base + (uintptr_t)numpage * pagesz;
+	log_printf("smmu: apps @%lx cr0 %x idr0 %x idr1 %x nsmr %u ncb %u cbbase %lx\n",
+		   (uint64_t)smmu_base, rd32(smmu_base), idr0, idr1, nsmr, ncb, (uint64_t)cbbase);
 	for (unsigned i = 0; i < nsmr; i++) {
-		uint32_t m = rd32(SMR(i));
+		uint32_t m = rd32(SMR(smmu_base, i));
 		if (!(m >> 31))
 			continue;
 		uint32_t id = m & 0x7fff, mask = (m >> 16) & 0x7fff;
 		int usb = ((0x140 ^ id) & ~mask & 0x7fff) == 0;
-		uint32_t s = rd32(S2CR(i));
+		uint32_t s = rd32(S2CR(smmu_base, i));
 		if (usb || i < 4)
 			log_printf("smmu: smr%u %x (id %x mask %x)%s s2cr %x type %u cb %u\n", i, m, id, mask,
 				   usb ? " <- USB 0x140" : "", s, (s >> 16) & 3, s & 0xff);
@@ -63,7 +65,7 @@ void smmuprobe_run(void)
 			unsigned c = s & 0xff;
 			uintptr_t cb = cbbase + (uintptr_t)c * pagesz;
 			log_printf("smmu: cb%u cbar %x cba2r %x sctlr %x tcr %x tcr2 %x mair0 %x fsr %x far %lx\n",
-				   c, rd32(AS + pagesz + 4 * c), rd32(AS + pagesz + 0x800 + 4 * c), rd32(cb),
+				   c, rd32(smmu_base + pagesz + 4 * c), rd32(smmu_base + pagesz + 0x800 + 4 * c), rd32(cb),
 				   rd32(cb + 0x30), rd32(cb + 0x10), rd32(cb + 0x38), rd32(cb + 0x58),
 				   rd64(cb + 0x60));
 			walk(cb, 0xfd34c000);

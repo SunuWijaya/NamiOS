@@ -4,7 +4,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Connect the phone to your computer over USB, in fastboot mode, and run this in your copy of the repository:
+        Connect the phone to your computer over USB, in fastboot mode, open the installer and choose Help, "Make a report".
+        In a copy of the repository, this does the same:
 
         ```
         ./installer/ios27-installer report --recovery twrp.img

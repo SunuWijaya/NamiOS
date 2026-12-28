@@ -66,6 +66,9 @@ touchid = true
 mesa_type = 2
 backlight_node = true
 
+[storage]
+ab_backend = "qcom_gpt"
+
 [boot]
 fish = "barbet"
 partition_size = 100663296  # 0x06000000 (96 MiB, redbull)

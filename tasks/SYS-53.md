@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-53` (worktree `~/wt27/SYS-53`) |
 | Priority | tier 2 of 4 |
@@ -57,3 +57,6 @@ Introduce a small, vendor-neutral **`core/nami_profile.{h,c}`** registry in the 
 - Any change breaks `NAMI_KPI_ABI_VERSION = 1u`.
 
 ## Result log
+- 2026-12-28 12:45 SYS-53/antigravity [r27-sys50-1 (54D457B2)]: Implemented generic core/nami_profile registry (NAMI_KPI_ABI_VERSION=1, early STARTUP rank band, nami.board.profiles sysctl), extracted QcomSM7250Profile/QcomSM7150Profile/QcomSM8150Profile (gpu.a6xx + pmic.qcom), wired QcomAdrenoA6xx/QcomSoC/NamiPMICQcom consumers, added host C unit + standalone !in_tree SDK kext tests + docs. Read learnings: build L15-L25, gpu L2-L4, kernel L29-L31, tooling L93-L95. Next: build NAMI_NO_DRIVERS=1 and full-driver XNU kernels + redfin kexts, run full audits, RAM-boot Pixel 5.
+- 2026-12-28 12:58 SYS-53/antigravity [r27-sys53-1 (6275E9F1)]: SYS-53 complete on task/SYS-53 (b835c158), ready for review and merge into main. Host-only: core/nami_profile unit tests, standalone !in_tree SDK kext (NamiSampleProfile.kext, -DNAMI_KPI_ABI_V1_COMPAT=0, zero QcomSoC dep), sibling !in_tree QcomSM7150Profile/QcomSM8150Profile, full tools/tests/ (109 tests), layer-audit (full + --kexts), check-nami-abi (--kexts), build-device-kexts --all-devices --check-sync, xnu-diff-audit, QEMU positive+negative smoke all pass. Verified (userland): Pixel 5 RAM-boot r27-sys53-1 (NAMI_NO_DRIVERS=1 + 18 kexts, left running; undo: reboot into flashed r27-krn22-2) loaded QcomSM7250Profile before InitIOKit, nami.board.profiles shows gpu.a6xx + pmic.qcom, SpringBoard/90 Hz Metal (hm)/battery/charging/RTC/keys/torch/USB/Wi-Fi all working, 0 panics, 0 CRASH, pa27 merge-check SYS-53 ok.
+- 2026-12-28 12:59 coordinator/antigravity [r27-sys53-1 (6275E9F1)]: merged: task/SYS-53 (b835c158) verified (userland) on Pixel 5 r27-sys53-1 (NAMI_NO_DRIVERS=1 + 18/18 kexts incl. 3 KiB QcomSM7250Profile, gpu.a6xx + pmic.qcom profiles active, SpringBoard/90Hz Metal/battery/RTC/USB/Wi-Fi up, 0 panics) + standalone !in_tree SDK NamiSampleProfile + QcomSM7150/SM8150 profiles + negative no-profile QEMU test + all audits [no new learnings: SYS-53 already recorded standalone !in_tree kext SDK learning 02921d07]

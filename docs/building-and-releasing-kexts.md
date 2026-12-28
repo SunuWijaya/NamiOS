@@ -1,8 +1,9 @@
 # Building, creating and releasing kexts
 
-NamiOS splits its kernel in two: a generic base kernel that knows no hardware, and **17 drop-in `.kext` bundles** that hold
-the drivers. A kext is compiled on its own, then linked onto the base kernel when the boot image is packed, so adding or
-fixing a driver does not need a new kernel build.
+NamiOS splits its kernel in two: a generic base kernel that knows no hardware, and **drop-in `.kext` bundles** (18 on Pixel 5:
+2 base, 1 pure-data SoC profile, 7 Qualcomm logic blocks, 8 board peripherals) that hold the drivers and chip data. A kext is compiled
+on its own, then linked onto the base kernel when the boot image is packed, so adding or fixing a driver or chip table does not need a
+new kernel build.
 
 | You want to | Read |
 |---|---|
@@ -81,6 +82,7 @@ Headers are in `xnu/src/bsd/dev/nami/core/`. Unless noted, the examples are next
 | Battery and charging | `nami_battery.h` | `periph/nami_charger.c` |
 | NFC, fingerprint, motion sensors | `nami_nfc.h`, `nami_touchid.h`, `nami_sensors.h` | `periph/nami_periph_nfc.c`, `periph/nami_fpc.c`, `qcom/nami_qcom_sensors.c` |
 | Reading a vendor's device tree | `nami_fdt.h` | `qcom/nami_qcom_fdt.c` |
+| Hardware data-profile registry | `nami_profile.h` | `qcom/nami_qcom_sm7250_profile.c`, `kexts/data/qcom/QcomSM7150Profile` |
 
 A driver for a chip on a bus talks to `nami_bus.h`, not to a Qualcomm function. It then works on any SoC whose kext provides
 that bus. The panel, touch, amplifier, haptics, NFC and microphone-DSP kexts already do this and depend on no other kext.
@@ -151,6 +153,51 @@ NAMI_STARTUP_ENTRY(20, "mypanel", mypanel_init);
   one folder.
 
 [`tools/tests/sample_kext/nami_sample_kext.c`](../tools/tests/sample_kext/nami_sample_kext.c) shows every kind of entry point.
+
+### 3.1.1 Pure-data profile kexts (`core/nami_profile`)
+
+Keep **board config** (`devices/<codename>/device.toml`: physical addresses, IRQs, stream IDs), **data-profile kexts**
+(`kexts/data/<vendor>/`: SoC-generation and IC-family register/sequence tables), and **logic driver kexts** (`kexts/soc/`,
+`kexts/periph/`: state machines and IOKit services) separate.
+
+A data-profile kext needs **zero** vendor kext dependencies (`depends = []`), compiles cleanly against the standalone
+`nami-kext-sdk` with `-DNAMI_KPI_ABI_V1_COMPAT=0`, and registers via `NAMI_PROFILE_INIT_ENTRY` so it always runs at
+`STARTUP(EARLY_BOOT, STARTUP_RANK_SECOND)` before `InitIOKit()` or any driver probe:
+
+```c
+#include "nami_abi.h"
+#include "nami_kext.h"
+#include "nami_profile.h"
+
+NAMI_KEXT_META("NamiMySensorProfile", "1.0.0");
+
+static const struct my_sensor_profile g_sensor_tbl = { /* ... */ };
+
+static const struct nami_profile_desc g_sensor_desc = {
+	NAMI_OPS_INIT(NAMI_PROFILE_DESC_ABI_VERSION, struct nami_profile_desc),
+	.domain           = "cam.sensor",
+	.key              = "vendor,sensor-x1",   /* exact, "prefix*", or "*" */
+	.owner            = "NamiMySensorProfile",
+	.priority         = NAMI_PROFILE_PRIO_BOARD, /* overrides NAMI_PROFILE_PRIO_SOC */
+	.flags            = NAMI_PROFILE_FLAG_NONE,
+	.data_abi_version = 1u,
+	.reserved         = 0u,
+	.data             = &g_sensor_tbl,
+	.data_size        = sizeof(g_sensor_tbl),
+};
+
+static void my_sensor_profile_init(void) {
+	(void)nami_profile_register(&g_sensor_desc);
+}
+NAMI_PROFILE_INIT_ENTRY("my-sensor-profile", my_sensor_profile_init);
+```
+
+Logic drivers look up their profile with `nami_profile_find(domain, key, expected_abi, sizeof(struct ...))` (exact match beats
+longest prefix wildcard beats `"*"`, higher priority wins) and log one clear line + refuse start cleanly if `NULL`. On a
+running phone, `sysctl nami.board.profiles` lists every registered `domain/key@vABI:owner`. Complete standalone example:
+[`tools/tests/sample_kext/nami_sample_profile_kext.c`](../tools/tests/sample_kext/nami_sample_profile_kext.c). Future
+`QcomCameraVenus` sensor/CSIPHY/VCM tables, DSI panel init sequences, and Exynos/Tensor/MediaTek GPU/PMIC tables follow the
+exact same pattern without changing `core/`.
 
 ### 3.2 Compile and check it
 
@@ -261,8 +308,9 @@ On the maintainer's machine the same steps are `pa27 kexts --only NAME`, `MKIMAG
 ./installer/ios27-installer build --inputs ~/namios-inputs --kexts ./namios-kexts-redfin-v27.3.tar.gz --output ~/namios-out
 ```
 
-`--kext FILE` adds a single kext and can be repeated. In the Web UI (`./installer/ios27-installer ui`), drop the files on the
-page. For a new phone, `build --bringup --kexts DIR` makes a boot image without any Apple or vendor file.
+`--kext FILE` adds a single kext and can be repeated. In the installer's window, add the files on its page.
+To change the kexts of a boot image you already have, use the window's **Kexts** page: it links the kexts you choose to the kernel in that
+image and saves a new one, which it can start from RAM or write to the phone. For a new phone, `build --bringup --kexts DIR` makes a boot image without any Apple or vendor file.
 
 **By hand:**
 
@@ -312,12 +360,17 @@ stops and names the command that makes it. The SDK takes XNU's headers from your
 - [ ] Say how each part was tested: `host-only`, `verified (driver)`, `verified (userland)` or `human-verified`, and on which phone.
 - [ ] Keep addresses in `devices/<codename>/device.toml`, not in the code.
 - [ ] Pass the checks in [3.4](#34-before-you-send-it).
+- [ ] To show it on the project website, add an entry: [kexts/community/README.md](../kexts/community/README.md).
 - [ ] Send reusable drivers upstream, so that other phones get them too: [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-**When the kext ABI moves to version 2,** no driver needs an edit: remove the `NAMI_KPI_ABI_V1_COMPAT` blocks (`core/nami_kpi.{h,c}`,
-`osfmk/arm64/nami_gic_spi.h`, `osfmk/platform/nami/nami_gic_spi.c`, `iokit/Kernel/arm/nami/NamiVideoMMU.cpp`) and everything
-below `DEPRECATED v1 compat` in `tools/nami-core.exports`; set the version to `2u` in `core/nami_kpi.h` and to `2` in every
-`kext.toml` and `kexts.toml`; rebuild the kernel and all kexts.
+### Planned 1-step `NAMI_KPI_ABI_VERSION = 2` cutover checklist
+
+`NAMI_KPI_ABI_VERSION` intentionally remains `1u` while v1 kext compatibility is preserved. Every in-tree driver already compiles cleanly with `-DNAMI_KPI_ABI_V1_COMPAT=0` and imports `0` deprecated v1 symbols (enforced on every push/PR by [`tools/tests/test_sys52_sdk_v2_guard.py`](../tools/tests/test_sys52_sdk_v2_guard.py)). When the maintainer chooses to execute the intentional breaking v2 cutover, complete these steps in a single commit (zero driver source edits required):
+
+- [ ] Remove the `#if NAMI_KPI_ABI_V1_COMPAT` blocks in `xnu/src/bsd/dev/nami/core/nami_kpi.{h,c}`, `xnu/src/osfmk/arm64/nami_gic_spi.h`, `xnu/src/osfmk/platform/nami/nami_gic_spi.c`, and `xnu/src/iokit/Kernel/arm/nami/NamiVideoMMU.cpp`.
+- [ ] Delete everything below `# --- DEPRECATED v1 compat` in [`tools/nami-core.exports`](../tools/nami-core.exports).
+- [ ] Bump `#define NAMI_KPI_ABI_VERSION 2u` in [`xnu/src/bsd/dev/nami/core/nami_kpi.h`](../xnu/src/bsd/dev/nami/core/nami_kpi.h) and `kpi_abi_version = 2` in every `kexts/**/kext.toml` and `devices/*/kexts.toml` (plus update the expected ABI version in `tools/tests/test_nami_kext.py` and `tools/tests/test_sys52_sdk_v2_guard.py`).
+- [ ] Rebuild the `NAMI_NO_DRIVERS=1` base kernel, full-driver kernel, and all device `.kext` bundles (`pa27 kexts --device redfin`), then verify `check-nami-abi.py --check`, `layer-audit.py --check`, `test_nami_kext.py`, `test_sys52_sdk_v2_guard.py`, and a Pixel 5 RAM-boot before tagging a release with `tools/mk-release.py`.
 
 ---
 

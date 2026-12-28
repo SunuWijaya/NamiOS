@@ -8,9 +8,10 @@ Compiles and runs real C/C++ code extracted/included from:
      non-overlapping SRAM regions, canary non-overlap, MMIO/channel/event bounds,
      and fail-closed lookup for unknown hardware versions).
   2. metal/include/hakios-metal/a6xx_{compute,render_helpers}.hpp +
-     xnu/src/bsd/dev/nami/qcom/nami_a6xx_catalog.h — chipFor(), rbCcuCntlSysmem(),
+     SYS-53 data-profile kexts (QcomSM7250Profile, QcomSM7150Profile,
+     QcomSM8150Profile via core/nami_profile.c) — chipFor(), rbCcuCntlSysmem(),
      gmemCcuColorOffset(), rbCcuCntlGmem(), and cross-consistency with kernel
-     a6xx_catalog_find() (gmem_size, rb_ccu_cntl) for A618, A620, and A640.
+     gpu.a6xx data profiles (gmem_size, rb_ccu_cntl) for A618, A620, and A640.
   3. devices/{sunfish,flame,redfin}/device.toml gpu_chip_id resolution against
      both catalogs.
 """
@@ -25,10 +26,14 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent.parent
+CORE_DIR = REPO / "xnu/src/bsd/dev/nami/core"
 QCOM_DIR = REPO / "xnu/src/bsd/dev/nami/qcom"
 METAL_INC = REPO / "metal/include"
 NAMI_IPA_C = QCOM_DIR / "nami_ipa.c"
 NAMI_IPA_H = QCOM_DIR / "nami_ipa.h"
+SM7250_PROFILE_C = QCOM_DIR / "nami_qcom_sm7250_profile.c"
+SM7150_PROFILE_C = REPO / "kexts/data/qcom/QcomSM7150Profile/src/nami_qcom_sm7150_profile.c"
+SM8150_PROFILE_C = REPO / "kexts/data/qcom/QcomSM8150Profile/src/nami_qcom_sm8150_profile.c"
 
 
 def extract_ipa_catalog_c(src: str) -> str:
@@ -239,10 +244,22 @@ METAL_CROSSCHECK_CPP = r"""
 #include <cstdio>
 
 #include "hakios-metal/a6xx.hpp"
-#include "nami_a6xx_catalog.h"
+#include "nami_profile.h"
+#include "nami_a6xx_profile.h"
+
+extern "C" {
+void nami_qcom_sm7250_profile_init(void);
+void nami_qcom_sm7150_profile_init(void);
+void nami_qcom_sm8150_profile_init(void);
+}
 
 int main() {
     using namespace hakios::metal::a6xx;
+
+    nami_profile_reset_for_test();
+    nami_qcom_sm7250_profile_init();
+    nami_qcom_sm7150_profile_init();
+    nami_qcom_sm8150_profile_init();
 
     /* Chip lookup */
     assert(chipFor(0x06010800u) == &kChipA618);
@@ -267,10 +284,14 @@ int main() {
     assert(gmemCcuColorOffset(kChipA635) == 0x78000u && rbCcuCntlGmem(kChipA635) == 0x3c400000u);
     assert(gmemCcuColorOffset(kChipA640) == 0xf8000u && rbCcuCntlGmem(kChipA640) == 0x7c400000u);
 
-    /* Cross-check kernel nami_a6xx_catalog.h <-> NamiMetal ChipInfo for A618, A620, A640 */
+    /* Cross-check kernel gpu.a6xx data profiles <-> NamiMetal ChipInfo for A618, A620, A640 */
     const uint32_t ids[] = { 0x06010800u, 0x06020000u, 0x06040001u };
     for (uint32_t id : ids) {
-        const struct a6xx_chip_desc *kd = a6xx_catalog_find(id);
+        char key[16];
+        std::snprintf(key, sizeof(key), "0x%08x", id);
+        const struct nami_a6xx_profile *kd = static_cast<const struct nami_a6xx_profile *>(
+            nami_profile_find(NAMI_A6XX_PROFILE_DOMAIN, key,
+                NAMI_A6XX_PROFILE_ABI_VERSION, sizeof(struct nami_a6xx_profile)));
         const ChipInfo *md = chipFor(id);
         assert(kd != nullptr && md != nullptr);
         assert(kd->gmem_size == md->gmemBytes);
@@ -300,12 +321,23 @@ class Sys32CatalogTests(unittest.TestCase):
             self.assertIn("IPA catalog OK", res.stdout)
 
     def test_metal_and_kernel_a6xx_crosscheck(self) -> None:
+        cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
         cxx = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
+        self.assertIsNotNone(cc, "C compiler required")
         self.assertIsNotNone(cxx, "C++ compiler required")
         with tempfile.TemporaryDirectory() as td:
-            cpp_path = Path(td) / "metal_check.cpp"
-            bin_path = Path(td) / "metal_check"
+            tmp = Path(td)
+            cpp_path = tmp / "metal_check.cpp"
+            bin_path = tmp / "metal_check"
             cpp_path.write_text(METAL_CROSSCHECK_CPP)
+            c_objs: list[str] = []
+            for idx, src in enumerate((CORE_DIR / "nami_profile.c", SM7250_PROFILE_C, SM7150_PROFILE_C, SM8150_PROFILE_C)):
+                obj = tmp / f"p{idx}.o"
+                subprocess.run(
+                    [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{CORE_DIR}", f"-I{QCOM_DIR}", "-c", str(src), "-o", str(obj)],
+                    check=True,
+                )
+                c_objs.append(str(obj))
             subprocess.run(
                 [
                     cxx,
@@ -314,8 +346,10 @@ class Sys32CatalogTests(unittest.TestCase):
                     "-Wextra",
                     "-Werror",
                     f"-I{METAL_INC}",
+                    f"-I{CORE_DIR}",
                     f"-I{QCOM_DIR}",
                     str(cpp_path),
+                    *c_objs,
                     "-o",
                     str(bin_path),
                 ],

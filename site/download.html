@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Download · NamiOS</title>
+<meta name="description" content="Pick your phone and get the NamiOS installer for Windows, macOS or Linux, with the newest kernel and kexts.">
+<meta property="og:title" content="Download · NamiOS">
+<meta property="og:description" content="Pick your phone and get the NamiOS installer for Windows, macOS or Linux, with the newest kernel and kexts.">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
+<link rel="icon" href="fish.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="nav"><a class="brand" href="index.html"><img src="fish.svg" alt="" width="92" height="28">NamiOS</a>
+<nav aria-label="Main"><a href="index.html">About</a><a href="download.html" aria-current="page">Download</a><a href="kexts.html">Kexts</a><a href="https://github.com/DenialOfGravity/NamiOS">GitHub</a></nav></header>
+
+<main>
+<section class="band pick">
+  <h1>Which phone do you have?</h1>
+  <div id="phones" class="phones-list" role="group" aria-label="Phone"></div>
+  <noscript><p>This page needs JavaScript to show the phones. All files are also on <a href="https://github.com/DenialOfGravity/NamiOS/releases">GitHub</a>.</p></noscript>
+</section>
+<div id="phone" aria-live="polite"></div>
+</main>
+
+<footer><p>Original code is MIT. The kernel stays under Apple's APSL 2.0, and other parts keep their own licences: <a href="https://github.com/DenialOfGravity/NamiOS/blob/main/CREDITS.md">credits</a>.</p>
+<p>Not affiliated with Apple, Google or Qualcomm. iOS, iPhone and Touch ID are trademarks of Apple Inc. Pixel is a trademark of Google LLC.</p><p class="built"></p></footer>
+<script type="application/json" id="data">__SITE_DATA__</script>
+<script src="app.js"></script>
+</body>
+</html>

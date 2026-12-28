@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from . import default_data_dir
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _DEVICES_DIR = _REPO_ROOT / "devices"
@@ -244,6 +247,9 @@ class InputSlotSpec:
     enables: str
 
 
+_IPHONES = {"iPhone12,3": "iPhone 11 Pro", "iPhone14,6": "iPhone SE (3rd generation)"}
+
+
 def build_input_slots(device: DeviceProfile | None = None, *, bringup: bool = False) -> tuple[InputSlotSpec, ...]:
     """Return input slot specifications tailored to `device` (and optional `bringup` mode).
 
@@ -252,167 +258,98 @@ def build_input_slots(device: DeviceProfile | None = None, *, bringup: bool = Fa
     """
     d = device or ACTIVE_DEVICE
     code = d.codename
-    model = d.model
-    soc = d.soc_marketing or d.soc.upper()
+    main, touch = (_IPHONES.get(p, p) for p in (d.ios_product_main, d.ios_product_touchid))
     hint = f" ({d.factory_hint})" if d.factory_hint else ""
-    fw_formats = (
-        f"{code}-*-factory-*.zip ({model} factory image)",
-        f"image-{code}-*.zip + radio-{code}-*.img",
-        f"vendor.img + radio-{code}-*.img",
-        f"Pre-pulled fw-{code}/ + hexagon/ folder (or live ADB/TWRP pull)",
-    )
     return (
         InputSlotSpec(
+            id="oss_bundle",
+            title="NamiOS release",
+            required=True,
+            category="oss",
+            summary="The kernel, boot shim, Metal driver and phone tools, all open source.",
+            where_to_get="The installer downloads the newest release for you. Building from source also works: it finds your builds.",
+            accepted_formats=("namios-oss-*.tar.gz from the project's releases", "a NamiOS checkout with its builds"),
+            enables="Everything NamiOS adds",
+        ),
+        InputSlotSpec(
             id="ipsw_main",
-            title=f"iOS {d.ios_version} IPSW ({d.ios_product_main} / {d.ios_device_class_main.upper()}, build {d.ios_build})",
+            title=f"iOS {d.ios_version} for the {main} (IPSW)",
             required=not bringup,
             category="apple",
-            summary=(
-                f"Apple's official iOS {d.ios_version} ({d.ios_build}) restore image for {d.ios_product_main} "
-                f"({d.ios_device_class_main.upper()}). Provides the OS rootfs, SystemOS & AppOS Cryptexes, "
-                "and Apple DeviceTree."
-            ),
-            where_to_get=(
-                f"Download the official {d.ios_product_main} iOS {d.ios_version} ({d.ios_build}) Restore IPSW "
-                "from Apple (e.g. via ipsw.me). You may drop the .ipsw file directly or a folder containing "
-                "the 3 decrypted DMGs + d421ap.adt."
-            ),
+            summary=f"Apple's own system file for iOS {d.ios_version} ({d.ios_build}), about 11 GB.",
+            where_to_get=f"https://ipsw.me/download/{d.ios_product_main}/{d.ios_build}/",
             accepted_formats=(
-                f"{d.ios_product_main}_*_{d.ios_version}_{d.ios_build}_Restore.ipsw",
-                "Folder with 141-81209-101.dmg, 141-81129-109.dmg, 141-82350-110.dmg + d421ap.adt",
+                f"{d.ios_product_main}*_{d.ios_version}_{d.ios_build}_Restore.ipsw",
+                "a folder with its decrypted disk images and device tree",
             ),
-            enables="Core iOS operating system, frameworks, apps, and Apple DeviceTree",
+            enables="iOS itself",
         ),
         InputSlotSpec(
             id="pixel_factory",
-            title=f"{model} ({code}) Stock Firmware",
+            title=f"{d.model} ({code}) factory image",
             required=not bringup,
             category="google_qualcomm",
-            summary=(
-                f"Qualcomm/OEM hardware firmware for {soc} ({d.gpu}): GPU microcode, "
-                "Hexagon ADSP, speaker/audio firmware, Wi-Fi/BT, Modem/IPA, Venus video, Camera, and TA blobs."
-            ),
-            where_to_get=(
-                f"Download the official {model} ({code}) stock factory image{hint} and drop it here, "
-                f"run 'ios27-installer --device {code} pull-device' over ADB/TWRP, "
-                f"or drop an extracted vendor.img + radio.img / fw-{code} folder."
-            ),
-            accepted_formats=fw_formats,
-            enables="GPU acceleration, Wi-Fi, Bluetooth, Audio, Cellular/VoLTE, Video, Sensors",
-        ),
-        InputSlotSpec(
-            id="oss_bundle",
-            title="NamiOS Open-Source Build Pack",
-            required=True,
-            category="oss",
-            summary=(
-                "Compiled open-source NamiOS components (ZERO proprietary files): "
-                "generic NamiOS XNU kernel, boot shim, NamiMetal (Mesa 25.0.7), RedwoodAudio HAL, "
-                "NamiHaptics, NamiFPS, iOS 27 shims, SSH/shell tools, and pacstrip."
-            ),
-            where_to_get=(
-                "Auto-detected if you have a local NamiOS build checkout, OR drop a "
-                "namios-oss-*.tar.gz release pack (maintainers build it with "
-                "'ios27-installer pack-oss')."
-            ),
+            summary=f"The phone's stock firmware for its chips{hint}.",
+            where_to_get=f"https://developers.google.com/android/images#{code}",
             accepted_formats=(
-                "namios-oss-*.tar.gz / .tar.xz / .zip (prebuilt open-source release pack)",
-                "Auto-detected from local NamiOS repo + ~/ios27-redfin-data/builds",
+                f"{code}-*-factory-*.zip",
+                f"image-{code}-*.zip or vendor.img, with radio-{code}-*.img",
+                "a folder made by 'Copy from the phone'",
             ),
-            enables="XNU kernel, bootloader shim, Adreno Metal driver, audio/haptics/FPS/UI shims",
+            enables="Graphics, Wi-Fi, Bluetooth, sound, cellular, video and sensors",
         ),
         InputSlotSpec(
             id="pixel_device_unique",
-            title=f"Your {model} Per-Device Calibration & Modem EFS (Recommended)",
+            title="Your phone's own data",
             required=False,
             category="device_unique",
-            summary=(
-                f"Hardware-unique files from your own {model}: modem EFS partitions "
-                "(modemst1, modemst2, fsg, fsc — hold your IMEI & radio NV) and /persist "
-                "factory sensor/speaker calibration + /sys/devices/soc0."
-            ),
-            where_to_get=(
-                "Cannot be downloaded because these files are unique to your physical phone. "
-                f"Boot your {model} into TWRP, connect USB, and run 'ios27-installer --device {code} pull-device' "
-                "(read-only) — or drop a previously pulled device-backup.tar.gz / folder."
-            ),
-            accepted_formats=(
-                "Live read-only TWRP pull via USB ('pull-device')",
-                "device-backup/ folder or .tar.gz containing rmtfs/*.img + persist/ + soc0/",
-            ),
-            enables="Cellular SIM/calls/VoLTE/mobile data, factory-calibrated ALS/gyro/accel sensors, TrustZone persist",
+            summary="Modem data and sensor calibration that exist only on your phone. They stay on this computer and on the phone.",
+            where_to_get="Start TWRP on the phone, connect it and choose 'Copy from the phone'. That only reads.",
+            accepted_formats=("the folder that the copy made, or a .tar.gz of it",),
+            enables="Calls, mobile data and calibrated sensors",
         ),
         InputSlotSpec(
             id="ipsw_touchid",
-            title=f"iOS {d.ios_version} Touch ID IPSW ({d.ios_product_touchid}, build {d.ios_build})",
+            title=f"iOS {d.ios_version} for the {touch} (IPSW)",
             required=False,
             category="apple",
-            summary=(
-                f"Optional second iOS {d.ios_version} ({d.ios_build}) IPSW for a Touch ID iPhone ({d.ios_product_touchid}). "
-                "Only 1 library (libBKDM1.dylib, relinked via dsc-relink.py) and the biometrickitd.mesa "
-                "launchd job are extracted so a hardware fingerprint sensor works as Touch ID."
-            ),
-            where_to_get=(
-                f"Download {d.ios_product_touchid}_{d.ios_version}_{d.ios_build}_Restore.ipsw from Apple, "
-                "OR drop pre-relinked libBKDM1.dylib + com.apple.biometrickitd.mesa.plist."
-            ),
+            summary="A second system file, from an iPhone with a Touch ID button. The installer takes two files out of it.",
+            where_to_get=f"https://ipsw.me/download/{d.ios_product_touchid}/{d.ios_build}/",
             accepted_formats=(
                 f"{d.ios_product_touchid}_{d.ios_version}_{d.ios_build}_Restore.ipsw",
-                "Folder containing pre-relinked libBKDM1.dylib + mesa launchd plist",
+                "libBKDM1.dylib and com.apple.biometrickitd.mesa.plist from an earlier build",
             ),
-            enables="Fingerprint sensor as Apple Touch ID (enrolment, unlock, Rest Finger to Open)",
-        ),
-        InputSlotSpec(
-            id="ssh_pubkey",
-            title="SSH Public Key (Optional)",
-            required=False,
-            category="optional",
-            summary=(
-                "Installed into /private/var/root/.ssh/authorized_keys and mobile's "
-                "authorized_keys so you can SSH over USB Ethernet (192.168.7.2) with Dropbear."
-            ),
-            where_to_get=(
-                "Drop your ~/.ssh/id_ed25519.pub (or id_rsa.pub) file, paste your public key "
-                "in the UI, or let the installer auto-detect ~/.ssh/*.pub."
-            ),
-            accepted_formats=("*.pub (OpenSSH public key)",),
-            enables="Passwordless root/mobile SSH access over USB Ethernet (192.168.7.2)",
+            enables="Touch ID with the phone's fingerprint sensor",
         ),
         InputSlotSpec(
             id="twrp_img",
-            title=f"TWRP Recovery Image for {model} ({code}) (Optional)",
+            title=f"TWRP for {code}",
             required=False,
             category="optional",
-            summary=(
-                f"Official TWRP image for {model} ({code}). Used only if you want the installer "
-                "to automatically RAM-boot TWRP over Fastboot for pulling device files, reading logs, "
-                "or direct flashing."
-            ),
-            where_to_get=f"Download twrp-*-{code}.img from https://twrp.me/.",
+            summary="A recovery system. The installer starts it from memory to copy files, read logs and install.",
+            where_to_get="https://twrp.me/Devices/",
             accepted_formats=(f"twrp-*-{code}.img",),
-            enables="One-click RAM boot into TWRP for firmware pull, boot reports, and direct USB flashing",
+            enables="Copying from the phone and installing over USB",
         ),
         InputSlotSpec(
             id="kexts",
-            title="Drop-In NamiOS Driver Kexts (Optional)",
+            title="Extra kexts",
             required=False,
             category="optional",
-            summary=(
-                "Standalone precompiled ARM64 NamiOS `.kext` driver modules (`NAMI_KEXT_META`). "
-                "Validated against the base kernel's KPI ABI before building and prelinked into "
-                "the boot payload via `tools/mkpayload.py --kext` without compiling XNU."
-            ),
-            where_to_get=(
-                f"Build device kexts with `python3 tools/build-device-kexts.py --device {code} --out OUT` "
-                f"or drop a `namios-kexts-{code}-*.tar.gz` / `.zip` pack or folder here "
-                "(or pass `--kexts DIR_OR_TARBALL` on the CLI)."
-            ),
-            accepted_formats=(
-                f"namios-kexts-{code}-*.tar.gz / .zip (release kext pack archive)",
-                "*.kext (relocatable ARM64 Mach-O with NAMI_KEXT_META)",
-                "Folder containing *.kext files",
-            ),
-            enables="Drop-in hardware drivers on top of a generic NamiOS base kernel without recompiling XNU",
+            summary="Drivers to use instead of, or next to, those in the release.",
+            where_to_get="A release's kext pack, a community kext, or your own (docs/building-and-releasing-kexts.md).",
+            accepted_formats=(f"namios-kexts-{code}-*.tar.gz or .zip", "*.kext, or a folder of them"),
+            enables="Other drivers from the start",
+        ),
+        InputSlotSpec(
+            id="ssh_pubkey",
+            title="SSH public key",
+            required=False,
+            category="optional",
+            summary="For a root shell on the phone over USB (192.168.7.2).",
+            where_to_get="Your .pub file. One in your .ssh folder is found by itself.",
+            accepted_formats=("*.pub",),
+            enables="SSH access",
         ),
     )
 
@@ -566,79 +503,30 @@ class ToolCheck:
 
 
 def find_executable(names: tuple[str, ...]) -> str | None:
-    extra_dirs = [
-        str(Path.home() / "bin"),
-        "/usr/sbin",
-        "/sbin",
-        "/usr/local/bin",
-        str(Path.home() / "redfin27-build" / "toolchain" / "bin"),
-        str(Path.home() / "redfin-build" / "toolchain" / "bin"),
-    ]
-    path_env = os.environ.get("PATH", "")
-    search_path = os.pathsep.join([path_env, *extra_dirs])
+    """A program on this computer: in the installer's own platform-tools folder, on PATH, or where Google's tools usually are."""
+    home = Path.home()
+    exe = ".exe" if sys.platform == "win32" else ""
+    own = default_data_dir() / "platform-tools"
     for name in names:
-        hit = shutil.which(name, path=search_path)
-        if hit:
+        if (own / f"{name}{exe}").is_file():
+            return str(own / f"{name}{exe}")
+    extra_dirs = [
+        home / "bin", "/usr/sbin", "/sbin", "/usr/local/bin", "/opt/homebrew/bin",
+        home / "Library" / "Android" / "sdk" / "platform-tools",
+        home / "Android" / "Sdk" / "platform-tools",
+        home / "AppData" / "Local" / "Android" / "Sdk" / "platform-tools",
+    ]
+    search_path = os.pathsep.join([os.environ.get("PATH", ""), *map(str, extra_dirs)])
+    for name in names:
+        if hit := shutil.which(name, path=search_path):
             return hit
     return None
 
 
 def check_host_tools() -> list[ToolCheck]:
-    """Probe host binaries required for rootless extraction, building, and flashing."""
-    specs = [
-        (
-            "apfs-fuse",
-            ("apfs-fuse",),
-            "Mounting decrypted Apple APFS DMGs (rootless)",
-            "Install apfs-fuse (https://github.com/sgan81/apfs-fuse) and ensure fusermount3 is installed",
-        ),
-        (
-            "ipsw",
-            ("ipsw",),
-            "Decrypting Apple .dmg.aea files and extracting DeviceTree.im4p",
-            "Install blacktop/ipsw (https://github.com/blacktop/ipsw/releases)",
-        ),
-        (
-            "rsync",
-            ("rsync",),
-            "Staging iOS 27.3 rootfs and Cryptex trees",
-            "sudo apt install rsync",
-        ),
-        (
-            "debugfs",
-            ("debugfs",),
-            "Rootless extraction of Google Pixel 5 vendor.img (ext4)",
-            "sudo apt install e2fsprogs",
-        ),
-        (
-            "mcopy",
-            ("mcopy",),
-            "Rootless extraction of Pixel 5 radio.img (FAT modem partition)",
-            "sudo apt install mtools",
-        ),
-        (
-            "gcc",
-            ("gcc", "clang"),
-            "Compiling tools/pacstrip if not already in the open-source pack",
-            "sudo apt install gcc libssl-dev",
-        ),
-        (
-            "ldid",
-            ("ldid",),
-            "Ad-hoc codesigning relinked libBKDM1.dylib (only needed for Touch ID IPSW)",
-            "Install ProcursusTeam/ldid (or run tools/agent/localbuild/setup.sh ldid)",
-        ),
-        (
-            "adb",
-            ("adb", "adb.exe"),
-            "Pulling firmware/calibration from Pixel 5 & TWRP direct flashing",
-            "sudo apt install adb (or Android Platform Tools)",
-        ),
-        (
-            "fastboot",
-            ("fastboot", "fastboot.exe"),
-            "Booting TWRP, RAM-boot testing, and flashing boot.img",
-            "sudo apt install fastboot (or Android Platform Tools)",
-        ),
+    """The programs the installer does not bring along: only what talks to the phone."""
+    hint = "Get Android platform-tools in the installer, or from " + "https://developer.android.com/studio/releases/platform-tools"
+    return [
+        ToolCheck("adb", find_executable(("adb", "adb.exe")), "Reading files from the phone, and installing from TWRP", hint),
+        ToolCheck("fastboot", find_executable(("fastboot", "fastboot.exe")), "Starting an image from memory, and installing", hint),
     ]
-    return [ToolCheck(name=n, path=find_executable(bins), required_for=req, install_hint=hint) for n, bins, req, hint in specs]

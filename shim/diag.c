@@ -4,6 +4,7 @@
  * hardware watchdog: the counter stops) from one ABL causes itself (the
  * counter keeps going). Resets into fastboot after DIAG_SECS.
  */
+#ifdef SHIM_DIAG
 #include <stdint.h>
 #include "console.h"
 #include "diag.h"
@@ -58,3 +59,4 @@ void diag_run(int spmi_ok, uintptr_t wdt_base)
 			;
 	}
 }
+#endif /* SHIM_DIAG */

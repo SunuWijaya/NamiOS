@@ -31,7 +31,6 @@ if str(REPO_ROOT) not in sys.path:
 
 from installer import InstallerError  # noqa: E402
 from installer.builder import (  # noqa: E402
-    _record_fixed_tree_manifest,
     _seed_ios27_var_and_prefs,
     build_boot_image,
 )
@@ -56,6 +55,7 @@ from installer.oss_pack import (  # noqa: E402
     resolve_oss_bundle,
     sha256_file,
 )
+from installer.rootfs import Rootfs, mkapfs  # noqa: E402
 from installer.scanner import scan_inputs  # noqa: E402
 from installer.server import DEFAULT_PORT, create_server  # noqa: E402
 from installer.sparse import (  # noqa: E402
@@ -527,6 +527,17 @@ def test_probe_asks_the_windows_tools_when_the_linux_ones_see_nothing(monkeypatc
     assert asked[:2] == ["/mock/adb", "/mock/fastboot"]
 
 
+@pytest.mark.parametrize("adb,fastboot,want", [
+    (b"List of devices attached\n0A1 unauthorized usb:1-1\n", b"", "allow USB debugging"),
+    (b"List of devices attached\n0A1 no permissions (missing udev rules?); see [x] usb:1-1\n", b"", "Android USB rules"),
+    (b"List of devices attached\n", b"0A1\tno permissions; see [x]\n", "Android USB rules"),
+])
+def test_probe_says_why_a_connected_phone_cannot_be_used(monkeypatch, adb, fastboot, want):
+    monkeypatch.setattr("installer.device.find_executable", lambda names: names[0] if not names[0].endswith(".exe") else None)
+    st = probe_device(lambda cmd, timeout=30: subprocess.CompletedProcess(cmd, 0, adb if cmd[0] == "adb" else fastboot, b""))
+    assert not st.connected and want in st.to_dict()["hint"]
+
+
 def test_device_probe_and_dry_run_flash_mocked(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("installer.device.find_executable", lambda names: f"/mock/{names[0]}")
 
@@ -717,35 +728,18 @@ def test_cli_guide_and_check_json(tmp_path: Path, capsys):
 
 # ---- 8. INS-02 regression tests (fresh-install prefs, hmetal cache mode, chunk integrity, port) ----
 
-def test_ins02_seed_prefs_and_hmetal_cache_sticky_mode(tmp_path: Path):
-    root = tmp_path / "rootfs"
-    root.mkdir()
-    manifest = tmp_path / "manifest.tsv"
-    manifest.write_text("", encoding="utf-8")
+def test_ins02_seed_prefs_and_hmetal_cache_sticky_mode():
+    tree = Rootfs(mkapfs.Node("", 0o40755))
+    _seed_ios27_var_and_prefs(tree, REPO_ROOT, None, log=lambda _: None)
 
-    _seed_ios27_var_and_prefs(root, manifest, REPO_ROOT, None, log=lambda _: None)
+    va = tree.read("private/var/mobile/Library/Preferences/com.apple.audio.virtualaudio.plist")
+    assert plistlib.loads(va)["BuiltInMicSelection"] == 1
+    cc = tree.read("private/var/wireless/Library/Preferences/com.apple.commcenter.device_specific_nobackup.plist")
+    assert plistlib.loads(cc)["kPostponementTicket"] == {}
 
-    va_plist = root / "private/var/mobile/Library/Preferences/com.apple.audio.virtualaudio.plist"
-    assert va_plist.is_file()
-    assert plistlib.loads(va_plist.read_bytes())["BuiltInMicSelection"] == 1
-
-    cc_plist = root / "private/var/wireless/Library/Preferences/com.apple.commcenter.device_specific_nobackup.plist"
-    assert cc_plist.is_file()
-    assert plistlib.loads(cc_plist.read_bytes())["kPostponementTicket"] == {}
-
-    # Re-scanning private/var/local/hmetal must NOT clobber cache's sticky 01777 mode back to 0755!
-    hmetal_dir = root / "private/var/local/hmetal"
-    (hmetal_dir / "env").write_text("HM_SCALAR_ALU=1\n", encoding="utf-8")
-    _record_fixed_tree_manifest(hmetal_dir, root, manifest, uid=0, gid=0)
-
-    cache_entries = [
-        ln.split("\t")
-        for ln in manifest.read_text(encoding="utf-8").splitlines()
-        if ln.endswith("\tprivate/var/local/hmetal/cache")
-    ]
-    assert cache_entries, "expected manifest entry for private/var/local/hmetal/cache"
-    # The final manifest entry (which wins in mkapfs.py) must retain 01777 (0o41777 = S_IFDIR | 0o1777).
-    assert int(cache_entries[-1][0], 8) & 0o7777 == 0o1777
+    # The shader cache is written by every app's user: it must stay sticky and writable for all
+    cache = tree.get("private/var/local/hmetal/cache")
+    assert cache is not None and cache.mode == 0o41777
 
 
 def test_ins02_chunk_sha_verification_and_posix_pipe_error_detection(tmp_path: Path):
@@ -1041,7 +1035,7 @@ def _make_synthetic_kext(
     return path
 
 
-def _make_minimal_macho_kernel_with_symtab(path: Path, kpi_abi: int = 1) -> Path:
+def _make_minimal_macho_kernel_with_symtab(path: Path, kpi_abi: int = 1, more: tuple[str, ...] = ()) -> Path:
     """Minimal ARM64 Mach-O kernel with __TEXT, LC_UNIXTHREAD, and LC_SYMTAB + ABI symbol."""
     page = 0x4000
     vmaddr = 0xFFFFFE0008000000
@@ -1052,6 +1046,7 @@ def _make_minimal_macho_kernel_with_symtab(path: Path, kpi_abi: int = 1) -> Path
         ("_nami_kext_kernel_kpi_abi_version", 0x0F, 1, 0, abi_va),
         ("_printf", 0x0F, 1, 0, vmaddr + 0x1100),
         ("_ml_io_map_unmappable", 0x0F, 1, 0, vmaddr + 0x1200),
+        *((name, 0x0F, 1, 0, vmaddr + 0x1300) for name in more),
     ]
     strtab = bytearray(b"\x00")
     symtab = bytearray()
@@ -1069,9 +1064,9 @@ def _make_minimal_macho_kernel_with_symtab(path: Path, kpi_abi: int = 1) -> Path
         72,
         b"__TEXT".ljust(16, b"\x00"),
         vmaddr,
-        page,
+        2 * page,       # the symbols too, as a real kernel's __LINKEDIT has them
         0,
-        page,
+        2 * page,
         5,
         5,
         0,
@@ -1088,7 +1083,7 @@ def _make_minimal_macho_kernel_with_symtab(path: Path, kpi_abi: int = 1) -> Path
     blob[: len(mach_hdr)] = mach_hdr
     blob[len(mach_hdr) : len(mach_hdr) + len(cmds)] = cmds
     struct.pack_into("<I", blob, abi_va - vmaddr, kpi_abi)
-    path.write_bytes(bytes(blob) + bytes(symtab) + bytes(strtab))
+    path.write_bytes((bytes(blob) + bytes(symtab) + bytes(strtab)).ljust(2 * page, b"\0"))
     return path
 
 

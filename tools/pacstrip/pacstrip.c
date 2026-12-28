@@ -6,9 +6,12 @@
  *   pacstrip cache OUTDIR FILE...   copy every file of a dyld shared cache (main file + subcaches;
  *                                   .symbols/.atlas and other non-cache files are copied unchanged)
  *                                   into OUTDIR and rewrite the code sections of every image there
+ *   pacstrip cache-in-place FILE... the same, in the files themselves
  *   pacstrip macho IN OUT           copy a Mach-O (thin arm64e, or fat with an arm64e slice) and
  *                                   rewrite the code sections of its arm64e slice; the page hashes
  *                                   of its code signature, if it has one, are made again
+ *   pacstrip macho-list FILE        FILE names one Mach-O per line; each is rewritten in place. One
+ *                                   process for thousands of files (a new process each is slow on Windows)
  *   pacstrip census FILE...         read-only: the same walk and classification over a cache (all
  *                                   its files) or one Mach-O; rewritable classes are reported as
  *                                   "still present" (0 after pacstrip), plus the words of executable
@@ -40,16 +43,9 @@
  * else such a CPU cannot execute is counted as left over (for the kernel's EL0 emulator), per class and
  * per image. Data words inside code sections that happen to match are rewritten too (upper bound).
  */
-#define _GNU_SOURCE /* copy_file_range */
-#include <errno.h>
-#include <fcntl.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#define _FILE_OFFSET_BITS 64
+#include "../namitool/port.h"
+#include "../namitool/sha.h"
 
 #define S_ATTR_PURE_INSTRUCTIONS 0x80000000u
 #define S_ATTR_SOME_INSTRUCTIONS 0x00000400u
@@ -385,85 +381,49 @@ die(const char *what, const char *arg)
 	exit(1);
 }
 
-/* copy in -> out (refusing to overwrite in), return 0 */
+/* copy in -> out (refusing to overwrite in) */
 static void
 copy_file(const char *in, const char *out)
 {
-	struct stat si, so;
-	int fi, fo;
-	off_t left_bytes;
+	static char buf[1 << 22];
+	FILE *fi, *fo;
+	size_t n;
 
-	fi = open(in, O_RDONLY);
-	if (fi < 0 || fstat(fi, &si) != 0)
-		die("open", in);
-	if (stat(out, &so) == 0 && so.st_dev == si.st_dev && so.st_ino == si.st_ino) {
+	if (port_same_file(in, out)) {
 		errno = EINVAL;
 		die("output is the input file", out);
 	}
-	fo = open(out, O_WRONLY | O_CREAT | O_TRUNC, (si.st_mode & 0777) | 0200);     /* (rewritten in place below) */
-	if (fo < 0)
+	if (!(fi = port_fopen(in, "rb")))
+		die("open", in);
+	if (!(fo = port_fopen(out, "wb")))
 		die("create", out);
-	left_bytes = si.st_size;
-	while (left_bytes > 0) {
-		ssize_t n;
-
-#if defined(__APPLE__)
-		/* macOS has no copy_file_range; use the portable read/write path below. */
-		errno = ENOSYS;
-		n = -1;
-#else
-		n = copy_file_range(fi, NULL, fo, NULL, (size_t)(left_bytes > (1 << 30) ? (1 << 30) : left_bytes), 0);
-#endif
-
-		if (n < 0 && (errno == EXDEV || errno == ENOSYS || errno == EOPNOTSUPP || errno == EINVAL)) {
-			static char buf[1 << 20];
-			ssize_t r;
-
-			while ((r = read(fi, buf, sizeof(buf))) > 0)
-				if (write(fo, buf, (size_t)r) != r)
-					die("write", out);
-			if (r < 0)
-				die("read", in);
-			break;
-		}
-		if (n <= 0)
-			die("copy_file_range", out);
-		left_bytes -= n;
-	}
-	if (close(fo) != 0)
+	setvbuf(fi, NULL, _IONBF, 0);
+	setvbuf(fo, NULL, _IONBF, 0);
+	while ((n = fread(buf, 1, sizeof(buf), fi)) > 0)
+		if (fwrite(buf, 1, n, fo) != n)
+			die("write", out);
+	if (ferror(fi))
+		die("read", in);
+	if (fclose(fo) != 0)
 		die("close", out);
-	close(fi);
+	fclose(fi);
 }
 
 static uint8_t *
 map_file(const char *path, int rw, uint64_t *size)
 {
-	struct stat st;
-	int fd = open(path, rw ? O_RDWR : O_RDONLY);
-	void *p;
+	uint8_t *p = port_map(path, rw, size);
 
-	if (fd < 0 || fstat(fd, &st) != 0)
-		die("open", path);
-	*size = (uint64_t)st.st_size;
-	if (st.st_size == 0) {
-		close(fd);
-		return NULL;
-	}
-	p = mmap(NULL, (size_t)st.st_size, rw ? PROT_READ | PROT_WRITE : PROT_READ, MAP_SHARED, fd, 0);
-	if (p == MAP_FAILED)
-		die("mmap", path);
-	close(fd);
+	if (!p && errno)
+		die("map", path);
 	return p;
 }
 
 static void
 unmap_file(uint8_t *p, uint64_t size)
 {
-	if (!p)
-		return;
-	if (dowrite && msync(p, size, MS_SYNC) != 0)
-		die("msync", NULL);
-	munmap(p, size);
+	if (p && port_unmap(p, size, dowrite) != 0)
+		die("unmap", NULL);
 }
 
 static uint32_t
@@ -600,7 +560,35 @@ has_suffix(const char *s, const char *suf)
  * kernel checks a Mach-O's first page against it at exec (a mismatch clears CS_VALID, and with it the
  * platform-binary status) and every page it brings in later.
  */
-#include <openssl/sha.h>
+struct resign_job {
+	uint8_t *base, *hashes;
+	uint64_t ps, limit;
+	uint32_t nslots;
+	uint8_t hsize, htype;
+};
+
+#define RESIGN_RUN 256 /* pages per piece of work */
+static void
+resign_run(uint64_t run, void *arg)
+{
+	const struct resign_job *j = arg;
+
+	for (uint64_t i = run * RESIGN_RUN; i < (run + 1) * RESIGN_RUN && i < j->nslots; i++) {
+		uint64_t start = i * j->ps, end = start + j->ps > j->limit ? j->limit : start + j->ps;
+		uint8_t digest[48];
+
+		if (start >= j->limit)
+			break;
+		if (j->htype == 1)
+			sha1(j->base + start, end - start, digest);
+		else if (j->htype == 4)
+			sha384(j->base + start, end - start, digest);
+		else
+			sha256(j->base + start, end - start, digest);
+		memcpy(j->hashes + i * j->hsize, digest, j->hsize);
+	}
+}
+
 static uint64_t resigned_pages, resigned_dirs;
 
 static void
@@ -628,30 +616,17 @@ resign(uint8_t *base, uint64_t size, uint64_t sigoff, uint64_t sigsize)
 		uint64_t ps = pshift ? 1ULL << pshift : limit;
 		if (limit > sigoff || off + hashoff + (uint64_t)nslots * hsize > sigsize)
 			continue;
-		for (uint32_t i = 0; i < nslots; i++) {
-			uint64_t start = (uint64_t)i * ps, end = start + ps > limit ? limit : start + ps;
-			uint8_t digest[SHA384_DIGEST_LENGTH];
-
-			if (start >= limit)
-				break;
-			switch (htype) {
-			case 1:
-				SHA1(base + start, end - start, digest);
-				break;
-			case 2:
-			case 3:
-				SHA256(base + start, end - start, digest);
-				break;
-			case 4:
-				SHA384(base + start, end - start, digest);
-				break;
-			default:
-				fprintf(stderr, "resign: hash type %u unknown, signature left as it was\n", htype);
-				return;
-			}
-			memcpy(cd + hashoff + (uint64_t)i * hsize, digest, hsize);
-			resigned_pages++;
+		if (htype < 1 || htype > 4 || hsize > (htype == 1 ? 20 : htype == 4 ? 48 : 32)) {
+			fprintf(stderr, "resign: hash type %u unknown, signature left as it was\n", htype);
+			return;
 		}
+		struct resign_job job = { base, cd + hashoff, ps, limit, nslots, hsize, htype };
+		uint64_t pages = ps ? (limit + ps - 1) / ps : 0;
+
+		if (pages > nslots)
+			pages = nslots;
+		port_parallel((pages + RESIGN_RUN - 1) / RESIGN_RUN, resign_run, &job);
+		resigned_pages += pages;
 		resigned_dirs++;
 	}
 }
@@ -678,16 +653,18 @@ do_cache(int census, const char *outdir, int nfiles, char **files)
 		const char *src = files[i], *bn = strrchr(src, '/');
 		char *dst;
 		uint8_t hdr[16] = { 0 };
-		int fd;
+		FILE *fh;
 
+#ifdef _WIN32
+		if (strrchr(src, '\\') > bn)
+			bn = strrchr(src, '\\');
+#endif
 		bn = bn ? bn + 1 : src;
-		fd = open(src, O_RDONLY);
-		if (fd < 0)
+		if (!(fh = port_fopen(src, "rb")))
 			die("open", src);
-		if (read(fd, hdr, sizeof(hdr)) < 0)
-			die("read", src);
-		close(fd);
-		if (census) {
+		(void)!fread(hdr, 1, sizeof(hdr), fh);
+		fclose(fh);
+		if (census || !outdir) { /* (in place) */
 			cf[i].path = src;
 		} else {
 			dst = malloc(strlen(outdir) + strlen(bn) + 2);
@@ -1001,7 +978,7 @@ do_macho(int census, const char *in, const char *out)
 	struct image im = { 0, in, { 0 }, 0 };
 
 	dowrite = !census;
-	if (!census)
+	if (!census && out != in)
 		copy_file(in, out);
 	f = map_file(census ? in : out, !census, &fsize);
 	if (!f || fsize < 32) {
@@ -1039,7 +1016,8 @@ do_macho(int census, const char *in, const char *out)
 		fprintf(stderr, "%s: not an arm64e Mach-O (slice)\n", in);
 		return 1;
 	}
-	printf("%s: arm64e slice at file offset %#llx, %llu bytes\n", in, (unsigned long long)soff,
+	if (out != in)
+		printf("%s: arm64e slice at file offset %#llx, %llu bytes\n", in, (unsigned long long)soff,
 	    (unsigned long long)ssize);
 	ncmds = rd32(f + soff + 16);
 	sizeofcmds = rd32(f + soff + 20);
@@ -1071,7 +1049,8 @@ do_macho(int census, const char *in, const char *out)
 					fprintf(stderr, "%.16s,%.16s: outside the slice, skipped\n", sec + 16, sec);
 					continue;
 				}
-				printf("  %.16s,%.16s  offset %#x size %#llx%s\n", sec + 16, sec, off,
+				if (out != in)
+					printf("  %.16s,%.16s  offset %#x size %#llx%s\n", sec + 16, sec, off,
 				    (unsigned long long)size, code == 2 ? " (flags 0, named as code)" : "");
 				process((uint32_t *)(f + soff + off), size / 4, &im);
 				sections++;
@@ -1081,6 +1060,10 @@ do_macho(int census, const char *in, const char *out)
 	}
 	if (!census && sigsize)
 		resign(f + soff, ssize, sigoff, sigsize);
+	if (out == in && !census) { /* one of a list: no report for each */
+		unmap_file(f, fsize);
+		return 0;
+	}
 	images = &im;
 	nimages = 1;
 	report(census, 0);
@@ -1094,11 +1077,43 @@ do_macho(int census, const char *in, const char *out)
 }
 
 static int
+do_macho_list(const char *list)
+{
+	uint64_t n, count = 0;
+	uint8_t *map = map_file(list, 0, &n);
+	char *text = calloc(1, n + 1), *line, *end;
+	int bad = 0;
+
+	if (!text)
+		die("memory", NULL);
+	if (map)
+		memcpy(text, map, n);
+	unmap_file(map, n);
+	for (line = text; *line; line = end) {
+		end = strchr(line, '\n');
+		if (end)
+			*end++ = 0;
+		else
+			end = line + strlen(line);
+		if (!*line)
+			continue;
+		bad |= do_macho(0, line, line);
+		count++;
+	}
+	printf("%llu Mach-O files rewritten in place; %llu CodeDirectories, %llu page hashes made again\n",
+	    (unsigned long long)count, (unsigned long long)resigned_dirs, (unsigned long long)resigned_pages);
+	free(text);
+	return bad;
+}
+
+static int
 usage(void)
 {
 	fprintf(stderr,
 	    "usage: pacstrip cache OUTDIR FILE...   rewrite a copy of a dyld shared cache\n"
+	    "       pacstrip cache-in-place FILE... rewrite a dyld shared cache itself\n"
 	    "       pacstrip macho IN OUT           rewrite a copy of an arm64e Mach-O\n"
+	    "       pacstrip macho-list FILE        rewrite in place every Mach-O named in FILE, one per line\n"
 	    "       pacstrip census FILE...         count only (cache files or one Mach-O)\n"
 	    "       pacstrip resign FILE...         page hashes made again, in place (cache files)\n"
 	    "       pacstrip word HEX...            classify/rewrite instruction words\n");
@@ -1108,18 +1123,25 @@ usage(void)
 int
 main(int argc, char **argv)
 {
+#ifndef _WIN32 /* no line buffering there */
 	setvbuf(stdout, NULL, _IOLBF, 0);
+#endif
 	if (argc >= 4 && strcmp(argv[1], "cache") == 0)
 		return do_cache(0, argv[2], argc - 3, argv + 3);
+	if (argc >= 3 && strcmp(argv[1], "cache-in-place") == 0)
+		return do_cache(0, NULL, argc - 2, argv + 2);
 	if (argc == 4 && strcmp(argv[1], "macho") == 0)
 		return do_macho(0, argv[2], argv[3]);
+	if (argc == 3 && strcmp(argv[1], "macho-list") == 0)
+		return do_macho_list(argv[2]);
 	if (argc >= 3 && strcmp(argv[1], "census") == 0) {
 		uint8_t hdr[8] = { 0 };
-		int fd = open(argv[2], O_RDONLY);
+		FILE *fh = port_fopen(argv[2], "rb");
 
-		if (fd < 0 || read(fd, hdr, sizeof(hdr)) < 0)
+		if (!fh)
 			die("open", argv[2]);
-		close(fd);
+		(void)!fread(hdr, 1, sizeof(hdr), fh);
+		fclose(fh);
 		if (memcmp(hdr, "dyld_v1", 7) == 0)
 			return do_cache(1, NULL, argc - 2, argv + 2);
 		return do_macho(1, argv[2], NULL);

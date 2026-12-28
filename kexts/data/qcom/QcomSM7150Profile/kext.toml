@@ -1,0 +1,20 @@
+# QcomSM7150Profile — Standalone pure-data hardware profile kext for Qualcomm SM7150 (SYS-53).
+#
+# Experimental / unverified on silicon. Registers Adreno 618 (gpu.a6xx) and
+# PM6150+PM6150L (pmic.qcom) data profiles into core/nami_profile with zero
+# QcomSoC dependency.
+
+[kext]
+name = "QcomSM7150Profile"
+version = "1.0.0"
+kpi_abi_version = 1
+category = "data/qcom"
+status = "experimental"
+verified_on = []
+in_tree = false
+generic = false
+depends = []
+description = "Qualcomm SM7150 (sdmmagpie) Adreno 618 & PM6150/PM6150L data profile"
+sources = [
+  "src/nami_qcom_sm7150_profile.c",
+]

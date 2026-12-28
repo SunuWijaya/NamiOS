@@ -1,36 +1,48 @@
-"""Local HTTP + SSE Web UI server for the NamiOS installer.
+"""The installer's window: a page served to this computer only, and the API behind it.
 
-Zero external dependencies (pure Python stdlib http.server + ThreadingHTTPServer):
-  - Binds strictly to 127.0.0.1 with per-session CSRF token protection.
-  - Streams large drag-and-drop uploads (10 GiB+ IPSWs) directly to disk in 4 MiB chunks.
-  - Supports zero-copy local file/folder linking so existing downloads don't need copying.
-  - Runs build / pull-device / flash / pack-oss jobs asynchronously with real-time SSE logs.
+  - Listens on 127.0.0.1, answers only requests addressed to it by that name, and changes nothing without the
+    page's token: another website open in the same browser cannot use it.
+  - Uses files where they are (the system's own file window, or a path); dropped files are copied in.
+  - Runs one long job at a time (build, copy, install, ...) and reports it as it goes.
 """
 
 from __future__ import annotations
 
 import json
-import mimetypes
 import os
 import queue
 import secrets
 import shutil
+import sys
 import threading
 import time
 import urllib.parse
-import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from . import INSTALLER_DIR, InstallerError, REPO_ROOT, __version__
+from . import default_data_dir, dialog, is_packaged, phone, platform_tools, releases, window
 from .builder import BuildConfig, clean_work_dir, dir_size_bytes, run_build
-from .device import boot_twrp_ram, flash_device, probe_device, pull_from_device
+from .catalog import ACTIVE_DEVICE
+from .device import (
+    boot_twrp_ram,
+    flash_boot_image,
+    flash_device,
+    probe_device,
+    pull_from_device,
+    read_boot_image,
+)
+from .kexts import KextManager
 from .oss_pack import pack_oss_bundle
+from .report import make_report
 from .scanner import scan_inputs
 
 WEB_DIR = INSTALLER_DIR / "web"
+TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+CSP = ("default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; "
+       "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
 
 def _sanitize_relpath(raw: str) -> Path:
@@ -56,6 +68,13 @@ class JobManager:
         self.result: dict[str, Any] | None = None
         self.logs: list[str] = []
         self._subscribers: list[queue.Queue[dict[str, Any]]] = []
+        self.left_at: float | None = None               # when the last window closed; None before the first one
+
+    def abandoned(self, seconds: float) -> bool:
+        """No window has been open for a while, and nothing is running."""
+        with self._lock:
+            return (not self.running and not self._subscribers and self.left_at is not None
+                    and time.monotonic() - self.left_at > seconds)
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -80,6 +99,7 @@ class JobManager:
         with self._lock:
             if q in self._subscribers:
                 self._subscribers.remove(q)
+                self.left_at = time.monotonic()
 
     def _emit(self, ev: dict[str, Any]) -> None:
         with self._lock:
@@ -132,7 +152,7 @@ class JobManager:
                     self.message = f"{kind} finished successfully."
                 self._emit({"type": "done", "job_kind": kind, "result": res})
             except Exception as e:
-                err_msg = str(e)
+                err_msg = str(e) or type(e).__name__
                 self.append_log(f"ERROR: {err_msg}")
                 with self._lock:
                     self.running = False
@@ -166,6 +186,51 @@ class InstallerAppState:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self._load_links()
+        self.kexts = KextManager(self.inputs_dir.parent / "kexts", self.output_dir, repo_root)
+        self._release: tuple[float, dict[str, Any] | None] | None = None
+
+    def release(self) -> dict[str, Any] | None:
+        """The newest release for the phone; GitHub is asked at most every ten minutes."""
+        if self._release is None or time.monotonic() - self._release[0] > 600:
+            self._release = (time.monotonic(), releases.newest(ACTIVE_DEVICE.codename))
+        return self._release[1]
+
+    def get_release(self, log, on_stage) -> dict[str, Any]:
+        """Download the newest release's files into the inputs folder, in place of an older one's."""
+        rel = self.release()
+        if rel is None:
+            raise InstallerError(f"There is no release for the {ACTIVE_DEVICE.model} yet.")
+        folder = self.inputs_dir / "NamiOS release"
+        wanted = [rel["files"]["oss"], *([] if rel["kexts_in_oss"] else [rel["files"]["kexts"]])]
+        total, before = sum(f["size"] for f in wanted), 0
+        for f in wanted:
+            releases.fetch(f, folder, log, lambda done, _t: on_stage(
+                "download", 100 * (before + done) // total, f"Downloading {rel['tag']}"))
+            before += f["size"]
+        for old in folder.iterdir():
+            if old.is_file() and old.name not in {f["name"] for f in wanted}:
+                old.unlink()
+        return {"tag": rel["tag"]}
+
+    def add_paths(self, paths: list[Path]) -> None:
+        for p in paths:
+            p = p.expanduser().resolve()
+            if not p.exists():
+                raise InstallerError(f"{p} does not exist.")
+            if p not in self.extra_paths:
+                self.extra_paths.append(p)
+        self._save_links()
+
+    def kext_state(self, image: str = "") -> dict[str, Any]:
+        """Everything the kext manager shows that needs no network."""
+        images = self.kexts.images()
+        chosen = Path(image) if image else (images[0] if images else None)
+        opened = self.kexts.describe(chosen) if chosen else None
+        return {
+            "images": [{"path": str(p), "name": p.name} for p in images],
+            "image": opened, "model": self.kexts.model(opened["device"]) if opened else "",
+            "files": [f.to_dict() for f in self.kexts.files()], "about": self.kexts.about(),
+        }
 
     @property
     def _links_file(self) -> Path:
@@ -213,6 +278,8 @@ class InstallerAppState:
         else:
             report["last_build"] = None
         report["installer_version"] = __version__
+        report["file_window"] = dialog.available()
+        report["platform_tools_terms"] = platform_tools.TERMS
         return report
 
 
@@ -238,8 +305,19 @@ def make_handler(state: InstallerAppState):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", CSP)
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(data)
+
+        def _addressed_to_us(self) -> bool:
+            """Refuse a request that reached us under another name (a website whose name points at 127.0.0.1)."""
+            host = urllib.parse.urlsplit("//" + self.headers.get("Host", "")).hostname or ""
+            bound = str(self.server.server_address[0])
+            if host in ("127.0.0.1", "localhost", "::1") or (bound not in ("127.0.0.1", "::1") and host == bound):
+                return True
+            self._send_json({"error": "Wrong address"}, HTTPStatus.FORBIDDEN)
+            return False
 
         def _require_token(self) -> bool:
             got = self.headers.get("X-Installer-Token", "")
@@ -256,8 +334,20 @@ def make_handler(state: InstallerAppState):
             return json.loads(raw.decode("utf-8"))
 
         def do_GET(self) -> None:
+            if not self._addressed_to_us():
+                return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
+            try:
+                self._get(path, urllib.parse.parse_qs(parsed.query))
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except InstallerError as e:
+                self._send_json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
+            except Exception as e:
+                self._send_json({"error": f"{type(e).__name__}: {e}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        def _get(self, path: str, query: dict[str, list[str]]) -> None:
 
             if path == "/" or path == "/index.html":
                 html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
@@ -274,8 +364,7 @@ def make_handler(state: InstallerAppState):
                 if not fp.is_file():
                     self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
                     return
-                ctype = mimetypes.guess_type(fp.name)[0] or "application/octet-stream"
-                self._send_bytes(fp.read_bytes(), ctype)
+                self._send_bytes(fp.read_bytes(), TYPES.get(fp.suffix, "application/octet-stream"))
                 return
 
             if path == "/api/status":
@@ -284,6 +373,28 @@ def make_handler(state: InstallerAppState):
 
             if path == "/api/device":
                 self._send_json(probe_device().to_dict())
+                return
+
+            if path == "/api/ping":
+                self._send_json({"app": "NamiOS Installer", "version": __version__})
+                return
+
+            if path == "/api/release":
+                self._send_json({"release": state.release(), "device": ACTIVE_DEVICE.codename, "model": ACTIVE_DEVICE.model})
+                return
+
+            if path == "/api/kexts":
+                self._send_json(state.kext_state((query.get("image") or [""])[0]))
+                return
+
+            if path == "/api/community":
+                self._send_json({"community": releases.community(state.repo_root)})
+                return
+
+            if path == "/api/phone":
+                there = phone.ask()
+                hit = state.kexts.find(there) if there.state == "ok" else None
+                self._send_json({**there.to_dict(), "image": str(hit) if hit else None})
                 return
 
             if path == "/api/job":
@@ -304,7 +415,7 @@ def make_handler(state: InstallerAppState):
                     self.wfile.flush()
                     while True:
                         try:
-                            ev = q.get(timeout=15.0)
+                            ev = q.get(timeout=2.0)      # a closed window shows when the next write fails
                             chunk = f"data: {json.dumps(ev)}\n\n".encode("utf-8")
                             self.wfile.write(chunk)
                             self.wfile.flush()
@@ -320,7 +431,7 @@ def make_handler(state: InstallerAppState):
             self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:
-            if not self._require_token():
+            if not self._addressed_to_us() or not self._require_token():
                 return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
@@ -330,8 +441,10 @@ def make_handler(state: InstallerAppState):
                     qs = urllib.parse.parse_qs(parsed.query)
                     raw_name = (qs.get("filename") or [""])[0]
                     rel = _sanitize_relpath(raw_name)
-                    dst = (state.inputs_dir / rel).resolve()
-                    if not str(dst).startswith(str(state.inputs_dir.resolve()) + os.sep):
+                    for_kexts = qs.get("to") == ["kexts"]
+                    into = (state.kexts.folder / "incoming" if for_kexts else state.inputs_dir).resolve()
+                    dst = (into / rel).resolve()
+                    if not str(dst).startswith(str(into) + os.sep):
                         raise InstallerError("Upload path escapes inputs directory.")
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     length = int(self.headers.get("Content-Length", "0"))
@@ -347,10 +460,19 @@ def make_handler(state: InstallerAppState):
                                 out.write(buf)
                                 received += len(buf)
                                 rem -= len(buf)
+                        if received != length:
+                            raise InstallerError(f"The copy of {dst.name} stopped early. Try again.")
                         os.replace(tmp, dst)
                     except Exception:
                         tmp.unlink(missing_ok=True)
                         raise
+                    if for_kexts:
+                        try:
+                            added = state.kexts.add([dst])
+                        finally:
+                            dst.unlink(missing_ok=True)
+                        self._send_json({"ok": True, "added": [k.to_dict() for k in added]})
+                        return
                     self._send_json(
                         {
                             "ok": True,
@@ -364,16 +486,121 @@ def make_handler(state: InstallerAppState):
                 body = self._read_json_body()
 
                 if path == "/api/add-path":
-                    raw_p = str(body.get("path", "")).strip()
+                    raw_p = str(body.get("path", "")).strip().strip('"')
                     if not raw_p:
                         raise InstallerError("Path is empty.")
-                    p = Path(raw_p).expanduser().resolve()
-                    if not p.exists():
-                        raise InstallerError(f"Path does not exist: {p}")
-                    if p not in state.extra_paths:
-                        state.extra_paths.append(p)
-                        state._save_links()
+                    state.add_paths([Path(raw_p)])
                     self._send_json({"ok": True, "scan": state.current_scan()})
+                    return
+
+                if path == "/api/choose":
+                    use = str(body.get("use", "inputs"))
+                    picked = dialog.choose(folder=bool(body.get("folder")), title=str(body.get("title") or "Choose a file")[:80])
+                    if use == "kexts":
+                        self._send_json({"ok": True, "added": [k.to_dict() for k in state.kexts.add(picked)]})
+                    elif use == "image":
+                        self._send_json({"ok": True, "path": str(picked[0]) if picked else ""})
+                    else:
+                        state.add_paths(picked)
+                        self._send_json({"ok": True, "scan": state.current_scan()})
+                    return
+
+                if path == "/api/show-folder":
+                    window.show_folder(state.inputs_dir if body.get("which") == "inputs" else state.output_dir)
+                    self._send_json({"ok": True})
+                    return
+
+                if path == "/api/release/get":
+                    state.jobs.start("release", state.get_release)
+                    self._send_json({"ok": True, "started": "release"})
+                    return
+
+                if path == "/api/platform-tools":
+                    agreed = body.get("agreed") is True
+                    state.jobs.start("platform-tools", lambda log, on_stage: {"folder": str(platform_tools.install(
+                        agreed, log, lambda done, total: on_stage(
+                            "download", 100 * done // max(total, 1), "Downloading adb and fastboot from Google")))})
+                    self._send_json({"ok": True, "started": "platform-tools"})
+                    return
+
+                if path == "/api/kexts/add":
+                    added = state.kexts.add([Path(str(body.get("path", "")).strip().strip('"')).expanduser()])
+                    self._send_json({"ok": True, "added": [k.to_dict() for k in added]})
+                    return
+
+                if path == "/api/kexts/get":
+                    name = str(body.get("community", ""))
+                    if name:
+                        entry = next((k for k in releases.community(state.repo_root) if k["name"] == name), None)
+                        if entry is None:
+                            raise InstallerError(f"There is no community kext called {name}.")
+                        dl = entry["download"]
+                        host = urllib.parse.urlsplit(dl["url"]).hostname or ""
+                        want = {"name": f"{name}.kext", "url": dl["url"], "sha256": dl["sha256"]}
+                        hosts = releases.HOSTS if host == "github.com" else (host,)
+                    else:
+                        rel = state.release()
+                        if rel is None:
+                            raise InstallerError("There is no release for this phone yet.")
+                        want, hosts = rel["files"]["kexts"], releases.HOSTS
+
+                    def get_kexts(log, on_stage):
+                        got = releases.fetch(want, state.kexts.folder / "downloads", log, lambda done, total: on_stage(
+                            "download", 100 * done // max(total, 1), f"Downloading {want['name']}"), hosts=hosts)
+                        added = state.kexts.add([got])
+                        if name and [k.name for k in added] != [name]:
+                            raise InstallerError(f"The file behind {name} is another kext ({added[0].name}).")
+                        return {"added": [k.to_dict() for k in added]}
+
+                    state.jobs.start("get-kexts", get_kexts)
+                    self._send_json({"ok": True, "started": "get-kexts"})
+                    return
+
+                if path == "/api/kexts/save":
+                    ids = body.get("files")
+                    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+                        raise InstallerError("No kexts were chosen.")
+                    saved = state.kexts.save(Path(str(body.get("image", ""))), ids, log=state.jobs.append_log)
+                    self._send_json({"ok": True, "image": saved})
+                    return
+
+                if path == "/api/kexts/read-phone":
+                    def read_phone(log, on_stage):
+                        on_stage("read", 20, "Reading the phone's boot image")
+                        got = read_boot_image(state.output_dir, ACTIVE_DEVICE.codename, log=log)
+                        try:
+                            state.kexts.open(got)
+                        except InstallerError as exc:
+                            raise InstallerError(f"The phone's boot slot does not hold NamiOS ({exc})") from exc
+                        return {"path": str(got)}
+
+                    state.jobs.start("read-phone", read_phone)
+                    self._send_json({"ok": True, "started": "read-phone"})
+                    return
+
+                if path == "/api/kexts/start":
+                    image = state.kexts.open(Path(str(body.get("image", ""))))
+                    device = image.device or ACTIVE_DEVICE.codename
+                    if body.get("write"):
+                        confirmed = body.get("confirmed") is True
+                        state.jobs.start("write-boot", lambda log, on_stage: (
+                            on_stage("flash", 30, "Writing the boot image"),
+                            flash_boot_image(image.path, device, confirmed, state.output_dir / "from the phone", log=log))[1])
+                    else:
+                        state.jobs.start("ram-boot", lambda log, on_stage: (
+                            on_stage("flash", 50, "Starting the image from memory"),
+                            flash_device("ram-boot", boot_img=image.path, expected_device=device, log=log))[1])
+                    self._send_json({"ok": True, "started": "kexts"})
+                    return
+
+                if path == "/api/report":
+                    twrp = next((s for s in state.current_scan()["slots"] if s["id"] == "twrp_img"), None)
+                    recovery = Path(twrp["artifacts"][0]["path"]) if twrp and twrp["artifacts"] else None
+                    screen = str(body.get("screen", ""))[:2000]
+                    state.jobs.start("report", lambda log, on_stage: (
+                        on_stage("report", 30, "Reading the phone's logs"),
+                        make_report(recovery=recovery, screen=screen, log=log))[1])
+                    self._send_json({"ok": True, "started": "report"})
                     return
 
                 if path == "/api/remove-path":
@@ -398,7 +625,7 @@ def make_handler(state: InstallerAppState):
                     if body.get("output_dir"):
                         d = Path(str(body["output_dir"])).expanduser().resolve()
                         d.mkdir(parents=True, exist_ok=True)
-                        state.output_dir = d
+                        state.output_dir = state.kexts.output_dir = d
                     if body.get("work_dir"):
                         d = Path(str(body["work_dir"])).expanduser().resolve()
                         d.mkdir(parents=True, exist_ok=True)
@@ -456,12 +683,12 @@ def make_handler(state: InstallerAppState):
                     return
 
                 if path == "/api/pull-device":
-                    dest = state.inputs_dir / "pixel5-pulled"
+                    dest = state.inputs_dir / f"{ACTIVE_DEVICE.codename}-pulled"
                     dry_run = bool(body.get("dry_run", False))
                     state.jobs.start(
                         "pull-device",
                         lambda log, on_stage: (
-                            on_stage("pull", 20, "Pulling firmware & calibration from Pixel 5..."),
+                            on_stage("pull", 20, "Copying firmware and calibration from the phone"),
                             pull_from_device(dest, log=log, dry_run=dry_run),
                         )[1],
                     )
@@ -473,7 +700,7 @@ def make_handler(state: InstallerAppState):
                     twrp_slot = next((s for s in scan["slots"] if s["id"] == "twrp_img"), None)
                     twrp_art = twrp_slot["artifacts"][0] if (twrp_slot and twrp_slot["artifacts"]) else None
                     if not twrp_art:
-                        raise InstallerError("Drop a Pixel 5 twrp-*-redfin.img file first to RAM-boot TWRP.")
+                        raise InstallerError("Add a TWRP image for this phone first.")
                     dry_run = bool(body.get("dry_run", False))
                     state.jobs.start(
                         "boot-twrp",
@@ -544,7 +771,8 @@ def make_handler(state: InstallerAppState):
 
 
 class _ReusableHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    # On Windows the option means something else: two programs could then share the port
+    allow_reuse_address = sys.platform != "win32"
 
 
 def create_server(
@@ -571,6 +799,20 @@ def create_server(
 DEFAULT_PORT = 8766  # 8765 is used by sweetmon collector on localhost
 
 
+def _running_already(port: int) -> bool:
+    """Whether another copy of the installer has the port."""
+    import http.client
+
+    con = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        con.request("GET", "/api/ping")
+        return json.loads(con.getresponse().read()).get("app") == "NamiOS Installer"
+    except (OSError, ValueError, AttributeError, http.client.HTTPException):
+        return False
+    finally:
+        con.close()
+
+
 def serve_ui(
     host: str = "127.0.0.1",
     port: int = DEFAULT_PORT,
@@ -579,27 +821,38 @@ def serve_ui(
     work_dir: Path | None = None,
     open_browser: bool = True,
     pf27_dir: Path | None = None,
+    quit_with_window: bool | None = None,
 ) -> None:
-    from . import default_data_dir
-
+    """Serve the page until Ctrl+C or, in the packaged program, until its window is closed."""
     base = default_data_dir()
-    httpd, _state = create_server(
-        host=host,
-        port=port,
-        inputs_dir=inputs_dir or (base / "inputs"),
-        output_dir=output_dir or (base / "out"),
-        work_dir=work_dir or (base / "work"),
-        pf27_dir=pf27_dir,
-    )
+    if quit_with_window is None:
+        quit_with_window = is_packaged() and open_browser
+    if open_browser and port and _running_already(port):
+        window.open_window(f"http://127.0.0.1:{port}/", base)
+        return
+    folders = {"inputs_dir": inputs_dir or (base / "inputs"), "output_dir": output_dir or (base / "out"),
+               "work_dir": work_dir or (base / "work"), "pf27_dir": pf27_dir}
+    try:
+        httpd, state = create_server(host=host, port=port, **folders)
+    except OSError:                                     # another program has the port
+        httpd, state = create_server(host=host, port=0, **folders)
     actual_host, actual_port = httpd.server_address[:2]
     url = f"http://{actual_host}:{actual_port}/"
-    print(f"NamiOS Installer Web UI running at {url}")
-    print("Press Ctrl+C to stop.")
+    print(f"NamiOS Installer is open at {url}")
+    print("Close its window to quit." if quit_with_window else "Press Ctrl+C to stop.")
     if open_browser:
-        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+        threading.Timer(0.3, window.open_window, (url, base)).start()
+
+    def watch() -> None:
+        while not state.jobs.abandoned(10):
+            time.sleep(1)
+        httpd.shutdown()
+
+    if quit_with_window:
+        threading.Thread(target=watch, daemon=True).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\nShutting down installer server...")
+        print("\nStopped.")
     finally:
         httpd.server_close()

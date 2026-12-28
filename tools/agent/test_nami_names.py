@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -72,6 +73,16 @@ class Repo(unittest.TestCase):
 
     def test_hint_covers_the_table(self):
         self.assertEqual([o for _, o, _ in nn.table() if not nn.HINT.search(o)], [])
+
+    def test_single_exceptions_are_narrow(self):
+        """each one is still needed, and another old name in the same file is still found"""
+        for f, old in nn.ALLOWED_HERE:
+            text = nn.read(os.path.join(nn.REPO, f))
+            self.assertIn(old, [o for _, o, _ in nn.Names().left(text)], f'{f}: {old} is gone, drop the exception')
+            self.assertNotIn(f, nn.ALLOWED)
+            real, path = nn.read, os.path.join(nn.REPO, f)
+            with unittest.mock.patch.object(nn, 'read', lambda p: text + '\nkern.sweet_idle\n' if p == path else real(p)):
+                self.assertEqual([o for _, _, o, _ in nn.check([path])], ['kern.sweet_idle'])
 
     def test_no_old_names(self):
         bad = [f'{f}:{i}: {o} -> {n}' for f, i, o, n in nn.check()]

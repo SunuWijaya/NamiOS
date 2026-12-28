@@ -3853,7 +3853,7 @@ sweet_gpu_pool_free(uint64_t pa, uint64_t bytes)
  * The client picks its GPU addresses (Turnip's own VMA heap), so each connection gets a window of
  * the one GPU address space to itself: 4 GB windows from 64 GB up, above the v1 range.
  */
-#define WIN_BASE        0x1000000000ULL
+#define GPU_V2_WIN_IOVA_START   0x1000000000ULL /* Software-chosen GPU virtual IOVA window start (64 GiB) */
 #define WIN_SIZE        0x100000000ULL
 #define WIN_COUNT       64
 static uint64_t win_used;               /* bit n: window n taken */
@@ -3866,7 +3866,7 @@ sweet_gpu_window_alloc(uint64_t *base, uint64_t *size)
 		if (!(win_used & (1ULL << n))) {
 			win_used |= 1ULL << n;
 			lck_mtx_unlock(&sweet_gpu_lock);
-			*base = WIN_BASE + n * WIN_SIZE;
+			*base = GPU_V2_WIN_IOVA_START + n * WIN_SIZE;
 			*size = WIN_SIZE;
 			return 0;
 		}
@@ -3878,11 +3878,11 @@ sweet_gpu_window_alloc(uint64_t *base, uint64_t *size)
 void
 sweet_gpu_window_free(uint64_t base)
 {
-	if (base < WIN_BASE || base >= WIN_BASE + WIN_COUNT * WIN_SIZE) {
+	if (base < GPU_V2_WIN_IOVA_START || base >= GPU_V2_WIN_IOVA_START + WIN_COUNT * WIN_SIZE) {
 		return;
 	}
 	lck_mtx_lock(&sweet_gpu_lock);
-	win_used &= ~(1ULL << ((base - WIN_BASE) / WIN_SIZE));
+	win_used &= ~(1ULL << ((base - GPU_V2_WIN_IOVA_START) / WIN_SIZE));
 	lck_mtx_unlock(&sweet_gpu_lock);
 }
 
@@ -4020,7 +4020,7 @@ int sweet_gpu_map_at_prot(uint64_t iova, const uint64_t *pages, uint32_t npages,
 int
 sweet_gpu_map_at_prot(uint64_t iova, const uint64_t *pages, uint32_t npages, uint32_t permissions)
 {
-	if (!gpu_ready || npages == 0 || iova < WIN_BASE) {
+	if (!gpu_ready || npages == 0 || iova < GPU_V2_WIN_IOVA_START) {
 		return -1;
 	}
 	bool ro = (permissions & 2u) == 0;
@@ -4055,7 +4055,7 @@ sweet_gpu_map_at(uint64_t iova, const uint64_t *pages, uint32_t npages)
 void
 sweet_gpu_unmap_at(uint64_t iova, uint64_t len)
 {
-	if (iova < WIN_BASE || len == 0) {
+	if (iova < GPU_V2_WIN_IOVA_START || len == 0) {
 		return;
 	}
 	lck_mtx_lock(&sweet_gpu_lock);

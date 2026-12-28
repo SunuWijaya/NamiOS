@@ -10,6 +10,7 @@
 | Write, build or release a driver | [building-and-releasing-kexts.md](building-and-releasing-kexts.md), [kexts/README.md](../kexts/README.md) |
 | Build the kernel, shim or Metal driver | [tools/agent/localbuild/README.md](../tools/agent/localbuild/README.md) |
 | Send a change | [CONTRIBUTING.md](../CONTRIBUTING.md) |
+| Change the project website | [site/README.md](../site/README.md) |
 
 **How it works**
 

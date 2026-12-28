@@ -1476,21 +1476,11 @@ sched_clutch_destroy(
  */
 
 #if defined(ARM64_BOARD_CONFIG_SWEET)
-/*
- * KRN-07: SWEET has no CLPC (Apple's performance controller), which is what normally tells the Edge scheduler
- * each thread group's preferred cluster per QoS bucket (sched_perfcontrol_thread_group_preferred_clusters_set).
- * Without it every bucket group would prefer sched_boot_pset, the E cluster (CPU0 boots), and E -> P is
- * no_spill, so the P cores would only ever run what is bound there. Stand-in: a bucket whose bit is set in
- * kern.sweet_edge_p_buckets (boot-arg sweetedgep) prefers the P cluster, the rest the boot (E) cluster.
- * Default: FIXPRI (UI / render threads above the timeshare range) and SHARE_FG (user-interactive / UI QoS).
- * Edge's own defaults then apply: P -> E weighted spill (64 us) and steal, E -> P none.
- * Resolved when read, so a sysctl change takes effect at each thread's next placement.
- */
-int sweet_edge_psets_report(char *buf, size_t len);
-void sweet_clpc_late_init(void);
-int sweet_edge_p_buckets = (1 << TH_BUCKET_FIXPRI) | (1 << TH_BUCKET_SHARE_FG);
-/* GPU-22/GPU-25/SYS-09: 1=guard P->E dst_load==0 spill, 2=pin backboardd UI threads to P, 4=pin SpringBoard/app main thread to P, 8=pin InputUI main thread to P */
-int sweet_edge_p_pin = 15;
+extern int sweet_edge_p_buckets;
+extern int sweet_edge_p_pin;
+extern pset_id_t sweet_edge_default_pset_for(struct thread_group *tg, sched_bucket_t bucket);
+extern void sweet_edge_boot_args_init(void);
+extern void sweet_clpc_late_init(void);
 
 static inline bool
 sweet_edge_pin_ui_thread(thread_t thread)
@@ -1500,51 +1490,6 @@ sweet_edge_pin_ui_thread(thread_t thread)
 	    ((ppin & 12) ? TH_SFLAG_SWEET_UI_APPMAIN : 0);
 	return mask != 0 && (thread->sched_flags & mask) != 0;
 }
-
-pset_id_t sweet_edge_default_pset_for(struct thread_group *tg, sched_bucket_t bucket);
-pset_id_t
-sweet_edge_default_pset_for(struct thread_group *tg, sched_bucket_t bucket)
-{
-	/*
-	 * Kernel and system groups (THREAD_GROUP_SYSTEM .. THREAD_GROUP_CELLULAR: kernel threads are all fixed
-	 * priority, so they sit in FIXPRI) and groups userland marks efficient stay on E: on r27-133 with FIXPRI
-	 * -> P for everyone, display / render-server still ran 37-53% on A55s behind kernel threads on CPU6/7.
-	 */
-	if (tg != NULL && (thread_group_get_id(tg) <= THREAD_GROUP_CELLULAR ||
-	    (thread_group_get_flags(tg) & THREAD_GROUP_FLAGS_EFFICIENT))) {
-		return sched_boot_pset->pset_id;
-	}
-	if (bucket < TH_BUCKET_SCHED_MAX && (__atomic_load_n(&sweet_edge_p_buckets, __ATOMIC_RELAXED) & (1 << bucket))) {
-		pset_node_t node = pset_node_for_pset_type(PSET_AMP_P);
-		int id = node ? bitmap_first(&node->pset_map, MAX_PSETS) : -1;
-		if (id >= 0) {
-			return (pset_id_t)id;
-		}
-	}
-	return sched_boot_pset->pset_id;
-}
-
-static pset_id_t
-sweet_edge_default_pset(sched_clutch_bucket_group_t cbg)
-{
-	return sweet_edge_default_pset_for(cbg->scbg_clutch ? cbg->scbg_clutch->sc_tg : NULL, cbg->scbg_bucket);
-}
-
-/* KRN-07: the sweet_clpc_* frequency hooks sweet_cpufreq.c calls live in osfmk/kern/sweet_clpc.c (SweetCLPC). */
-
-/* KRN-07: "pset N type T cpus 0x.. | ..." for kern.sweet_edge_psets */
-int
-sweet_edge_psets_report(char *buf, size_t len)
-{
-	int n = snprintf(buf, len, "psets %d p_buckets 0x%x |", sched_num_psets, __atomic_load_n(&sweet_edge_p_buckets, __ATOMIC_RELAXED));
-	for (int i = 0; i < sched_num_psets && n > 0 && (size_t)n < len; i++) {
-		processor_set_t pset = pset_for_id((pset_id_t)i);
-		n += snprintf(buf + n, len - (size_t)n, " pset %d type %c cluster %u cpus 0x%llx |", i,
-		    pset->pset_type == PSET_AMP_P ? 'P' : pset->pset_type == PSET_AMP_E ? 'E' : 'S',
-		    pset->cluster_id, (unsigned long long)pset->cpu_bitmask);
-	}
-	return n;
-}
 #endif /* ARM64_BOARD_CONFIG_SWEET */
 
 static pset_id_t
@@ -1553,7 +1498,9 @@ sched_edge_clutch_bucket_group_preferred_pset(sched_clutch_bucket_group_t clutch
 	pset_id_t id = os_atomic_load(&clutch_bucket_group->scbg_preferred_pset, relaxed);
 #if defined(ARM64_BOARD_CONFIG_SWEET)
 	if (id == PSET_ID_INVALID) {
-		id = sweet_edge_default_pset(clutch_bucket_group);
+		id = sweet_edge_default_pset_for(
+		    clutch_bucket_group->scbg_clutch ? clutch_bucket_group->scbg_clutch->sc_tg : NULL,
+		    clutch_bucket_group->scbg_bucket);
 	}
 #endif
 	return id;
@@ -4326,10 +4273,7 @@ sched_edge_init(void)
 	sched_timeshare_init();
 	sched_clutch_tunables_init();
 #if defined(ARM64_BOARD_CONFIG_SWEET)
-	PE_parse_boot_argn("sweetedgep", &sweet_edge_p_buckets, sizeof(sweet_edge_p_buckets));
-	sweet_edge_p_buckets &= 0x3f;
-	PE_parse_boot_argn("sweetedgeppin", &sweet_edge_p_pin, sizeof(sweet_edge_p_pin));
-	sweet_edge_p_pin &= 0xf;
+	sweet_edge_boot_args_init();
 #endif
 	assert3s(sched_num_psets, >, 0);
 	assert3s(sched_num_psets, <=, (int)MAX_PSETS);

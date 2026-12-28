@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-50` (worktree `~/wt27/SYS-50`) |
 | Priority | tier 2 of 4 |
@@ -56,3 +56,5 @@ Provide a clean, vendor-neutral **PCIe + GICv3 ITS/MSI** layer in `core/` + `osf
 - Any ABI change breaks `NAMI_KPI_ABI_VERSION = 1` compatibility.
 
 ## Result log
+- 2026-12-28 12:26 SYS-50/antigravity [r27-sys50-1 (54D457B2)]: SYS-50 ready for review/merge on task/SYS-50 (c583cd86). Learnings read: kernel L28-L30, boot L5-L7, build L1/L9/L12/L16-L18/L23-L25. Implemented GICv3 ITS/LPI driver (osfmk/platform/nami/nami_gic_its.{h,c}), additive ITS/MSI KPIs under NAMI_KPI_ABI_VERSION=1 (core/nami_kpi.{h,c}, tools/nami-core.exports), and vendor-neutral PCIe RC/endpoint broker + pci-host-ecam-generic backend (core/nami_pcie.{h,c}), with only +5 lines in Apple stock files (+3 pe_fiq.c, +1 osfmk/conf/files.arm64, +1 bsd/conf/files). Verified host-only: tools/tests/ 103/103 PASS (including test_sys50_pcie_its.py C11/C++20/exported-SDK !in_tree compile + -DNAMI_KPI_ABI_V1_COMPAT=0 on both SDK kext and 4 kernel C units), QEMU virt (gic-version=3,its=on -device edu) live ITS LPI 8192 MSI delivery (NAMI ITS: ready @0x8080000, NAMI PCIE EDU: probe OK id=0x010000ed live=0xedcba987 msi_lpi=8192 msi_db=0x8090040 msi_hits=1 irq_status=0x5a, 0 panics in 4.49s), and all audits PASS (layer-audit, check-nami-abi, build-device-kexts --all-devices --check-sync, xnu-diff-audit, pa27 merge-check SYS-50). Verified (userland) on Pixel 5 RAM-boot r27-sys50-1 (NAMI_NO_DRIVERS=1 + 17/17 drop-in kexts, left running in RAM; undo via reboot to flashed r27-krn22-2): clean ITS/PCIe no-op (nami.board.its_ready=0, nami.board.pcie_devices=0), SpringBoard + backboardd + NamiMetal 90 Hz + USB Ethernet + Wi-Fi en0 active, 0 panics / 0 CRASH.
+- 2026-12-28 12:27 coordinator/antigravity [r27-sys50-1 (54D457B2)]: merged: task/SYS-50 (c583cd86) verified (userland) on Pixel 5 r27-sys50-1 (NAMI_NO_DRIVERS=1 + 17/17 kexts, clean ITS/PCIe no-op, SpringBoard/90Hz/USB/Wi-Fi up, 0 panics) + QEMU virt gic-version=3,its=on live LPI 8192 MSI delivery via standalone SDK NamiExtPcieEdu.kext + 103/103 tools/tests + all audits [no new learnings: SYS-50 already recorded GICv3 ITS + PCIe learning 97fe8934]

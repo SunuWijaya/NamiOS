@@ -179,6 +179,105 @@ def verify_driverless_binary(kernel_path: Path) -> None:
         )
 
 
+def build_patched_qemu_dtb(
+    qemu_bin: str,
+    machine: str,
+    cpu_model: str,
+    cpus: int,
+    memory_mb: int,
+    work_dir: Path,
+    top_carveout_mb: int = 0,
+    memreserve_mb: int = 0,
+    no_ramlog_space: bool = False,
+) -> Path:
+    """Dump QEMU virt's generated DTB and inject synthetic /reserved-memory or /memreserve/ blocks."""
+    raw_dtb = work_dir / "virt-raw.dtb"
+    patched_dtb = work_dir / "virt-patched.dtb"
+    r_dump = subprocess.run(
+        [
+            qemu_bin,
+            "-M", f"{machine},dumpdtb={raw_dtb}",
+            "-cpu", cpu_model,
+            "-smp", str(cpus),
+            "-m", str(memory_mb),
+            "-display", "none",
+            "-monitor", "none",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r_dump.returncode != 0 or not raw_dtb.is_file():
+        raise RuntimeError(f"QEMU dumpdtb failed (rc={r_dump.returncode}): {r_dump.stderr}")
+
+    r_dec = subprocess.run(
+        ["dtc", "-I", "dtb", "-O", "dts", str(raw_dtb)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r_dec.returncode != 0:
+        raise RuntimeError(f"dtc decode failed: {r_dec.stderr}")
+    dts = r_dec.stdout
+
+    ram_base = 0x40000000
+    ram_top = ram_base + memory_mb * 1024 * 1024
+
+    if memreserve_mb > 0:
+        sz = memreserve_mb * 1024 * 1024
+        base = ram_top - sz
+        dts = dts.replace("/dts-v1/;", f"/dts-v1/;\n/memreserve/ {base:#x} {sz:#x};", 1)
+
+    rsv_children: list[str] = []
+    if top_carveout_mb > 0:
+        sz = top_carveout_mb * 1024 * 1024
+        base = ram_top - sz
+        rsv_children.append(
+            f"\t\ttz_carveout@{base:x} {{\n"
+            f"\t\t\tno-map;\n"
+            f"\t\t\treg = <0x{(base >> 32):x} 0x{(base & 0xffffffff):x} 0x{(sz >> 32):x} 0x{(sz & 0xffffffff):x}>;\n"
+            f"\t\t}};\n"
+        )
+    if no_ramlog_space:
+        # Cover below XNU (0x40000000..0x60000000) and above XNU (0xb0000000..ram_top)
+        # so zero safe ramlog region remains while XNU itself still boots cleanly.
+        for name, base, sz in (
+            ("low_rsv", 0x40000000, 0x20000000),
+            ("high_rsv", 0xB0000000, max(0x1000000, ram_top - 0xB0000000)),
+        ):
+            rsv_children.append(
+                f"\t\t{name}@{base:x} {{\n"
+                f"\t\t\tno-map;\n"
+                f"\t\t\treg = <0x{(base >> 32):x} 0x{(base & 0xffffffff):x} 0x{(sz >> 32):x} 0x{(sz & 0xffffffff):x}>;\n"
+                f"\t\t}};\n"
+            )
+
+    if rsv_children:
+        rsv_block = (
+            "\n\treserved-memory {\n"
+            "\t\t#address-cells = <0x02>;\n"
+            "\t\t#size-cells = <0x02>;\n"
+            "\t\tranges;\n"
+            + "".join(rsv_children)
+            + "\t};\n"
+        )
+        idx = dts.rfind("};")
+        if idx < 0:
+            raise RuntimeError("malformed DTS from dtc")
+        dts = dts[:idx] + rsv_block + dts[idx:]
+
+    r_enc = subprocess.run(
+        ["dtc", "-I", "dts", "-O", "dtb", "-Wno-unit_address_vs_reg", "-o", str(patched_dtb)],
+        input=dts,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if r_enc.returncode != 0 or not patched_dtb.is_file():
+        raise RuntimeError(f"dtc encode failed: {r_enc.stderr}")
+    return patched_dtb
+
+
 def run_qemu(
     qemu_bin: str,
     shim_image: Path,
@@ -191,7 +290,10 @@ def run_qemu(
     extra_expect: list[str] | None = None,
     forbid_patterns: list[str] | None = None,
     el2: bool = False,
+    its: bool = False,
+    pci_devices: list[str] | None = None,
     cpu_model: str = "cortex-a76",
+    dtb_path: Path | None = None,
 ) -> tuple[bool, list[str], str, float, str | None]:
     milestones = build_milestones(cpus, extra_expect=extra_expect)
     forbid_res = [re.compile(p) for p in (forbid_patterns or [])]
@@ -199,7 +301,11 @@ def run_qemu(
     panic_line: str | None = None
     lines: list[str] = []
 
-    machine = "virt,gic-version=3,virtualization=on" if el2 else "virt,gic-version=3"
+    machine = "virt,gic-version=3"
+    if its:
+        machine += ",its=on"
+    if el2:
+        machine += ",virtualization=on"
     cmd = [
         qemu_bin,
         "-M", machine,
@@ -212,6 +318,10 @@ def run_qemu(
         "-kernel", str(shim_image),
         "-initrd", str(payload),
     ]
+    for dev in (pci_devices or []):
+        cmd += ["-device", dev]
+    if dtb_path is not None:
+        cmd += ["-dtb", str(dtb_path)]
 
     t0 = time.monotonic()
     deadline = t0 + timeout_s
@@ -302,6 +412,11 @@ def main() -> int:
     ap.add_argument("--cpus", type=int, default=4, help="number of SMP vCPUs (1..16, default: 4)")
     ap.add_argument("--cpu", default="cortex-a76", help="QEMU -cpu model (default: cortex-a76; e.g. max for ARMv9)")
     ap.add_argument("--el2", action="store_true", help="enable QEMU virtualization=on so shim enters at EL2")
+    ap.add_argument("--its", action="store_true", help="explicitly pass its=on to QEMU virt GICv3 machine")
+    ap.add_argument("--pci-device", action="append", default=[], help="attach a virtual PCIe device (e.g. edu, virtio-net-pci)")
+    ap.add_argument("--top-carveout-mb", type=int, default=0, help="inject synthetic top-of-DRAM /reserved-memory carveout (MiB)")
+    ap.add_argument("--memreserve-mb", type=int, default=0, help="inject synthetic top-of-DRAM /memreserve/ block (MiB)")
+    ap.add_argument("--no-ramlog-space", action="store_true", help="reserve all non-XNU DRAM to test graceful ramlog disable")
     ap.add_argument("--memory-mb", type=int, default=2048, help="QEMU RAM in MiB (default: 2048)")
     ap.add_argument("--timeout", type=float, default=25.0, help="boot timeout in seconds (default: 25)")
     ap.add_argument("--settle", type=float, default=1.5, help="post-milestone settle window in seconds (default: 1.5)")
@@ -404,6 +519,25 @@ def main() -> int:
             print(r_pay.stderr or r_pay.stdout, file=sys.stderr)
             return 1
 
+        dtb_path: Path | None = None
+        if args.top_carveout_mb > 0 or args.memreserve_mb > 0 or args.no_ramlog_space:
+            machine = "virt,gic-version=3"
+            if args.its:
+                machine += ",its=on"
+            if args.el2:
+                machine += ",virtualization=on"
+            dtb_path = build_patched_qemu_dtb(
+                qemu_bin=qemu_bin,
+                machine=machine,
+                cpu_model=args.cpu,
+                cpus=args.cpus,
+                memory_mb=args.memory_mb,
+                work_dir=tmp,
+                top_carveout_mb=args.top_carveout_mb,
+                memreserve_mb=args.memreserve_mb,
+                no_ramlog_space=args.no_ramlog_space,
+            )
+
         ok, missing, log_text, elapsed, panic_line = run_qemu(
             qemu_bin=qemu_bin,
             shim_image=shim_img,
@@ -416,7 +550,10 @@ def main() -> int:
             extra_expect=args.expect,
             forbid_patterns=args.forbid,
             el2=args.el2,
+            its=args.its,
+            pci_devices=args.pci_device,
             cpu_model=args.cpu,
+            dtb_path=dtb_path,
         )
 
     if args.log:

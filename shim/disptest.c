@@ -3,6 +3,7 @@
  *
  * Uses FDT-discovered MDSS/SDE base and runtime framebuffer geometry.
  */
+#ifdef SHIM_DISPTEST
 #include <stdint.h>
 #include "console.h"
 #include "disptest.h"
@@ -171,3 +172,4 @@ void disptest_run(void (*save)(const char *))
 	flip_phase("G manual flush", bufs, 1);
 	save("disptest G");
 }
+#endif /* SHIM_DISPTEST */

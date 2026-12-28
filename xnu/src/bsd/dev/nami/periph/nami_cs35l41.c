@@ -294,14 +294,13 @@ sweet_audio_pmic_gpio(unsigned sid, unsigned peripheral, int high)
 #define CS_DSP_VIRT1_MBOX_1     0x00013020u
 #define CS_DSP1_XMEM_PACK_0     0x02000000u
 #define CS_DSP1_XMEM_UNPACK24_0 0x02800000u
-#define CS_DSP1_CTRL_BASE       0x02b80000u
 #define CS_DSP1_CORE_SOFT_RST   0x02b80010u
 #define CS_DSP1_SCRATCH1        0x02b805c0u
 #define CS_DSP1_SCRATCH2        0x02b805c8u
 #define CS_DSP1_SCRATCH3        0x02b805d0u
 #define CS_DSP1_SCRATCH4        0x02b805d8u
 #define CS_DSP1_CCM_CORE_CTRL   0x02bc1000u
-#define CS_DSP1_MPU_BASE        0x02bc3000u
+#define CS_DSP1_MPU_REG_0       0x02bc3000u     /* CS35L41 internal DSP1 MPU register block offset */
 #define CS_DSP1_MPU_LOCK_CFG    0x02bc3140u
 #define CS_DSP1_WDT_CTRL        0x02bc7000u
 #define CS_DSP1_YMEM_PACK_0     0x02c00000u
@@ -705,7 +704,7 @@ halo_configure_mpu(struct amp *a)
 	int err = cs_write(a, CS_DSP1_MPU_LOCK_CFG, 0x5555) || cs_write(a, CS_DSP1_MPU_LOCK_CFG, 0xaaaa);
 
 	for (unsigned i = 0; i < 20 && !err; i++) {
-		err = cs_write(a, CS_DSP1_MPU_BASE + offs[i], 0xffffffffu);
+		err = cs_write(a, CS_DSP1_MPU_REG_0 + offs[i], 0xffffffffu);
 	}
 	return err || cs_write(a, CS_DSP1_MPU_LOCK_CFG, 0);
 }

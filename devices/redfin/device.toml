@@ -79,6 +79,9 @@ touchid = true
 mesa_type = 2
 backlight_node = true
 
+[storage]
+ab_backend = "qcom_gpt"
+
 [boot]
 fish = "redfin"             # optional bootfish species (defaults to [device].codename; unknown -> "default")
 partition_size = 100663296  # 0x06000000 (96 MiB)

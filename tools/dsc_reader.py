@@ -10,11 +10,11 @@ class Cache:
     def __init__(self, main):
         self.maps = []          # (va, size, mmap, fileoff)
         self.slides = []        # (va, size, mmap, info fileoff)
-        for p in sorted(glob.glob(main + '*')):
+        for p in sorted(glob.glob(glob.escape(main) + '*')):
             if p.endswith(('.map', '.a2s', '.atlas', '.symbols')):
                 continue
             f = open(p, 'rb')
-            m = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)
+            m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
             if m[:4] != b'dyld':
                 continue
             off, cnt = struct.unpack_from('<II', m, 0x138)

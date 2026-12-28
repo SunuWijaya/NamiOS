@@ -50,6 +50,17 @@ _Static_assert(sizeof(struct nami_startup_entry) == 32, "nami_startup_entry must
 		.pad      = 0, \
 	}
 
+/*
+ * Early data-profile registration rank band (SYS-53).
+ * Entries with rank <= NAMI_STARTUP_RANK_PROFILE_MAX run deterministically
+ * during STARTUP(EARLY_BOOT, STARTUP_RANK_SECOND) — after post-VM FDT rebase
+ * and before InitIOKit() or any post-root driver startup — in both monolithic
+ * kernels and NAMI_NO_DRIVERS=1 prelinked kext boots.
+ */
+#define NAMI_STARTUP_RANK_PROFILE      1u
+#define NAMI_STARTUP_RANK_PROFILE_MAX  3u
+
+void nami_startup_run_early(void);
 void nami_startup_run(void);
 
 #define NAMI_ROOTDEV_SEGMENT "__DATA_CONST"

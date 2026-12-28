@@ -290,6 +290,7 @@ Evidence: tools/agent/test_sys11_board_adt.py (2/2 pass) and installer/tests/tes
 ### L71 · 2026-12-27 11:20 · SYS-15/antigravity · r27-sys15-final (59092565) · observed
 pa27 mkimage defaults MKPAYLOAD_DIR to ~/ios27-redfin/tools (main's tools/mkadt.py) even when invoked from a worktree ~/wt27/<ID>, so new /chosen/nami-board properties added in a branch's tools/mkadt.py are silently omitted unless MKPAYLOAD_DIR=$PWD/tools is set in the environment
 Evidence: SYS-15: r27-sys15-s13 packed without MKPAYLOAD_DIR had empty nami.board.wlan_bdf; repacking r27-sys15-test and r27-sys15-final with MKPAYLOAD_DIR=/home/rory/wt27/SYS-15/tools packed wlan-board-data=bdwlan-redfin.bin and 220-byte audio-cfg (NAU1) into /chosen/nami-board
+- confirmed 2026-12-28 13:25 by SYS-52/antigravity on r27-sys52-3 (A98E20A7)
 
 ### L72 · 2026-12-27 15:02 · SYS-24/antigravity · r27-sys24-1 (B873E126) · observed
 qemu-system-aarch64 with -nographic under non-foreground timeout calls tcsetattr() on the PTY and freezes immediately in SIGTTOU (STAT=T) with 0 bytes output; use -display none -monitor none -serial stdio with stdin=/dev/null (and timeout --foreground when wrapping in shell). On QEMU virt (-M virt,gic-version=3 -cpu cortex-a76 -smp 4 -m 2048, RAM 0x40000000..0xc0000000), FDT /psci specifies method='hvc' (so both shim/util.c and kernel sweet_power.c must check /psci method before issuing smc vs hvc), PL011 at 0x09000000 works via stock pe_serial.c when PL011_UART is defined in NAMI.h and /defaults/serial-device points to /arm-io/uart0, and XNU dram 0x60000000+0x50000000 keeps DTB/shim/initrd below and pram/ramlog above.
@@ -383,3 +384,15 @@ Evidence: tools/agent/mkimage.py:743-745; r27-krn21-1 vs r27-krn21-2 .cmdline re
 ### L94 · 2026-12-28 11:23 · SYS-49/claude · r27-krn22-2 (0CF33956) · observed
 pa27 keep KEY --manifest FILE rewrites the whole manifest: it moves blocks and re-wraps comments, so a one-line change to state/redfin.toml becomes a large diff that hides what changed and conflicts with other branches. FILE must be an absolute path (a relative one is resolved elsewhere and raises FileNotFoundError after a traceback). keep also clears the key from temp-overrides.json, which a hand edit does not: run keep, restore the committed file, then edit the one entry (source, sha, note) by hand and run record-check.py.
 Evidence: SYS-49 2026-12-28: pa27 keep file:/System/Library/Extensions/NamiMetal.bundle/NamiMetal gave a 34 KB diff; the hand edit cbb7078c is 3 lines and record-check.py passes
+
+### L95 · 2026-12-28 11:57 · INS-05/claude · r27-krn22-2 (0CF33956) · observed
+A web page cannot fetch() NamiOS release files or Apple's IPSW: GitHub's release-assets host, updates.cdn-apple.com and the AEA key host fcs-keys-pub-prod.cdn-apple.com send no Access-Control-Allow-Origin. Plain download links work; anything page code must read has to be served from the site itself or picked from disk by the user. GitHub's release event runs a workflow on the tag, which the github-pages environment refuses by default, so pages.yml starts itself again on main.
+Evidence: curl -H Origin on 2026-12-28 against all three hosts; the Pages environment rule is GitHub's default and not tried here yet
+
+### L96 · 2026-12-28 13:23 · INS-06/claude · r27-sys52-3 (A98E20A7) · observed
+A linked kext in a boot image cannot be recognised by its version or by the NAMIKEXT manifest: every kext is 1.0.0 in every release, and manifest_crc32 covers only names and addresses. Data kexts (kexts/data) have next to no code either. installer/kexts.py _same() compares each section at the offset nami-kext-link.py _prepare_layout() gives it, with the relocated spots blanked on both sides; files whose hash differs can still be the same kext, because __COUNTER__ values leak into local symbol names.
+Evidence: 18/18 identified in r27-sys53-1; QcomWCN399x of builds sys53-redfin and task_SYS-52 differ only in symbol names
+
+### L97 · 2026-12-28 13:23 · INS-06/claude · r27-sys52-3 (A98E20A7) · observed
+WSL's disk file on C: grows with every full image build (about 125 GB for one old and one new build side by side) and does not shrink when the files are deleted, although / is mounted with discard: 90 GB freed inside left C: at 13 GB. Later builds reuse the space. Giving it back to Windows needs a WSL shutdown and compacting, which ends every session on the machine.
+Evidence: 2026-12-28: df / 429G to 339G used, df /mnt/c unchanged at 13G; ext4.vhdx 451 GB

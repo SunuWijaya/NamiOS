@@ -8,6 +8,7 @@
  * persistent console ring (SHOWLOG_XNU_TAIL bytes). Every page starts with a
  * yellow title "<what> <page>/<pages> @<byte offset>".
  */
+#ifdef SHIM_SHOWLOG
 #include <stdint.h>
 #include "console.h"
 #include "log.h"
@@ -135,3 +136,4 @@ void showlog_run(int ufs_ok)
 	con_text("SHOWLOG done", 12, YELLOW);
 	delay_ms(SHOWLOG_PAGE_MS);
 }
+#endif /* SHIM_SHOWLOG */

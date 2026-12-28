@@ -69,8 +69,8 @@ The kernel splits into **general code** (`bsd/dev/nami/core/`, `osfmk/platform/n
 
 ### 2.2 Drop-in kexts
 
-A base kernel built with `NAMI_NO_DRIVERS=1` contains no driver, no cryptography and no code-signing policy. **17 `.kext` bundles** add
-them: 2 general ones, 7 for Qualcomm blocks and 8 for single chips. They are linked onto the kernel when the boot image is packed, so
+A base kernel built with `NAMI_NO_DRIVERS=1` contains no driver, no cryptography and no code-signing policy. **18 `.kext` bundles** on Pixel 5 add
+them: 2 general ones, 1 pure-data SoC profile (`QcomSM7250Profile`), 7 for Qualcomm logic blocks and 8 for single chips. They are linked onto the kernel when the boot image is packed, so
 nothing is loaded from disk at boot and storage and display drivers are there from the start. The kernel checks each kext's ABI number and
 maps its code read-only and its data non-executable.
 
@@ -84,6 +84,20 @@ The same sources can also be built into one kernel with all drivers, which is wh
   can work on another vendor's SoC once that has a bus driver. Two exceptions need `QcomSoC`: `NamiFPC` (TrustZone) and
   `NamiPMICQcom` (Qualcomm's own power chip).
 - `qcom/` does not call `periph/` directly either. `tools/check-nami-abi.py` and `tools/layer-audit.py` check all of this.
+
+#### Board config vs. Data-profile kext vs. Logic driver kext (`core/nami_profile`)
+
+NamiOS keeps hardware facts cleanly separated across three layers so supporting a new phone, chip generation, or IC does not force editing shared driver code:
+
+| Layer | Where | What belongs here | Examples |
+|---|---|---|---|
+| **Board config** | `devices/<codename>/device.toml` + live ABL FDT (`/chosen/nami-board`) | Per-phone physical addresses, IRQs, SMMU stream IDs, memory map, panel/battery parameters, boot-args | MMIO bases, GIC INTIDs, GPU/GMU SIDs, `gpu_chip_id` |
+| **Data-profile kext** | `kexts/data/<vendor>/<Name>/` via [`core/nami_profile.h`](../xnu/src/bsd/dev/nami/core/nami_profile.h) | Chip-generation and IC-family register/sequence tables shared across boards using that chip (zero driver logic, zero vendor kext dependencies) | `QcomSM7250Profile` (`gpu.a6xx` GMU RSC/PDC/HWCG/CP_PROTECT tables + `pmic.qcom` PM8150/PM7250B/PM8150L SPMI SID map), `QcomSM7150Profile`, `QcomSM8150Profile` |
+| **Logic driver kext** | `kexts/soc/<vendor>/` and `kexts/periph/<type>/` | Hardware state machines, queues, IRQ/DMA paths, IOKit services that look up profiles via `nami_profile_find()` and refuse start cleanly when none is loaded | `QcomAdrenoA6xx`, `QcomSoC`, `NamiPMICQcom`, future `QcomCameraVenus` / panel / Exynos / Tensor / MediaTek drivers |
+
+- **Deterministic early ordering:** data-profile kexts register with `NAMI_PROFILE_INIT_ENTRY(name, fn)` (`NAMI_STARTUP_RANK_PROFILE = 1`), which `nami_startup_run_early()` runs at `STARTUP(EARLY_BOOT, STARTUP_RANK_SECOND)` — after post-VM FDT rebase and **before** `InitIOKit()` or any post-root driver probes, in both monolithic and `NAMI_NO_DRIVERS=1` prelinked kext boots regardless of link order in `kexts.toml`.
+- **Inspecting loaded profiles:** `sysctl nami.board.profiles` prints every registered `domain/key@v<ABI>:<owner>` entry.
+- **Adopting `core/nami_profile` in other subsystems:** any vendor-neutral or vendor-specific logic kext (`QcomCameraVenus` sensor/CSIPHY/PLL/VCM tables under `"cam.sensor"`, DSI panel command tables under `"panel.dsi"`, or Exynos/Tensor/MediaTek GPU/PMIC/clock tables under `"gpu.mali"`, `"pmic.s2mpg"`, etc.) can define a versioned payload struct and call `nami_profile_find()` with zero changes to `core/`.
 
 ### 2.3 iOS build profiles
 

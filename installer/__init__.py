@@ -10,6 +10,7 @@ Zero proprietary Apple, Google, or Qualcomm files are ever shipped in this packa
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 __version__ = "0.1.0"
@@ -27,7 +28,18 @@ def default_data_dir() -> Path:
     env = os.environ.get("IOS27_INSTALLER_HOME", "").strip()
     if env:
         return Path(env).expanduser().resolve()
-    return Path.home() / "ios27-redfin-installer"
+    old = Path.home() / "ios27-redfin-installer"        # its name before the project was called NamiOS
+    return old if old.is_dir() else Path.home() / "NamiOS Installer"
+
+
+def bundled_dir() -> Path:
+    """The files the installer brings along: the repository, or what the packaged program unpacked."""
+    return REPO_ROOT
+
+
+def is_packaged() -> bool:
+    """True in the program people download, False when run from a source checkout."""
+    return bool(getattr(sys, "frozen", False))
 
 
 def default_pf27_dir() -> Path:

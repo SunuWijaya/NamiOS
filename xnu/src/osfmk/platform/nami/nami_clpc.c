@@ -33,6 +33,64 @@
 #include <kern/sched.h>         /* CONFIG_SCHED_EDGE (from __AMP__) */
 #include <kern/thread_group.h>
 
+#if defined(ARM64_BOARD_CONFIG_SWEET) && CONFIG_SCHED_EDGE
+#include <kern/sched_clutch.h>
+#include <kern/processor.h>
+#include <kern/misc_protos.h>
+#include <pexpert/pexpert.h>
+
+/*
+ * KRN-07 / SYS-52: Edge scheduler default-pset fallback, UI pin policy, and psets report
+ * (extracted from osfmk/kern/sched_clutch.c to keep Apple scheduler diffs minimal).
+ */
+int sweet_edge_p_buckets = (1 << TH_BUCKET_FIXPRI) | (1 << TH_BUCKET_SHARE_FG);
+int sweet_edge_p_pin = 15;
+
+void sweet_edge_boot_args_init(void);
+void
+sweet_edge_boot_args_init(void)
+{
+	PE_parse_boot_argn("sweetedgep", &sweet_edge_p_buckets, sizeof(sweet_edge_p_buckets));
+	sweet_edge_p_buckets &= 0x3f;
+	PE_parse_boot_argn("sweetedgeppin", &sweet_edge_p_pin, sizeof(sweet_edge_p_pin));
+	sweet_edge_p_pin &= 0xf;
+}
+
+pset_id_t sweet_edge_default_pset_for(struct thread_group *tg, sched_bucket_t bucket);
+pset_id_t
+sweet_edge_default_pset_for(struct thread_group *tg, sched_bucket_t bucket)
+{
+	if (tg != NULL && (thread_group_get_id(tg) <= THREAD_GROUP_CELLULAR ||
+	    (thread_group_get_flags(tg) & THREAD_GROUP_FLAGS_EFFICIENT))) {
+		return sched_boot_pset->pset_id;
+	}
+	if (bucket < TH_BUCKET_SCHED_MAX &&
+	    (__atomic_load_n(&sweet_edge_p_buckets, __ATOMIC_RELAXED) & (1 << bucket))) {
+		pset_node_t node = pset_node_for_pset_type(PSET_AMP_P);
+		int id = node ? bitmap_first(&node->pset_map, MAX_PSETS) : -1;
+		if (id >= 0) {
+			return (pset_id_t)id;
+		}
+	}
+	return sched_boot_pset->pset_id;
+}
+
+int sweet_edge_psets_report(char *buf, size_t len);
+int
+sweet_edge_psets_report(char *buf, size_t len)
+{
+	int n = snprintf(buf, len, "psets %d p_buckets 0x%x |", sched_num_psets,
+	    __atomic_load_n(&sweet_edge_p_buckets, __ATOMIC_RELAXED));
+	for (int i = 0; i < sched_num_psets && n > 0 && (size_t)n < len; i++) {
+		processor_set_t pset = pset_for_id((pset_id_t)i);
+		n += snprintf(buf + n, len - (size_t)n, " pset %d type %c cluster %u cpus 0x%llx |", i,
+		    pset->pset_type == PSET_AMP_P ? 'P' : pset->pset_type == PSET_AMP_E ? 'E' : 'S',
+		    pset->cluster_id, (unsigned long long)pset->cpu_bitmask);
+	}
+	return n;
+}
+#endif /* ARM64_BOARD_CONFIG_SWEET && CONFIG_SCHED_EDGE */
+
 #if defined(SWEET_AMP) && SWEET_AMP && CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
 
 #include <sys/work_interval.h>
@@ -57,7 +115,6 @@ extern struct thread_group *task_coalition_get_thread_group(task_t task);       
 extern uint32_t task_coalition_focal_count(task_t task);                                        /* coalition.c */
 #include "nami_cpufreq.h"
 extern void proc_selfname(char *buf, int size);
-extern pset_id_t sweet_edge_default_pset_for(struct thread_group *tg, sched_bucket_t bucket);  /* sched_clutch.c */
 
 #define CLPC_DIAG       0x1
 #define CLPC_PLACE      0x2

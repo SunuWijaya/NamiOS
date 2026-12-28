@@ -5,6 +5,7 @@
 
 #include <sys/systm.h>
 #include <sys/errno.h>
+#include <kern/startup.h>
 #include <libkern/libkern.h>
 #include <os/atomic_private.h>
 #include "nami_startup.h"
@@ -61,8 +62,9 @@ nami_rootdev_open(const char *rd_name, int *dev_out)
 	return nami_kext_rootdev_open(rd_name, dev_out);
 }
 
-#define NAMI_STARTUP_MAX 128
+#define NAMI_STARTUP_MAX 192
 
+static int _Atomic nami_startup_early_done;
 static int _Atomic nami_startup_done;
 
 static int
@@ -76,6 +78,76 @@ nami_startup_cmp(const struct nami_startup_entry *a, const struct nami_startup_e
 	return strcmp(na, nb);
 }
 
+static size_t
+nami_startup_collect_range(const struct nami_startup_entry **out_list, size_t max_entries,
+    uint32_t min_rank, uint32_t max_rank, bool warn_misaligned)
+{
+	uintptr_t bytes = (uintptr_t)nami_startup_end - (uintptr_t)nami_startup_start;
+	if (warn_misaligned && (bytes % sizeof(struct nami_startup_entry) != 0)) {
+		printf("NAMI STARTUP: misaligned section size %lu (entry %zu)\n",
+		    (unsigned long)bytes, sizeof(struct nami_startup_entry));
+	}
+
+	const struct nami_startup_entry *raw[NAMI_STARTUP_MAX];
+	size_t raw_n = bytes / sizeof(struct nami_startup_entry);
+	if (raw_n > NAMI_STARTUP_MAX) {
+		printf("NAMI STARTUP: clamping %zu built-in entries to %u\n", raw_n, NAMI_STARTUP_MAX);
+		raw_n = NAMI_STARTUP_MAX;
+	}
+	for (size_t i = 0; i < raw_n; i++) {
+		raw[i] = &nami_startup_start[i];
+	}
+	if (raw_n < NAMI_STARTUP_MAX) {
+		raw_n += nami_kext_collect_startup_entries(&raw[raw_n], NAMI_STARTUP_MAX - raw_n);
+	}
+
+	size_t n = 0;
+	for (size_t i = 0; i < raw_n && n < max_entries; i++) {
+		const struct nami_startup_entry *e = raw[i];
+		if (e == NULL || e->fn == NULL) {
+			continue;
+		}
+		if (e->rank < min_rank || e->rank > max_rank) {
+			continue;
+		}
+		out_list[n++] = e;
+	}
+
+	/* Insertion sort by (rank, name). */
+	for (size_t i = 1; i < n; i++) {
+		const struct nami_startup_entry *cur = out_list[i];
+		size_t j = i;
+		while (j > 0 && nami_startup_cmp(cur, out_list[j - 1]) < 0) {
+			out_list[j] = out_list[j - 1];
+			j--;
+		}
+		out_list[j] = cur;
+	}
+	return n;
+}
+
+void
+nami_startup_run_early(void)
+{
+	if (os_atomic_xchg(&nami_startup_early_done, 1, acq_rel) != 0) {
+		return;
+	}
+
+	const struct nami_startup_entry *list[NAMI_STARTUP_MAX];
+	size_t n = nami_startup_collect_range(list, NAMI_STARTUP_MAX,
+	    0u, NAMI_STARTUP_RANK_PROFILE_MAX, true);
+	if (n == 0) {
+		return;
+	}
+	printf("NAMI STARTUP: running %zu early profile entries\n", n);
+	for (size_t i = 0; i < n; i++) {
+		const struct nami_startup_entry *e = list[i];
+		printf("NAMI STARTUP: [%u] %s\n", e->rank, e->name ? e->name : "?");
+		e->fn();
+	}
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_SECOND, nami_startup_run_early);
+
 void
 nami_startup_run(void)
 {
@@ -83,47 +155,20 @@ nami_startup_run(void)
 		return;
 	}
 
-	uintptr_t bytes = (uintptr_t)nami_startup_end - (uintptr_t)nami_startup_start;
-	if (bytes % sizeof(struct nami_startup_entry) != 0) {
-		printf("NAMI STARTUP: misaligned section size %lu (entry %zu)\n",
-		    (unsigned long)bytes, sizeof(struct nami_startup_entry));
-	}
-
-	size_t n = bytes / sizeof(struct nami_startup_entry);
-	if (n > NAMI_STARTUP_MAX) {
-		printf("NAMI STARTUP: clamping %zu entries to %u\n", n, NAMI_STARTUP_MAX);
-		n = NAMI_STARTUP_MAX;
-	}
+	/* Defensive fallback: ensure early profile entries ran even if called out of order. */
+	nami_startup_run_early();
 
 	const struct nami_startup_entry *list[NAMI_STARTUP_MAX];
-	for (size_t i = 0; i < n; i++) {
-		list[i] = &nami_startup_start[i];
-	}
-	if (n < NAMI_STARTUP_MAX) {
-		n += nami_kext_collect_startup_entries(&list[n], NAMI_STARTUP_MAX - n);
-	}
+	size_t n = nami_startup_collect_range(list, NAMI_STARTUP_MAX,
+	    NAMI_STARTUP_RANK_PROFILE_MAX + 1u, 0xffffffffu, false);
 	if (n == 0) {
 		printf("NAMI STARTUP: 0 entries\n");
 		return;
 	}
 
-	/* Insertion sort by (rank, name). */
-	for (size_t i = 1; i < n; i++) {
-		const struct nami_startup_entry *cur = list[i];
-		size_t j = i;
-		while (j > 0 && nami_startup_cmp(cur, list[j - 1]) < 0) {
-			list[j] = list[j - 1];
-			j--;
-		}
-		list[j] = cur;
-	}
-
 	printf("NAMI STARTUP: running %zu entries\n", n);
 	for (size_t i = 0; i < n; i++) {
 		const struct nami_startup_entry *e = list[i];
-		if (e->fn == NULL) {
-			continue;
-		}
 		printf("NAMI STARTUP: [%u] %s\n", e->rank, e->name ? e->name : "?");
 		e->fn();
 	}

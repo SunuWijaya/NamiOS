@@ -582,6 +582,7 @@ def build_device_kexts(
     repo_root: Path = REPO_ROOT,
     verify_sync: bool = True,
     only: list[str] | None = None,
+    extra_defines: list[str] | None = None,
     jobs: int = 0,
     verbose: bool = False,
 ) -> dict:
@@ -637,6 +638,7 @@ def build_device_kexts(
             xnu_build_dir=xnu_build_dir,
             bundle_meta=(name, version),
             include_dirs=include_dirs,
+            defines=extra_defines,
             extra_cflags=extra_cflags,
             in_tree=in_tree,
             check_meta=True,

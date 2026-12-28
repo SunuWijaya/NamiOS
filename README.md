@@ -78,19 +78,15 @@ As of 28 December 2026, on the Pixel 5. Details per part: [docs/devices/redfin.m
 
 ## Install it
 
-You need a Pixel 5 with an unlocked bootloader, Linux or WSL2 with 55 GiB free, the iOS 27.3 IPSW for the iPhone 11 Pro, and the
-Pixel 5's stock firmware.
+You need a Pixel 5 with an unlocked bootloader, a computer with Windows, macOS or Linux and 55 GiB free, the iOS 27.3 IPSW for the
+iPhone 11 Pro, and the Pixel 5's stock firmware.
 
-```bash
-git clone https://github.com/DenialOfGravity/NamiOS && cd NamiOS
-./installer/ios27-installer ui        # web page; or "guide" for the command line
-```
+Download the installer from the **[website](https://denialofgravity.github.io/NamiOS/download.html)** and open it. It gets the kernel and kexts by
+itself, builds the system from your files, and can swap kexts later. Try the result from RAM before you install it. Releases are made now and
+then, so the newest one can lack things listed above.
 
-Put `namios-oss-*.tar.gz` and `namios-kexts-redfin-*.tar.gz` from the same [release](https://github.com/DenialOfGravity/NamiOS/releases) in the
-inputs folder, so you do not have to compile anything. Try the result from RAM before you install it. Releases are made now and then, so the newest
-one can lack things listed above.
-
-Full guide: **[installer/README.md](installer/README.md)**. If it does not start, `ios27-installer report` collects the logs with private data removed.
+Full guide, and the command line: **[installer/README.md](installer/README.md)**. If NamiOS does not start, the installer's Help page collects the logs with private data
+removed.
 
 ## Port it to your phone
 

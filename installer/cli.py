@@ -243,7 +243,6 @@ def cmd_build(args: argparse.Namespace) -> int:
         kext_paths=kext_files,
         repo_root=REPO_ROOT,
         pf27_dir=Path(args.pf27).expanduser() if args.pf27 else None,
-        keep_stage=args.keep_stage,
         dtb_path=dtb_path,
     )
     summary = run_build(cfg)
@@ -412,6 +411,12 @@ def cmd_clean(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_selftest(_args: argparse.Namespace) -> int:
+    from .selftest import run
+
+    return 0 if run() else 1
+
+
 def cmd_ui(args: argparse.Namespace) -> int:
     from .server import serve_ui
 
@@ -497,7 +502,6 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--gzip-level", type=int, default=1, choices=range(1, 10), help="Gzip level for TWRP chunks (default: 1)")
     sp.add_argument("--extra-bootarg", action="append", help="Append/override an XNU boot-arg (repeatable)")
     sp.add_argument("--pf27", help="Optional local PF27 builds directory")
-    sp.add_argument("--keep-stage", action="store_true", help="Keep rootfs-stage directory after packing APFS")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_build)
 
@@ -557,8 +561,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_clean)
 
+    # selftest
+    sp = sub.add_parser("selftest", help="Check that the installer works on this computer (no phone, network or files needed)")
+    sp.set_defaults(func=cmd_selftest)
+
     # ui
-    sp = sub.add_parser("ui", help="Launch the user-friendly local Web UI")
+    sp = sub.add_parser("ui", help="Open the installer's window")
     sp.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     sp.add_argument("--port", type=int, default=8766, help="Port (default: 8766; 0 = auto)")
     sp.add_argument("--inputs", "-i", help="Folder for dropped proprietary files")

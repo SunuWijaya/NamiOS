@@ -1,0 +1,5 @@
+# What installer/packaging/build.py needs; the installer itself uses only Python's standard library
+pyinstaller==6.16.0
+certifi
+pillow
+ziglang

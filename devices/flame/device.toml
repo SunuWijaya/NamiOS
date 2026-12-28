@@ -67,6 +67,9 @@ touchid = false
 mesa_type = 0
 backlight_node = true
 
+[storage]
+ab_backend = "qcom_gpt"
+
 [boot]
 fish = "flame"
 partition_size = 67108864  # 0x04000000 (64 MiB)

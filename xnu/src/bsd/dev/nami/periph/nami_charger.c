@@ -35,6 +35,7 @@
 #include <mach/mach_time.h>
 extern void IOSleep(unsigned milliseconds);
 #include "nami_spmi.h"
+#include "nami_qcom_pmic_profile.h"
 #include "nami_charge_model.h"
 #include "nami_fdt.h"
 #include "nami_kpi.h"
@@ -112,130 +113,168 @@ chg_probe_fdt_once(void)
 		__atomic_store_n(&chg_probe_lock, 0u, __ATOMIC_RELEASE);
 		return ok;
 	}
-	if (!nami_fdt_available()) {
-		printf("SWEET CHG: no live FDT, skipping\n");
-		__atomic_store_n(&chg_hw.probed, true, __ATOMIC_RELEASE);
-		__atomic_store_n(&chg_probe_lock, 0u, __ATOMIC_RELEASE);
-		return false;
-	}
-	nami_fdt_node_t smb = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-smb5");
-	if (smb == NAMI_FDT_NODE_INVALID || !chg_fdt_pmic_sid(smb, &chg_hw.smb_sid)) {
-		printf("SWEET CHG: no qcom,qpnp-smb5 in FDT, skipping\n");
-		__atomic_store_n(&chg_hw.probed, true, __ATOMIC_RELEASE);
-		__atomic_store_n(&chg_probe_lock, 0u, __ATOMIC_RELEASE);
-		return false;
-	}
-	for (nami_fdt_node_t ch = nami_fdt_first_child(smb); ch != NAMI_FDT_NODE_INVALID;
-	    ch = nami_fdt_next_sibling(ch)) {
-		uint32_t base = 0;
-		if (!nami_fdt_get_u32_index(ch, "reg", 0, &base) || base > 0xff00u) {
-			continue;
-		}
-		if (nami_fdt_node_name_has_prefix(ch, "qcom,chgr@")) {
-			chg_hw.chgr_base = base;
-		} else if (nami_fdt_node_name_has_prefix(ch, "qcom,dcdc@")) {
-			chg_hw.dcdc_base = base;
-		} else if (nami_fdt_node_name_has_prefix(ch, "qcom,batif@")) {
-			chg_hw.batif_base = base;
-		} else if (nami_fdt_node_name_has_prefix(ch, "qcom,usb@")) {
-			chg_hw.usb_base = base;
-		} else if (nami_fdt_node_name_has_prefix(ch, "qcom,dc@")) {
-			chg_hw.dc_base = base;
-		} else if (nami_fdt_node_name_has_prefix(ch, "qcom,typec@")) {
-			chg_hw.typec_base = base;
-		} else if (nami_fdt_node_name_has_prefix(ch, "qcom,misc@")) {
-			chg_hw.misc_base = base;
-		}
-	}
-	if (chg_hw.chgr_base == 0 || chg_hw.usb_base == 0) {
-		printf("SWEET CHG: qcom,qpnp-smb5 missing chgr/usb children in FDT, skipping\n");
-		__atomic_store_n(&chg_hw.probed, true, __ATOMIC_RELEASE);
-		__atomic_store_n(&chg_probe_lock, 0u, __ATOMIC_RELEASE);
-		return false;
-	}
-
-	/* Optional PDPHY on same PMIC. */
-	nami_fdt_node_t pd = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-pdphy");
-	if (pd != NAMI_FDT_NODE_INVALID) {
-		unsigned psid = 0;
-		uint32_t pbase = 0;
-		if (chg_fdt_pmic_sid(pd, &psid) && psid == chg_hw.smb_sid &&
-		    nami_fdt_get_u32_index(pd, "reg", 0, &pbase) && pbase <= 0xff00u) {
-			chg_hw.has_pdphy = true;
-			chg_hw.pdphy_base = pbase;
-		}
-	}
-
-	/* Optional BCL v5. */
-	nami_fdt_node_t bcl = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,bcl-v5");
-	if (bcl != NAMI_FDT_NODE_INVALID) {
-		unsigned bsid = 0;
-		uint32_t bbase = 0;
-		if (chg_fdt_pmic_sid(bcl, &bsid) &&
-		    nami_fdt_get_u32_index(bcl, "reg", 0, &bbase) && bbase <= 0xff00u) {
-			chg_hw.has_bcl = true;
-			chg_hw.bcl_sid = bsid;
-			chg_hw.bcl_base = bbase;
-		}
-	}
-
-	/* Optional QG fuel gauge + batt-therm ADC5 channel. */
 	chg_hw.adc_therm_ch = 0xffu;
 	chg_hw.adc_vbat_ch  = 0xffu;
 	chg_hw.adc_vusb_ch  = 0xffu;
-	nami_fdt_node_t qg = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-qg");
-	if (qg != NAMI_FDT_NODE_INVALID && chg_fdt_pmic_sid(qg, &chg_hw.qg_sid)) {
-		for (nami_fdt_node_t ch = nami_fdt_first_child(qg); ch != NAMI_FDT_NODE_INVALID;
-		    ch = nami_fdt_next_sibling(ch)) {
-			uint32_t base = 0;
-			if (!nami_fdt_get_u32_index(ch, "reg", 0, &base) || base > 0xff00u) {
-				continue;
-			}
-			if (nami_fdt_node_name_has_prefix(ch, "qcom,qgauge@")) {
-				chg_hw.qg_base = base;
-				chg_hw.has_qg = true;
-			} else if (nami_fdt_node_name_has_prefix(ch, "qcom,qg-sdam@")) {
-				chg_hw.sdam_base = base;
+
+	/* Seed PMIC layout from registered pmic.qcom data profile (SYS-53). */
+	struct nami_profile_info pinfo;
+	memset(&pinfo, 0, sizeof(pinfo));
+	const struct nami_qcom_pmic_profile *prof =
+	    nami_qcom_pmic_profile_lookup(nami_board_codename(), nami_board_soc(), &pinfo);
+	bool from_prof = false;
+	if (prof != NULL && prof->charger_sid != NAMI_QCOM_PMIC_SID_NONE &&
+	    prof->chgr_base != 0 && prof->usb_base != 0) {
+		from_prof = true;
+		chg_hw.smb_sid    = prof->charger_sid;
+		chg_hw.chgr_base  = prof->chgr_base;
+		chg_hw.dcdc_base  = prof->dcdc_base;
+		chg_hw.batif_base = prof->batif_base;
+		chg_hw.usb_base   = prof->usb_base;
+		chg_hw.dc_base    = prof->dc_base;
+		chg_hw.typec_base = prof->typec_base;
+		chg_hw.misc_base  = prof->misc_base;
+		if (prof->pdphy_base != 0) {
+			chg_hw.has_pdphy  = true;
+			chg_hw.pdphy_base = prof->pdphy_base;
+		}
+		if (prof->bcl_sid != NAMI_QCOM_PMIC_SID_NONE && prof->bcl_base != 0) {
+			chg_hw.has_bcl  = true;
+			chg_hw.bcl_sid  = prof->bcl_sid;
+			chg_hw.bcl_base = prof->bcl_base;
+		}
+		if (prof->adc_sid != NAMI_QCOM_PMIC_SID_NONE && prof->adc_base != 0) {
+			chg_hw.has_adc      = true;
+			chg_hw.adc_sid      = prof->adc_sid;
+			chg_hw.adc_base     = prof->adc_base;
+			chg_hw.adc_therm_ch = prof->adc_therm_ch;
+			chg_hw.adc_vbat_ch  = prof->adc_vbat_ch;
+			chg_hw.adc_vusb_ch  = prof->adc_vusb_ch;
+		}
+		if (prof->qg_sid != NAMI_QCOM_PMIC_SID_NONE && prof->qg_base != 0) {
+			chg_hw.has_qg    = true;
+			chg_hw.qg_sid    = prof->qg_sid;
+			chg_hw.qg_base   = prof->qg_base;
+			chg_hw.sdam_base = prof->qg_sdam_base;
+		}
+	}
+
+	/* Refine/override with live FDT bindings when present. */
+	bool from_fdt = false;
+	if (nami_fdt_available()) {
+		nami_fdt_node_t smb = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-smb5");
+		if (smb != NAMI_FDT_NODE_INVALID && chg_fdt_pmic_sid(smb, &chg_hw.smb_sid)) {
+			from_fdt = true;
+			for (nami_fdt_node_t ch = nami_fdt_first_child(smb); ch != NAMI_FDT_NODE_INVALID;
+			    ch = nami_fdt_next_sibling(ch)) {
+				uint32_t base = 0;
+				if (!nami_fdt_get_u32_index(ch, "reg", 0, &base) || base > 0xff00u) {
+					continue;
+				}
+				if (nami_fdt_node_name_has_prefix(ch, "qcom,chgr@")) {
+					chg_hw.chgr_base = base;
+				} else if (nami_fdt_node_name_has_prefix(ch, "qcom,dcdc@")) {
+					chg_hw.dcdc_base = base;
+				} else if (nami_fdt_node_name_has_prefix(ch, "qcom,batif@")) {
+					chg_hw.batif_base = base;
+				} else if (nami_fdt_node_name_has_prefix(ch, "qcom,usb@")) {
+					chg_hw.usb_base = base;
+				} else if (nami_fdt_node_name_has_prefix(ch, "qcom,dc@")) {
+					chg_hw.dc_base = base;
+				} else if (nami_fdt_node_name_has_prefix(ch, "qcom,typec@")) {
+					chg_hw.typec_base = base;
+				} else if (nami_fdt_node_name_has_prefix(ch, "qcom,misc@")) {
+					chg_hw.misc_base = base;
+				}
 			}
 		}
-		int tidx = nami_fdt_stringlist_index(qg, "io-channel-names", "batt-therm");
-		if (tidx >= 0) {
-			uint32_t adc_ph = 0, ch_id = 0;
-			if (nami_fdt_get_u32_index(qg, "io-channels", (uint32_t)tidx * 2u, &adc_ph) &&
-			    nami_fdt_get_u32_index(qg, "io-channels", (uint32_t)tidx * 2u + 1u, &ch_id)) {
-				nami_fdt_node_t adcn = nami_fdt_find_phandle(adc_ph);
-				unsigned asid = 0;
-				uint32_t abase = 0;
-				if (adcn != NAMI_FDT_NODE_INVALID && chg_fdt_pmic_sid(adcn, &asid) &&
-				    nami_fdt_get_u32_index(adcn, "reg", 0, &abase) && abase <= 0xff00u) {
-					chg_hw.has_adc = true;
-					chg_hw.adc_sid = asid;
-					chg_hw.adc_base = abase;
-					chg_hw.adc_therm_ch = ch_id;
-					for (nami_fdt_node_t ac = nami_fdt_first_child(adcn);
-					    ac != NAMI_FDT_NODE_INVALID; ac = nami_fdt_next_sibling(ac)) {
-						const char *lbl = nami_fdt_get_string(ac, "label");
-						uint32_t areg = 0;
-						if (!lbl || !nami_fdt_get_u32_index(ac, "reg", 0, &areg)) {
-							continue;
-						}
-						if (strcmp(lbl, "vbat_sns") == 0) {
-							chg_hw.adc_vbat_ch = areg;
-						} else if (strcmp(lbl, "usb_in_v_div_16") == 0) {
-							chg_hw.adc_vusb_ch = areg;
+
+		/* Optional PDPHY on same PMIC. */
+		nami_fdt_node_t pd = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-pdphy");
+		if (pd != NAMI_FDT_NODE_INVALID) {
+			unsigned psid = 0;
+			uint32_t pbase = 0;
+			if (chg_fdt_pmic_sid(pd, &psid) && psid == chg_hw.smb_sid &&
+			    nami_fdt_get_u32_index(pd, "reg", 0, &pbase) && pbase <= 0xff00u) {
+				chg_hw.has_pdphy = true;
+				chg_hw.pdphy_base = pbase;
+			}
+		}
+
+		/* Optional BCL v5. */
+		nami_fdt_node_t bcl = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,bcl-v5");
+		if (bcl != NAMI_FDT_NODE_INVALID) {
+			unsigned bsid = 0;
+			uint32_t bbase = 0;
+			if (chg_fdt_pmic_sid(bcl, &bsid) &&
+			    nami_fdt_get_u32_index(bcl, "reg", 0, &bbase) && bbase <= 0xff00u) {
+				chg_hw.has_bcl = true;
+				chg_hw.bcl_sid = bsid;
+				chg_hw.bcl_base = bbase;
+			}
+		}
+
+		/* Optional QG fuel gauge + batt-therm ADC5 channel. */
+		nami_fdt_node_t qg = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-qg");
+		if (qg != NAMI_FDT_NODE_INVALID && chg_fdt_pmic_sid(qg, &chg_hw.qg_sid)) {
+			for (nami_fdt_node_t ch = nami_fdt_first_child(qg); ch != NAMI_FDT_NODE_INVALID;
+			    ch = nami_fdt_next_sibling(ch)) {
+				uint32_t base = 0;
+				if (!nami_fdt_get_u32_index(ch, "reg", 0, &base) || base > 0xff00u) {
+					continue;
+				}
+				if (nami_fdt_node_name_has_prefix(ch, "qcom,qgauge@")) {
+					chg_hw.qg_base = base;
+					chg_hw.has_qg = true;
+				} else if (nami_fdt_node_name_has_prefix(ch, "qcom,qg-sdam@")) {
+					chg_hw.sdam_base = base;
+				}
+			}
+			int tidx = nami_fdt_stringlist_index(qg, "io-channel-names", "batt-therm");
+			if (tidx >= 0) {
+				uint32_t adc_ph = 0, ch_id = 0;
+				if (nami_fdt_get_u32_index(qg, "io-channels", (uint32_t)tidx * 2u, &adc_ph) &&
+				    nami_fdt_get_u32_index(qg, "io-channels", (uint32_t)tidx * 2u + 1u, &ch_id)) {
+					nami_fdt_node_t adcn = nami_fdt_find_phandle(adc_ph);
+					unsigned asid = 0;
+					uint32_t abase = 0;
+					if (adcn != NAMI_FDT_NODE_INVALID && chg_fdt_pmic_sid(adcn, &asid) &&
+					    nami_fdt_get_u32_index(adcn, "reg", 0, &abase) && abase <= 0xff00u) {
+						chg_hw.has_adc = true;
+						chg_hw.adc_sid = asid;
+						chg_hw.adc_base = abase;
+						chg_hw.adc_therm_ch = ch_id;
+						for (nami_fdt_node_t ac = nami_fdt_first_child(adcn);
+						    ac != NAMI_FDT_NODE_INVALID; ac = nami_fdt_next_sibling(ac)) {
+							const char *lbl = nami_fdt_get_string(ac, "label");
+							uint32_t areg = 0;
+							if (!lbl || !nami_fdt_get_u32_index(ac, "reg", 0, &areg)) {
+								continue;
+							}
+							if (strcmp(lbl, "vbat_sns") == 0) {
+								chg_hw.adc_vbat_ch = areg;
+							} else if (strcmp(lbl, "usb_in_v_div_16") == 0) {
+								chg_hw.adc_vusb_ch = areg;
+							}
 						}
 					}
 				}
 			}
 		}
-	}
-	/* Also check SMB5 io-channels for usb_in_voltage if ADC5 child label wasn't found. */
-	if (chg_hw.has_adc && chg_hw.adc_vusb_ch == 0xffu) {
-		int uidx = nami_fdt_stringlist_index(smb, "io-channel-names", "usb_in_voltage");
-		uint32_t uch = 0;
-		if (uidx >= 0 && nami_fdt_get_u32_index(smb, "io-channels", (uint32_t)uidx * 2u + 1u, &uch)) {
-			chg_hw.adc_vusb_ch = uch;
+		if (smb != NAMI_FDT_NODE_INVALID && chg_hw.has_adc && chg_hw.adc_vusb_ch == 0xffu) {
+			int uidx = nami_fdt_stringlist_index(smb, "io-channel-names", "usb_in_voltage");
+			uint32_t uch = 0;
+			if (uidx >= 0 && nami_fdt_get_u32_index(smb, "io-channels", (uint32_t)uidx * 2u + 1u, &uch)) {
+				chg_hw.adc_vusb_ch = uch;
+			}
 		}
+	}
+
+	if (chg_hw.chgr_base == 0 || chg_hw.usb_base == 0) {
+		printf("SWEET CHG: no pmic.qcom profile or FDT qcom,qpnp-smb5, skipping\n");
+		__atomic_store_n(&chg_hw.probed, true, __ATOMIC_RELEASE);
+		__atomic_store_n(&chg_probe_lock, 0u, __ATOMIC_RELEASE);
+		return false;
 	}
 
 	/* Register ONLY FDT-discovered SPMI ranges (read + writable charger regs + ADC5 quiet writes). */
@@ -284,10 +323,13 @@ chg_probe_fdt_once(void)
 		    chg_fcc_max_ma(), sweet_charge_profile()->fv_max_mv);
 	}
 
+	const char *bind_src = (from_prof && from_fdt) ? "profile+fdt" :
+	    (from_prof ? "profile" : "fdt");
 	chg_hw.ok = true;
 	__atomic_store_n(&chg_hw.probed, true, __ATOMIC_RELEASE);
 	__atomic_store_n(&chg_probe_lock, 0u, __ATOMIC_RELEASE);
-	printf("SWEET CHG: FDT bound smb5=%u:%#x/%#x bcl=%u:%#x adc=%u:%#x(therm=%#x) qg=%u:%#x (fcc=%umA fv=%umV)\n",
+	printf("SWEET CHG: %s(%s) bound smb5=%u:%#x/%#x bcl=%u:%#x adc=%u:%#x(therm=%#x) qg=%u:%#x (fcc=%umA fv=%umV)\n",
+	    bind_src, (from_prof && pinfo.owner) ? pinfo.owner : "none",
 	    chg_hw.smb_sid, chg_hw.chgr_base, chg_hw.usb_base,
 	    chg_hw.bcl_sid, chg_hw.bcl_base,
 	    chg_hw.adc_sid, chg_hw.adc_base, chg_hw.adc_therm_ch,

@@ -1004,7 +1004,7 @@ sweet_vmmu_k_status(uint32_t *maps, uint64_t *bytes, uint32_t *fsr, uint64_t *fa
  * Register values match phone/video/smmu.c (R_TCR/R_TCR2/R_MAIR0/R_SCTLR) proven on redfin's apps_smmu.
  * CBAR/CBA2R/SMR/S2CR are left as ABL programmed them (CBAR 0x1f000, CBA2R 0x1 AArch64).
  */
-#define MDP_IOVA_BASE       0x40000000ULL       /* DSP-06: L1[1] 1 GiB window (16 x 64 MB slots -> supports 4K/12MP) */
+#define MDP_DYN_IOVA_START  0x40000000ULL       /* DSP-06: L1[1] 1 GiB virtual IOVA window (16 x 64 MB slots) */
 #define MDP_SLOTS           16u
 #define MDP_SLOT_STRIDE     0x04000000ULL       /* 64 MB per slot -> 0x40000000..0x7fffffff */
 #define MDP_L3_BASE_IDX     0u
@@ -1121,7 +1121,7 @@ mdp_fault_check_locked(void)
 static uint64_t *
 mdp_pte_locked(uint64_t iova, bool alloc)
 {
-	if (iova < MDP_IOVA_BASE || iova >= MDP_IOVA_BASE + MDP_SLOTS * MDP_SLOT_STRIDE) {
+	if (iova < MDP_DYN_IOVA_START || iova >= MDP_DYN_IOVA_START + MDP_SLOTS * MDP_SLOT_STRIDE) {
 		return NULL;
 	}
 	unsigned l2i = (unsigned)((iova >> 21) & 511);
@@ -1178,7 +1178,7 @@ mdp_slot_clear_locked(uint32_t s, bool flush)
 	if (mdp_slots[s].pin == NULL) {
 		return NULL;
 	}
-	uint64_t iova = MDP_IOVA_BASE + (uint64_t)s * MDP_SLOT_STRIDE;
+	uint64_t iova = MDP_DYN_IOVA_START + (uint64_t)s * MDP_SLOT_STRIDE;
 	mdp_set_ptes_locked(iova, mdp_slots[s].len, NULL, false);
 	if (flush && mdp_mmu_on) {
 		mdp_tlb_flush_locked();
@@ -1376,7 +1376,7 @@ sweet_mdpmmu_acquire_opts(uint32_t surf_id, uint64_t mem_key, bool writable, uin
 	lck_mtx_lock(&sweet_mdpmmu_lock);
 	for (uint32_t i = 0; i < MDP_SLOTS; i++) {
 		if (mdp_slots[i].pin != NULL && mdp_slots[i].surf_id == surf_id && mdp_slots[i].mem_key == mem_key) {
-			uint64_t iova = MDP_IOVA_BASE + (uint64_t)i * MDP_SLOT_STRIDE;
+			uint64_t iova = MDP_DYN_IOVA_START + (uint64_t)i * MDP_SLOT_STRIDE;
 			if (writable && !mdp_slots[i].writable) {
 				int rc = mdp_set_ptes_locked(iova, mdp_slots[i].len, mdp_slots[i].pin, true);
 				if (rc != 0) {
@@ -1413,7 +1413,7 @@ sweet_mdpmmu_acquire_opts(uint32_t surf_id, uint64_t mem_key, bool writable, uin
 	/* Re-check in case another thread mapped it while we pinned. */
 	for (uint32_t i = 0; i < MDP_SLOTS; i++) {
 		if (mdp_slots[i].pin != NULL && mdp_slots[i].surf_id == surf_id && mdp_slots[i].mem_key == mem_key) {
-			uint64_t iova = MDP_IOVA_BASE + (uint64_t)i * MDP_SLOT_STRIDE;
+			uint64_t iova = MDP_DYN_IOVA_START + (uint64_t)i * MDP_SLOT_STRIDE;
 			if (writable && !mdp_slots[i].writable) {
 				int rc = mdp_set_ptes_locked(iova, mdp_slots[i].len, mdp_slots[i].pin, true);
 				if (rc != 0) {
@@ -1452,7 +1452,7 @@ sweet_mdpmmu_acquire_opts(uint32_t surf_id, uint64_t mem_key, bool writable, uin
 		return ENOSPC;
 	}
 	uint32_t s = (uint32_t)victim;
-	uint64_t iova = MDP_IOVA_BASE + (uint64_t)s * MDP_SLOT_STRIDE;
+	uint64_t iova = MDP_DYN_IOVA_START + (uint64_t)s * MDP_SLOT_STRIDE;
 	void *old_pin = NULL;
 	if (mdp_slots[s].pin != NULL) {
 		old_pin = mdp_slot_clear_locked(s, false);

@@ -60,6 +60,11 @@ ALLOWED = {
     'tasks/SYS-04.md',                      # its branch has rewritten the brief: an edit here only makes a conflict
     'tools/agent/test_hk05.py', 'tools/agent/test_agt07.py', 'tools/agent/test_agt09.py',
 }
+# single old names that are right where they are (owner, 2026-12-28); any other old name in these files still counts
+ALLOWED_HERE = {
+    ('.gitignore', 'phone/hmetal/redfin'),                      # build output left by worktrees from before the rename
+    ('installer/tests/test_report.py', 'kern.sweet_shimlog'),   # a kernel log line as phones with older kernels print it
+}
 HISTORY = re.compile(r'^(docs/learnings/|tasks/archive/|tasks/INDEX\.md$|tasks/.*\.patch$|tools/hooks/|xnu/|state/|private/)')
 LOG = '## Result log'
 HINT = re.compile(r'sweet|hakios|hmetal|redwood|flame|MiniIO', re.I)       # every old name has one of these: skip other lines fast
@@ -179,7 +184,8 @@ def check(files=None):
     for f in files:
         text = read(f)
         if text is not None:
-            out += [(os.path.relpath(f, REPO), *x) for x in names.left(split_task(f, text)[0])]
+            rel = os.path.relpath(f, REPO)
+            out += [(rel, i, o, n) for i, o, n in names.left(split_task(f, text)[0]) if (rel, o) not in ALLOWED_HERE]
     return out
 
 

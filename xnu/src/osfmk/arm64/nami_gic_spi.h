@@ -19,6 +19,9 @@ extern "C" {
 /* Tiny accessors provided by pexpert/arm/pe_fiq.c */
 vm_offset_t sweet_gic_gicd_base(void);
 vm_offset_t sweet_gic_pe_base(void);
+void nami_gic_set_gicr_info(vm_offset_t va_base, uint64_t phys_base, vm_offset_t size, vm_offset_t stride);
+bool nami_gic_get_gicr_info(vm_offset_t *va_base_out, uint64_t *phys_base_out, vm_offset_t *size_out, vm_offset_t *stride_out);
+void nami_gic_register_cpu_resume_hook(void (*fn)(vm_offset_t gicr_pe_base));
 
 /* pe_init_fiq() hooks implemented in osfmk/platform/nami/nami_gic_spi.c */
 void nami_gic_init_vtimer(DTEntry entry);

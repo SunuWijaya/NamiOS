@@ -12,6 +12,9 @@
 #include <stdint.h>
 #include <kern/misc_protos.h>
 #include <pexpert/arm64/boot.h>
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+#include <pexpert/arm64/nami_board.h>
+#endif
 
 static volatile uint32_t *early_fb;
 static unsigned int early_width, early_height, early_stride_px;
@@ -182,5 +185,56 @@ sweet_early_disable(void)
 {
 	early_disabled = 1;
 	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+int
+nami_resolve_cpu_cluster_type(int dt_cluster_type, uint64_t phys_id, uint32_t cpu_id,
+    uint32_t amp_on, int ampp_present, uint32_t amp_first_p)
+{
+	int cluster_type = dt_cluster_type;
+	if (!amp_on) {
+		cluster_type = 0;
+	} else if (ampp_present) {
+		cluster_type = (cpu_id >= amp_first_p) ? 'P' : 'E';
+	} else if (cluster_type != 'E' && cluster_type != 'P' && cluster_type != 'M') {
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+		int fdt_ct = nami_board_cpu_cluster_type(phys_id, cpu_id);
+		cluster_type = (fdt_ct >= 0) ? fdt_ct : 0;
+#else
+		(void)phys_id;
+		cluster_type = 0;
+#endif
+	}
+#if !HAS_MCORE
+	if (cluster_type == 'M') {
+		cluster_type = 'P';
+	}
+#endif
+	return cluster_type;
+}
+
+uint32_t
+nami_resolve_phys_cluster_id(uint32_t default_id, uint64_t phys_id, uint32_t cpu_id,
+    uint32_t amp_on, int ampp_present, uint32_t max_phy_id)
+{
+	uint32_t phys_cluster_id = default_id;
+#if defined(ARM64_BOARD_CONFIG_NAMI) && (MAX_CPU_CLUSTERS > 2)
+	if (amp_on && !ampp_present) {
+		int tier = nami_board_cpu_tier_index(phys_id, cpu_id);
+		if (tier >= 0) {
+			phys_cluster_id = (uint32_t)tier;
+			if (phys_cluster_id > max_phy_id) {
+				phys_cluster_id = max_phy_id;
+			}
+		}
+	}
+#else
+	(void)phys_id;
+	(void)cpu_id;
+	(void)amp_on;
+	(void)ampp_present;
+	(void)max_phy_id;
+#endif
+	return phys_cluster_id;
 }
 #endif /* SWEET */

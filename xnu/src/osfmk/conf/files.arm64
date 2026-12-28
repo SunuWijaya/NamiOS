@@ -44,6 +44,7 @@ osfmk/arm64/bzero.s standard
 osfmk/platform/nami/nami_early.c	standard
 osfmk/platform/nami/nami_fbcon.c	standard
 osfmk/platform/nami/nami_gic_spi.c	standard
+osfmk/platform/nami/nami_gic_its.c	standard
 osfmk/platform/nami/nami_apfs_mach.c	standard
 osfmk/platform/nami/nami_emulate.c	standard
 osfmk/platform/nami/nami_prof.c	standard

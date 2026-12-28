@@ -18,6 +18,7 @@
 #include "nami_sysctl.h"
 #include <mach/mach_time.h>
 #include "nami_spmi.h"
+#include "nami_qcom_pmic_profile.h"
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
 #include "nami_tlmm.h"
@@ -740,146 +741,209 @@ keys_fdt_pmic_sid(nami_fdt_node_t node, unsigned *out_sid)
 static bool
 keys_probe_fdt(void)
 {
-	if (!nami_fdt_available()) {
-		printf("SWEET KEYS: no live FDT, skipping\n");
-		return false;
-	}
-
-	/* 1. PON block (qcom,qpnp-power-on on downstream Android DT; qcom,pm8916-pon upstream). */
-	nami_fdt_node_t pon = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-power-on");
-	if (pon == NAMI_FDT_NODE_INVALID) {
-		pon = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,pm8916-pon");
-	}
-	if (pon != NAMI_FDT_NODE_INVALID) {
-		unsigned sid = 0;
-		uint32_t base = 0;
-		if (keys_fdt_pmic_sid(pon, &sid) &&
-		    nami_fdt_get_u32_index(pon, "reg", 0, &base) && base <= 0xff00u) {
+	/* Seed default PMIC key/wake layout from registered pmic.qcom profile (SYS-53). */
+	struct nami_profile_info pinfo;
+	memset(&pinfo, 0, sizeof(pinfo));
+	const struct nami_qcom_pmic_profile *prof =
+	    nami_qcom_pmic_profile_lookup(nami_board_codename(), nami_board_soc(), &pinfo);
+	bool from_prof = false;
+	if (prof != NULL) {
+		from_prof = true;
+		keys_ee = prof->spmi_ee;
+		if (prof->pdc_pmic_pin < 128u) {
+			keys_pdc_pin = prof->pdc_pmic_pin;
+			keys_pdc_pin_found = true;
+		}
+		if (prof->pon_sid != NAMI_QCOM_PMIC_SID_NONE && prof->pon_base != 0) {
 			keys_pon_present = true;
-			keys_pon_sid = sid;
-			keys_pon_base = (uint16_t)base;
+			keys_pon_sid = prof->pon_sid;
+			keys_pon_base = prof->pon_base;
+			if (prof->pon_kpdpwr_bit != 0) {
+				keys_kpdpwr_bit = prof->pon_kpdpwr_bit;
+			}
+			if (prof->pon_resin_bit != 0) {
+				keys_resin_bit = prof->pon_resin_bit;
+			}
 			keys_src[KSRC_PWR].present = true;
-			keys_src[KSRC_PWR].ppid = (uint16_t)((sid << 8) | (base >> 8));
+			keys_src[KSRC_PWR].ppid = (uint16_t)(((unsigned)prof->pon_sid << 8) | (prof->pon_base >> 8));
 			keys_src[KSRC_PWR].bit = keys_kpdpwr_bit;
-			for (nami_fdt_node_t ch = nami_fdt_first_child(pon); ch != NAMI_FDT_NODE_INVALID;
-			    ch = nami_fdt_next_sibling(ch)) {
-				uint32_t code = 0, ptype = 0;
-				if (!nami_fdt_get_u32(ch, "linux,code", &code) ||
-				    !nami_fdt_get_u32(ch, "qcom,pon-type", &ptype)) {
-					continue;
-				}
-				if (code == LINUX_KEY_POWER && ptype < 8u) {
-					keys_kpdpwr_bit = (uint8_t)(1u << ptype);
-					keys_src[KSRC_PWR].bit = keys_kpdpwr_bit;
-				} else if (code == LINUX_KEY_VOLUMEDOWN && ptype < 8u) {
-					keys_resin_bit = (uint8_t)(1u << ptype);
-				}
-			}
 		}
-	}
-
-	/* 2. gpio-keys (volume-up on either PMIC qcom,spmi-gpio or TLMM GPIO). */
-	nami_fdt_node_t gk = NAMI_FDT_NODE_INVALID;
-	while ((gk = nami_fdt_next_node(gk, NULL)) != NAMI_FDT_NODE_INVALID &&
-	    !keys_volup_present) {
-		if (!nami_fdt_node_enabled(gk) || !nami_fdt_node_is_compatible(gk, "gpio-keys")) {
-			continue;
+		if (prof->volup_sid != NAMI_QCOM_PMIC_SID_NONE && prof->volup_base != 0) {
+			keys_volup_present = true;
+			keys_volup_is_tlmm = false;
+			keys_volup_active_low = true;
+			keys_volup_sid = prof->volup_sid;
+			keys_volup_base = prof->volup_base;
 		}
-		for (nami_fdt_node_t ch = nami_fdt_first_child(gk); ch != NAMI_FDT_NODE_INVALID;
-		    ch = nami_fdt_next_sibling(ch)) {
-			if (!nami_fdt_node_enabled(ch)) {
-				continue;
-			}
-			uint32_t code = 0;
-			if (!nami_fdt_get_u32(ch, "linux,code", &code) || code != LINUX_KEY_VOLUMEUP) {
-				continue;
-			}
-			nami_fdt_node_t ctrl = NAMI_FDT_NODE_INVALID;
-			uint32_t pin = 0, flags = 0;
-			if (!nami_fdt_get_gpio(ch, "gpios", 0, &ctrl, &pin, &flags)) {
-				continue;
-			}
-			keys_volup_active_low = (flags & 1u) != 0;
-			if (ctrl != NAMI_FDT_NODE_INVALID &&
-			    nami_fdt_node_is_compatible(ctrl, "qcom,spmi-gpio")) {
-				unsigned sid = 0;
-				uint32_t base = 0;
-				if (keys_fdt_pmic_sid(ctrl, &sid) &&
-				    nami_fdt_get_u32_index(ctrl, "reg", 0, &base) && pin >= 1u) {
-					keys_volup_present = true;
-					keys_volup_is_tlmm = false;
-					keys_volup_sid = sid;
-					keys_volup_base = (uint16_t)(base + (pin - 1u) * 0x100u);
-					break;
-				}
-			} else {
-				keys_volup_present = true;
-				keys_volup_is_tlmm = true;
-				keys_volup_tlmm_pin = pin;
-				break;
-			}
+		if (prof->charger_sid != NAMI_QCOM_PMIC_SID_NONE && prof->usb_base != 0) {
+			keys_usbin_present = true;
+			keys_usbin_sid = prof->charger_sid;
+			keys_usbin_base = prof->usb_base;
+			keys_src[KSRC_USBIN].present = true;
+			keys_src[KSRC_USBIN].ppid = (uint16_t)(((unsigned)prof->charger_sid << 8) | (prof->usb_base >> 8));
+			keys_src[KSRC_USBIN].bit = 1u << 4;
 		}
-	}
-
-	if (!keys_pon_present && !keys_volup_present) {
-		printf("SWEET KEYS: no PON or gpio-keys in FDT, skipping\n");
-		return false;
-	}
-
-	/* 3. Optional USBIN wake source from qcom,qpnp-smb5 -> qcom,usb@*. */
-	nami_fdt_node_t smb = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-smb5");
-	if (smb != NAMI_FDT_NODE_INVALID) {
-		unsigned sid = 0;
-		if (keys_fdt_pmic_sid(smb, &sid)) {
-			for (nami_fdt_node_t ch = nami_fdt_first_child(smb); ch != NAMI_FDT_NODE_INVALID;
-			    ch = nami_fdt_next_sibling(ch)) {
-				uint32_t ubase = 0;
-				if (nami_fdt_node_name_has_prefix(ch, "qcom,usb@") &&
-				    nami_fdt_get_u32_index(ch, "reg", 0, &ubase) && ubase <= 0xff00u) {
-					keys_usbin_present = true;
-					keys_usbin_sid = sid;
-					keys_usbin_base = (uint16_t)ubase;
-					keys_src[KSRC_USBIN].present = true;
-					keys_src[KSRC_USBIN].ppid = (uint16_t)((sid << 8) | (ubase >> 8));
-					keys_src[KSRC_USBIN].bit = 1u << 4;
-					break;
-				}
-			}
-		}
-	}
-
-	/* 4. Optional RTC wake/test source from qcom,pm8941-rtc. */
-	nami_fdt_node_t rtc = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,pm8941-rtc");
-	if (rtc != NAMI_FDT_NODE_INVALID) {
-		uint32_t isid = 0, iperiph = 0, ibit = 0;
-		if (nami_fdt_get_u32_index(rtc, "interrupts", 0, &isid) &&
-		    nami_fdt_get_u32_index(rtc, "interrupts", 1, &iperiph) &&
-		    nami_fdt_get_u32_index(rtc, "interrupts", 2, &ibit) &&
-		    isid <= 15u && iperiph >= 1u && iperiph <= 0xffu && ibit < 8u) {
+		if (prof->rtc_sid != NAMI_QCOM_PMIC_SID_NONE &&
+		    prof->rtc_rw_base != 0 && prof->rtc_alarm_base != 0) {
 			keys_rtc_present = true;
-			keys_rtc_sid = isid;
-			keys_rtc_alarm_base = (uint16_t)(iperiph << 8);
-			keys_rtc_rw_base = (uint16_t)((iperiph - 1u) << 8);
-			keys_rtc_bit = (uint8_t)(1u << ibit);
+			keys_rtc_sid = prof->rtc_sid;
+			keys_rtc_rw_base = prof->rtc_rw_base;
+			keys_rtc_alarm_base = prof->rtc_alarm_base;
+			if (prof->rtc_alarm_bit != 0) {
+				keys_rtc_bit = prof->rtc_alarm_bit;
+			}
 			keys_src[KSRC_RTC].present = true;
-			keys_src[KSRC_RTC].ppid = (uint16_t)((isid << 8) | iperiph);
+			keys_src[KSRC_RTC].ppid = (uint16_t)(((unsigned)prof->rtc_sid << 8) | (prof->rtc_alarm_base >> 8));
 			keys_src[KSRC_RTC].bit = keys_rtc_bit;
 		}
 	}
 
-	/* 5. SPMI arbiter EE, PDC pin, and GIC INTID from qcom,spmi-pmic-arb. */
-	nami_fdt_node_t arb = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,spmi-pmic-arb");
-	if (arb != NAMI_FDT_NODE_INVALID) {
-		(void)nami_fdt_get_u32(arb, "qcom,ee", &keys_ee);
-		uint32_t pdc_pin = 0;
-		if (nami_fdt_get_u32_index(arb, "interrupts-extended", 1, &pdc_pin) && pdc_pin < 128u) {
-			keys_pdc_pin = pdc_pin;
-			keys_pdc_pin_found = true;
+	bool from_fdt = false;
+	if (nami_fdt_available()) {
+		/* 1. PON block (qcom,qpnp-power-on on downstream Android DT; qcom,pm8916-pon upstream). */
+		nami_fdt_node_t pon = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-power-on");
+		if (pon == NAMI_FDT_NODE_INVALID) {
+			pon = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,pm8916-pon");
 		}
-		(void)nami_fdt_get_irq(arb, 0, &keys_irq_intid);
+		if (pon != NAMI_FDT_NODE_INVALID) {
+			unsigned sid = 0;
+			uint32_t base = 0;
+			if (keys_fdt_pmic_sid(pon, &sid) &&
+			    nami_fdt_get_u32_index(pon, "reg", 0, &base) && base <= 0xff00u) {
+				from_fdt = true;
+				keys_pon_present = true;
+				keys_pon_sid = sid;
+				keys_pon_base = (uint16_t)base;
+				keys_src[KSRC_PWR].present = true;
+				keys_src[KSRC_PWR].ppid = (uint16_t)((sid << 8) | (base >> 8));
+				keys_src[KSRC_PWR].bit = keys_kpdpwr_bit;
+				for (nami_fdt_node_t ch = nami_fdt_first_child(pon); ch != NAMI_FDT_NODE_INVALID;
+				    ch = nami_fdt_next_sibling(ch)) {
+					uint32_t code = 0, ptype = 0;
+					if (!nami_fdt_get_u32(ch, "linux,code", &code) ||
+					    !nami_fdt_get_u32(ch, "qcom,pon-type", &ptype)) {
+						continue;
+					}
+					if (code == LINUX_KEY_POWER && ptype < 8u) {
+						keys_kpdpwr_bit = (uint8_t)(1u << ptype);
+						keys_src[KSRC_PWR].bit = keys_kpdpwr_bit;
+					} else if (code == LINUX_KEY_VOLUMEDOWN && ptype < 8u) {
+						keys_resin_bit = (uint8_t)(1u << ptype);
+					}
+				}
+			}
+		}
+
+		/* 2. gpio-keys (volume-up on either PMIC qcom,spmi-gpio or TLMM GPIO). */
+		bool fdt_volup = false;
+		nami_fdt_node_t gk = NAMI_FDT_NODE_INVALID;
+		while ((gk = nami_fdt_next_node(gk, NULL)) != NAMI_FDT_NODE_INVALID && !fdt_volup) {
+			if (!nami_fdt_node_enabled(gk) || !nami_fdt_node_is_compatible(gk, "gpio-keys")) {
+				continue;
+			}
+			for (nami_fdt_node_t ch = nami_fdt_first_child(gk); ch != NAMI_FDT_NODE_INVALID;
+			    ch = nami_fdt_next_sibling(ch)) {
+				if (!nami_fdt_node_enabled(ch)) {
+					continue;
+				}
+				uint32_t code = 0;
+				if (!nami_fdt_get_u32(ch, "linux,code", &code) || code != LINUX_KEY_VOLUMEUP) {
+					continue;
+				}
+				nami_fdt_node_t ctrl = NAMI_FDT_NODE_INVALID;
+				uint32_t pin = 0, flags = 0;
+				if (!nami_fdt_get_gpio(ch, "gpios", 0, &ctrl, &pin, &flags)) {
+					continue;
+				}
+				keys_volup_active_low = (flags & 1u) != 0;
+				if (ctrl != NAMI_FDT_NODE_INVALID &&
+				    nami_fdt_node_is_compatible(ctrl, "qcom,spmi-gpio")) {
+					unsigned sid = 0;
+					uint32_t base = 0;
+					if (keys_fdt_pmic_sid(ctrl, &sid) &&
+					    nami_fdt_get_u32_index(ctrl, "reg", 0, &base) && pin >= 1u) {
+						fdt_volup = true;
+						from_fdt = true;
+						keys_volup_present = true;
+						keys_volup_is_tlmm = false;
+						keys_volup_sid = sid;
+						keys_volup_base = (uint16_t)(base + (pin - 1u) * 0x100u);
+						break;
+					}
+				} else {
+					fdt_volup = true;
+					from_fdt = true;
+					keys_volup_present = true;
+					keys_volup_is_tlmm = true;
+					keys_volup_tlmm_pin = pin;
+					break;
+				}
+			}
+		}
+
+		/* 3. Optional USBIN wake source from qcom,qpnp-smb5 -> qcom,usb@*. */
+		nami_fdt_node_t smb = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,qpnp-smb5");
+		if (smb != NAMI_FDT_NODE_INVALID) {
+			unsigned sid = 0;
+			if (keys_fdt_pmic_sid(smb, &sid)) {
+				for (nami_fdt_node_t ch = nami_fdt_first_child(smb); ch != NAMI_FDT_NODE_INVALID;
+				    ch = nami_fdt_next_sibling(ch)) {
+					uint32_t ubase = 0;
+					if (nami_fdt_node_name_has_prefix(ch, "qcom,usb@") &&
+					    nami_fdt_get_u32_index(ch, "reg", 0, &ubase) && ubase <= 0xff00u) {
+						keys_usbin_present = true;
+						keys_usbin_sid = sid;
+						keys_usbin_base = (uint16_t)ubase;
+						keys_src[KSRC_USBIN].present = true;
+						keys_src[KSRC_USBIN].ppid = (uint16_t)((sid << 8) | (ubase >> 8));
+						keys_src[KSRC_USBIN].bit = 1u << 4;
+						break;
+					}
+				}
+			}
+		}
+
+		/* 4. Optional RTC wake/test source from qcom,pm8941-rtc. */
+		nami_fdt_node_t rtc = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,pm8941-rtc");
+		if (rtc != NAMI_FDT_NODE_INVALID) {
+			uint32_t isid = 0, iperiph = 0, ibit = 0;
+			if (nami_fdt_get_u32_index(rtc, "interrupts", 0, &isid) &&
+			    nami_fdt_get_u32_index(rtc, "interrupts", 1, &iperiph) &&
+			    nami_fdt_get_u32_index(rtc, "interrupts", 2, &ibit) &&
+			    isid <= 15u && iperiph >= 1u && iperiph <= 0xffu && ibit < 8u) {
+				keys_rtc_present = true;
+				keys_rtc_sid = isid;
+				keys_rtc_alarm_base = (uint16_t)(iperiph << 8);
+				keys_rtc_rw_base = (uint16_t)((iperiph - 1u) << 8);
+				keys_rtc_bit = (uint8_t)(1u << ibit);
+				keys_src[KSRC_RTC].present = true;
+				keys_src[KSRC_RTC].ppid = (uint16_t)((isid << 8) | iperiph);
+				keys_src[KSRC_RTC].bit = keys_rtc_bit;
+			}
+		}
+
+		/* 5. SPMI arbiter EE, PDC pin, and GIC INTID from qcom,spmi-pmic-arb. */
+		nami_fdt_node_t arb = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "qcom,spmi-pmic-arb");
+		if (arb != NAMI_FDT_NODE_INVALID) {
+			(void)nami_fdt_get_u32(arb, "qcom,ee", &keys_ee);
+			uint32_t pdc_pin = 0;
+			if (nami_fdt_get_u32_index(arb, "interrupts-extended", 1, &pdc_pin) && pdc_pin < 128u) {
+				keys_pdc_pin = pdc_pin;
+				keys_pdc_pin_found = true;
+			}
+			(void)nami_fdt_get_irq(arb, 0, &keys_irq_intid);
+		}
 	}
 
-	printf("SWEET KEYS: FDT bound pon=%s(%u:%#x) volup=%s",
+	if (!keys_pon_present && !keys_volup_present) {
+		printf("SWEET KEYS: no pmic.qcom profile or FDT PON/gpio-keys, skipping\n");
+		return false;
+	}
+
+	const char *bind_src = (from_prof && from_fdt) ? "profile+fdt" :
+	    (from_prof ? "profile" : "fdt");
+	printf("SWEET KEYS: %s(%s) bound pon=%s(%u:%#x) volup=%s",
+	    bind_src, (from_prof && pinfo.owner) ? pinfo.owner : "none",
 	    keys_pon_present ? "ok" : "none", keys_pon_sid, keys_pon_base,
 	    !keys_volup_present ? "none" : keys_volup_is_tlmm ? "tlmm" : "spmi");
 	if (keys_volup_present && keys_volup_is_tlmm) {

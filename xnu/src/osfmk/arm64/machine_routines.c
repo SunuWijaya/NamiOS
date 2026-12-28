@@ -64,7 +64,7 @@
 #include <pexpert/device_tree.h>
 #include <pexpert/arm64/board_config.h>
 #if defined(ARM64_BOARD_CONFIG_NAMI)
-#include <pexpert/arm64/nami_board.h>
+#include <arm64/sweet_early.h>
 #endif
 #include <kern/smr.h>
 
@@ -1274,23 +1274,8 @@ ml_parse_cpu_topology(void)
 
 		int cluster_type = (int)ml_readprop(child, "cluster-type", 0);
 #if defined(SWEET_AMP)
-		if (!sweet_amp_on) {
-			cluster_type = 0;
-		} else if (sweet_ampp_present) {
-			cluster_type = (cpu->cpu_id >= sweet_amp_first_p) ? 'P' : 'E';
-		} else if (cluster_type != 'E' && cluster_type != 'P' && cluster_type != 'M') {
-#if defined(ARM64_BOARD_CONFIG_NAMI)
-			int fdt_ct = nami_board_cpu_cluster_type(cpu->phys_id, cpu->cpu_id);
-			cluster_type = (fdt_ct >= 0) ? fdt_ct : 0;
-#else
-			cluster_type = 0;
-#endif
-		}
-#if !HAS_MCORE
-		if (cluster_type == 'M') {
-			cluster_type = 'P';
-		}
-#endif
+		cluster_type = nami_resolve_cpu_cluster_type(cluster_type, cpu->phys_id, cpu->cpu_id,
+		    sweet_amp_on, sweet_ampp_present, sweet_amp_first_p);
 #endif
 		if (cluster_type == 'E') {
 			cpu->cluster_type = CLUSTER_TYPE_E;
@@ -1320,16 +1305,8 @@ ml_parse_cpu_topology(void)
 #if HAS_CLUSTER
 		uint32_t phys_cluster_id = MPIDR_CLUSTER_ID(cpu->phys_id);
 #elif defined(ARM64_BOARD_CONFIG_NAMI) && (MAX_CPU_CLUSTERS > 2)
-		uint32_t phys_cluster_id = (cpu->cluster_type == CLUSTER_TYPE_P);
-		if (sweet_amp_on && !sweet_ampp_present) {
-			int tier = nami_board_cpu_tier_index(cpu->phys_id, cpu->cpu_id);
-			if (tier >= 0) {
-				phys_cluster_id = (uint32_t)tier;
-				if (phys_cluster_id > MAX_CPU_CLUSTER_PHY_ID) {
-					phys_cluster_id = MAX_CPU_CLUSTER_PHY_ID;
-				}
-			}
-		}
+		uint32_t phys_cluster_id = nami_resolve_phys_cluster_id((cpu->cluster_type == CLUSTER_TYPE_P),
+		    cpu->phys_id, cpu->cpu_id, sweet_amp_on, sweet_ampp_present, MAX_CPU_CLUSTER_PHY_ID);
 #else
 		uint32_t phys_cluster_id = (cpu->cluster_type == CLUSTER_TYPE_P);
 #endif

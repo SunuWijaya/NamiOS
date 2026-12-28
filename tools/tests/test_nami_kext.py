@@ -761,8 +761,8 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
 
         # Skip if the local NAMI_NO_DRIVERS kernel predates SYS-34 core ops exports.
         ksyms, _ = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
-        if "_nami_audio_register_amp" not in ksyms:
-            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates SYS-34 core ops")
+        if "_nami_audio_register_amp" not in ksyms or "_nami_profile_register" not in ksyms:
+            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates SYS-53 core/nami_profile")
 
         bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
         with tempfile.TemporaryDirectory(prefix="nami-kext-sys34-") as td:
@@ -783,9 +783,9 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
                 n for n in kext_map
                 if n.startswith("Nami") and n not in ("NamiCoreCrypto", "NamiAMFI")
             ]
-            self.assertEqual(len(qcom_names), 7, f"expected 7 Qcom* kexts, got {qcom_names}")
+            self.assertEqual(len(qcom_names), 8, f"expected 8 Qcom* kexts (7 logic + 1 data profile), got {qcom_names}")
             self.assertEqual(len(periph_names), 8, f"expected 8 Nami* peripheral kexts, got {periph_names}")
-            self.assertEqual(len(kext_map), 17, f"expected 17 total kexts, got {sorted(kext_map)}")
+            self.assertEqual(len(kext_map), 18, f"expected 18 total kexts, got {sorted(kext_map)}")
 
             # (a) Minimal QcomSoC-only prelink -> 0 unresolved symbols, 0 peer imports
             _, soc_info = nkl.prelink_kexts(
@@ -840,20 +840,24 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
                 )
                 self.assertEqual(pinfo["count"], 2)
 
-            # (d) Full 17-kext pack already verified by build_device_kexts above
+            # (d) Full 18-kext pack already verified by build_device_kexts above
             self.assertIsNotNone(summary["prelink_check"])
-            self.assertEqual(summary["prelink_check"]["count"], 17)
+            self.assertEqual(summary["prelink_check"]["count"], 18)
 
     def test_central_kext_registry_and_all_devices_sync(self):
-        """SYS-38: Verify central kexts/ registry (17 canonical kexts) and --all-devices --check-sync across all 5 packs."""
+        """SYS-38/SYS-53: Verify central kexts/ registry (20 canonical kexts) and --all-devices --check-sync across all 5 packs."""
         import tomllib
 
         bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
         reg = bdk.load_kext_registry(REPO_ROOT)
-        self.assertEqual(len(reg), 17, f"expected 17 canonical registry kexts, got {sorted(reg)}")
+        self.assertEqual(len(reg), 20, f"expected 20 canonical registry kexts, got {sorted(reg)}")
         self.assertEqual(
             sorted(k for k, v in reg.items() if v.get("category") == "base"),
             ["NamiAMFI", "NamiCoreCrypto"],
+        )
+        self.assertEqual(
+            sorted(k for k, v in reg.items() if v.get("category") == "data/qcom"),
+            ["QcomSM7150Profile", "QcomSM7250Profile", "QcomSM8150Profile"],
         )
         self.assertEqual(
             len([k for k, v in reg.items() if v.get("category") == "soc/qcom"]),
@@ -865,9 +869,9 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
         )
 
         # Verify all 5 device packs are thin name-only manifests with zero inline [[kext]] blocks
-        expected_devices = {"redfin": 17, "bramble": 15, "barbet": 14, "sunfish": 14, "flame": 10}
+        expected_devices = {"redfin": 18, "bramble": 16, "barbet": 15, "sunfish": 15, "flame": 11}
         sync = bdk.check_all_devices_kexts_sync(repo_root=REPO_ROOT)
-        self.assertEqual(sync["registry_count"], 17)
+        self.assertEqual(sync["registry_count"], 20)
         by_dev = {d["device"]: d for d in sync["devices"]}
         self.assertTrue(set(expected_devices).issubset(by_dev), f"missing expected devices: {set(expected_devices) - set(by_dev)}")
         for dev, count in expected_devices.items():
@@ -993,13 +997,13 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
         if not (xnu_build / "build" / "xnu.obj" / "EXPORT_HDRS").is_dir():
             self.skipTest("NAMI_NO_DRIVERS=1 build EXPORT_HDRS not present")
         ksyms, _ = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
-        if "_nami_audio_register_amp" not in ksyms:
-            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates SYS-34 core ops")
+        if "_nami_audio_register_amp" not in ksyms or "_nami_profile_register" not in ksyms:
+            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates SYS-53 core/nami_profile")
 
         bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
         for dev, expected_count, forbidden in (
-            ("sunfish", 14, ("NamiPanelS6E3HC2", "NamiTouchSecTS", "NamiNFCST54J")),
-            ("flame", 10, ("NamiPanelS6E3HC2", "NamiTouchSecTS", "NamiHapticDRV2624", "NamiAmpCS35L41", "NamiNFCST54J", "NamiFPC", "NamiRT5514")),
+            ("sunfish", 15, ("NamiPanelS6E3HC2", "NamiTouchSecTS", "NamiNFCST54J")),
+            ("flame", 11, ("NamiPanelS6E3HC2", "NamiTouchSecTS", "NamiHapticDRV2624", "NamiAmpCS35L41", "NamiNFCST54J", "NamiFPC", "NamiRT5514")),
         ):
             with tempfile.TemporaryDirectory(prefix=f"nami-kext-{dev}-") as td:
                 summary = bdk.build_device_kexts(
@@ -1119,8 +1123,8 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
         if not (xnu_build / "build" / "xnu.obj" / "EXPORT_HDRS").is_dir():
             self.skipTest("NAMI_NO_DRIVERS=1 build EXPORT_HDRS not present")
         ksyms, _ = nkl.extract_kernel_symbols(DEFAULT_NODRIVERS_KERNEL)
-        if "_nami_audio_register_amp" not in ksyms:
-            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates SYS-34 core ops")
+        if "_nami_audio_register_amp" not in ksyms or "_nami_profile_register" not in ksyms:
+            self.skipTest("local NAMI_NO_DRIVERS=1 kernel predates SYS-53 core/nami_profile")
 
         bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
         with tempfile.TemporaryDirectory(prefix="nami-kext-sys39-") as td:

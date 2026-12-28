@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NamiOS</title>
+<meta name="description" content="NamiOS runs iOS 27.3 directly on the hardware of Android phones. Open-source kernel, drivers as swappable kexts, and a Metal driver.">
+<meta property="og:title" content="NamiOS">
+<meta property="og:description" content="iOS 27.3, running natively on Android phones.">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
+<link rel="icon" href="fish.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="nav"><a class="brand" href="index.html"><img src="fish.svg" alt="" width="92" height="28">NamiOS</a>
+<nav aria-label="Main"><a href="index.html" aria-current="page">About</a><a href="download.html">Download</a><a href="kexts.html">Kexts</a><a href="https://github.com/DenialOfGravity/NamiOS">GitHub</a></nav></header>
+
+<main>
+<section class="hero">
+  <div class="hero-text">
+    <h1>iOS 27.3, running natively on Android phones</h1>
+    <p>No emulator and no virtual machine. NamiOS starts Apple's open-source XNU kernel on the phone itself, with its own drivers for the chips inside and a Metal driver for the graphics.</p>
+    <p class="actions"><a class="btn" href="download.html">Find your phone</a><a class="btn quiet" href="https://github.com/DenialOfGravity/NamiOS">View the source</a></p>
+    <p class="note">Work in progress, not a daily driver. The Pixel 5 is the one phone it runs on today.</p>
+  </div>
+  <img class="phones" src="assets/hero.webp" width="1729" height="1309" alt="Three phones running NamiOS: App Library, Home Screen and Control Centre">
+</section>
+
+<section class="band">
+  <h2>What happens when it starts</h2>
+  <ol class="boot">
+    <li><h3>Boot shim</h3><p>Android's bootloader starts it in place of Linux. It finds the memory and the screen, shows a small swimming fish and starts the kernel.</p></li>
+    <li><h3>Kernel</h3><p>Apple's XNU with our additions. It is the same file for every phone and contains no drivers.</p></li>
+    <li><h3>Kexts</h3><p>The phone's drivers, linked onto the kernel. Each one is checked against the kernel's interface version before it may run.</p></li>
+    <li><h3>iOS</h3><p>The system from your own copy of iOS 27.3. The kernel gives it the services it expects from an iPhone.</p></li>
+  </ol>
+</section>
+
+<section class="band deep">
+  <div class="split">
+    <div><h2>A phone is a list of kexts</h2>
+    <p>Every driver is a separate file that you can add, swap or leave out without building the kernel again. A chip that two phones share needs one driver. This is the Pixel 5:</p>
+    <p><a href="kexts.html">See what each one does</a></p></div>
+    <div><div id="bricks" class="bricks"></div>
+    <p class="key"><span class="k-base">Any phone</span><span class="k-soc">Snapdragon chip</span><span class="k-periph">Single chips on the board</span><span class="k-data">Settings for one kind of chip</span></p></div>
+  </div>
+</section>
+
+<section class="band">
+  <h2>What works on the Pixel 5</h2>
+  <p id="as-of"></p>
+  <dl id="works" class="works"></dl>
+  <h3>Partly works</h3>
+  <dl id="partly" class="partly"></dl>
+</section>
+
+<section class="band tint">
+  <div class="split">
+    <div><h2>You bring the iOS files</h2>
+    <p>No Apple, Google or Qualcomm files are offered here or in the releases. The installer builds an image on your own computer from your iOS 27.3 IPSW and your phone's stock firmware.</p>
+    <p><a class="btn" href="download.html">See what you need</a></p></div>
+    <div><h2>Help it reach more phones</h2>
+    <p>A new phone is a small data folder plus drivers for the chips nobody has covered yet. Panel and touch drivers for the Pixel 4a and 5a are good first ones.</p>
+    <p><a href="https://github.com/DenialOfGravity/NamiOS/blob/main/docs/porting-to-your-device.md">Port it to your phone</a><br><a href="https://github.com/DenialOfGravity/NamiOS/blob/main/docs/building-and-releasing-kexts.md">Write a kext</a></p></div>
+  </div>
+</section>
+</main>
+
+<footer><p>Original code is MIT. The kernel stays under Apple's APSL 2.0, and other parts keep their own licences: <a href="https://github.com/DenialOfGravity/NamiOS/blob/main/CREDITS.md">credits</a>.</p>
+<p>Not affiliated with Apple, Google or Qualcomm. iOS, iPhone and Touch ID are trademarks of Apple Inc. Pixel is a trademark of Google LLC.</p><p class="built"></p></footer>
+<script type="application/json" id="data">__SITE_DATA__</script>
+<script src="app.js"></script>
+</body>
+</html>

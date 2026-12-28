@@ -23,6 +23,9 @@ kexts = [
   "NamiCoreCrypto",
   "NamiAMFI",
 
+  # Pure-data SoC hardware profile kext (1)
+  "QcomSM8150Profile",
+
   # Qualcomm Snapdragon IP subsystem kexts (7)
   "QcomSoC",
   "QcomAdrenoA6xx",

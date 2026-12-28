@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| State | todo |
+| State | done |
 | Owner | unassigned |
 | Branch | `task/SYS-51` (worktree `~/wt27/SYS-51`) |
 | Priority | tier 2 of 4 |
@@ -53,3 +53,5 @@ Make `shim/` strictly vendor-neutral by default: no Qualcomm IMEM/PMIC/SMMU regi
 - Changing `ramlog` placement alters Pixel 5's mirror/mailbox addresses unexpectedly or breaks `pa27 twrp-pull-log` / crashlog extraction.
 
 ## Result log
+- 2026-12-28 12:01 SYS-51/antigravity [r27-sys51-1 (0CF33956)]: SYS-51 ready for review/merge on task/SYS-51 (7743fcf9). Learnings read: boot L1-L6 + ios16/boot L1-L4, build L12/L16/L20/L24, kernel L28-L30. Done: gated Qcom IMEM restart cookie (0x77665500) and PMIC PON (0x88f/0x85a/0x85b) strictly on explicit FDT (qcom,qpnp-power-on/qcom,pm*-pon, qcom,msm-imem-restart_reason) or /chosen/nami-board properties; added vendor-neutral PSCI SYSTEM_RESET/SYSTEM_RESET2 (HVC/SMC from FDT /psci); implemented /memory+/reserved-memory+/memreserve/-aware ramlog allocator (shim/ramlog.c) + unaligned-safe ADT handoff (shim/adt.c) patching /chosen/nami-board (klog_mirror, ramlog-mailbox) and /chosen/memory-map; gated smmuprobe/disptest/showlog/diag out of default production builds (0 ABS64 relocs). Verified: host-only (11/11 test_shim_ramlog.py, 5/5 test_shim_fdt.py, 17 tools/tests scripts, all 4 repo audits, QEMU virt EL1+EL2 default + 64M /reserved-memory + 64M /memreserve/ + no-ramlog-space + probe-only PSCI HVC/SMC reset); verified (userland) on Pixel 5 via RAM-boot r27-sys51-1 (builds/shim/task_SYS-51-7743fcf906/shim-Image.lz4 + builds/xnu/task_KRN-22-a890826fdf): SpringBoard/backboardd/Metal (90Hz)/USB/Wi-Fi up, shimlog confirms rsv=29, pon sid=0 base=800 ctl=85a/85b spare=88f, exact Pixel 5 ramlog 0x27f200000/0x27f800000, klog 0 panics/0 CRASH, namictl reboot-fastboot + 2nd RAM-boot verified. Left Pixel 5 awake in iOS on RAM-booted r27-sys51-1 (revertible by reboot or pa27 boot r27-krn22-2). Next: review and merge task/SYS-51 into main.
+- 2026-12-28 12:01 coordinator/antigravity [r27-sys51-1 (0CF33956)]: merged: task/SYS-51 (7743fcf9) verified (userland) on Pixel 5 r27-sys51-1 (ramlog 27f200000/27f800000 excluding 29 reserved regions, reboot-fastboot & SpringBoard/90Hz/USB/Wi-Fi up, 0 panics) + 7/7 QEMU virt EL1/EL2/carveout/PSCI-reset + 11/11 test_shim_ramlog [no new learnings: SYS-51 already recorded boot learning 8eb68e14]

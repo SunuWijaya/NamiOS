@@ -1,0 +1,78 @@
+name: Installer program
+
+# Builds the installer for Windows, macOS and Linux, and tests each one on its own system. For a release it adds the four
+# files to that release and then rebuilds the website, which links to them. To add installers to an older release, start
+# this by hand with its tag; the program itself is then built from the branch you choose.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Add the programs to this release (empty = only build and test them)
+        default: ""
+  pull_request:
+    branches: [main]
+    paths: [installer/**, tools/**, devices/**, profiles/**, kexts/**, .github/workflows/installer.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.system }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: windows-x64, runner: windows-latest }
+          - { system: macos-arm64, runner: macos-15 }
+          - { system: macos-x64, runner: macos-15-intel }
+          - { system: linux-x64, runner: ubuntu-22.04 } # the oldest one offered: the program needs this glibc or newer
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build the program
+        run: |
+          python -m pip install --quiet -r installer/packaging/requirements.txt
+          python installer/packaging/build.py --out out
+      - name: Test the finished program
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            ditto -x -k out/NamiOS-Installer-${{ matrix.system }}.zip unpacked
+            "unpacked/NamiOS Installer.app/Contents/MacOS/NamiOS Installer" selftest
+          else
+            ./out/NamiOS-Installer-${{ matrix.system }}* selftest
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NamiOS-Installer-${{ matrix.system }}
+          path: out/NamiOS-Installer-${{ matrix.system }}*
+          if-no-files-found: error
+
+  release:
+    name: Add to the release
+    needs: build
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - run: gh release upload "$TAG" out/NamiOS-Installer-* --clobber
+      # New files in a release start no workflow by themselves
+      - run: gh workflow run pages.yml --ref main

@@ -25,6 +25,7 @@
 #include <mach/vm_types.h>
 #include <kern/thread.h>
 #include <kern/waitq.h>
+#include "nami_profile.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -158,6 +159,26 @@ int  nami_kpi_irq_attach(uint32_t intid, uint32_t flags, nami_irq_handler_t hand
 int  nami_kpi_irq_detach(uint32_t intid);
 void nami_kpi_irq_set_mask(uint32_t intid, bool masked);
 int  nami_kpi_irq_set_affinity(uint32_t intid, uint64_t mpidr_or_any);
+
+/*
+ * GICv3 ITS / MSI-LPI allocation and doorbell helpers (SYS-50).
+ * Additive under NAMI_KPI_ABI_VERSION = 1; cleanly return false / -ENODEV
+ * on SoCs without an `arm,gic-v3-its` node (e.g. Pixel 5 / SM7250).
+ */
+struct nami_msi_msg {
+	uint64_t doorbell_pa; /* Physical address device writes to (GITS_TRANSLATER) */
+	uint32_t data;        /* 32-bit payload device writes (EventID) */
+	uint32_t intid;       /* Allocated LPI INTID (>= 8192) */
+};
+
+bool nami_kpi_its_available(void);
+int  nami_kpi_its_alloc_msi(uint32_t its_phandle, uint32_t device_id,
+         uint32_t count, struct nami_msi_msg *out_msgs);
+void nami_kpi_its_free_msi(uint32_t its_phandle, uint32_t device_id,
+         uint32_t count, const struct nami_msi_msg *msgs);
+int  nami_kpi_its_msi_attach(uint32_t intid, nami_irq_handler_t handler, void *arg);
+int  nami_kpi_its_msi_detach(uint32_t intid);
+void nami_kpi_its_msi_set_mask(uint32_t intid, bool masked);
 
 /*
  * Vendor-neutral DMA buffer / scatter-gather pinning (SYS-43).
