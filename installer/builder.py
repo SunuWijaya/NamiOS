@@ -622,11 +622,17 @@ def _load_fdt_bytes(path: Path) -> bytes:
     return data
 
 
-def _decompress_lz4_bytes(path: Path) -> bytes:
-    """Decompress an lz4 frame (shim-Image.lz4) on the host via the lz4 CLI."""
+def _require_lz4() -> str:
+    """Return the host lz4 CLI path or raise a clear InstallerError."""
     lz4 = find_executable(("lz4",))
     if not lz4:
         raise InstallerError("Missing 'lz4' required to decompress shim-Image.lz4 for header v1 boot images.")
+    return lz4
+
+
+def _decompress_lz4_bytes(path: Path) -> bytes:
+    """Decompress an lz4 frame (shim-Image.lz4) on the host via the lz4 CLI."""
+    lz4 = _require_lz4()
     proc = subprocess.run([lz4, "-d", "-c", str(path)], capture_output=True)
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()[-1000:]
@@ -695,8 +701,13 @@ def build_boot_image(
     if len(cmdline.encode("utf-8")) >= 608 - 16:
         raise InstallerError(f"Boot cmdline is too long ({len(cmdline)} bytes; max 591)")
 
-    if header_version != "3" and dtb_path is None:
-        raise InstallerError(f"header v{header_version} boot image requires --dtb <live device DTB>")
+    if header_version != "3":
+        if dtb_path is None:
+            raise InstallerError(f"header v{header_version} boot image requires --dtb <live device DTB>")
+        _load_fdt_bytes(Path(dtb_path))
+        _require_lz4()
+    elif dtb_path is not None:
+        _load_fdt_bytes(Path(dtb_path))
 
     output_boot_img.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="ios27-boot-") as td:
@@ -711,27 +722,47 @@ def build_boot_image(
         dev_toml = mkadt_mod.load_device_toml(repo_dir=repo_root, codename=device.codename)
 
         # 1. Build base ADT with tools/mkadt.py
+        # Redfin's v3 path predates mkadt's declarative --device mode; keep the exact
+        # legacy invocation so reference boot images stay behaviourally identical.
+        # Other packs (e.g. munch) use declarative mode plus fdt_only board validation.
+        legacy_adt = device.codename == "redfin"
         adt_cmd = [
             sys.executable,
             "-I",
             str(mkadt_py),
             str(adt_bin),
-            "--device",
-            device.codename,
-            "--highmem",
-            "--flash",
-            "--backlight",
-            "--adt",
-            str(d421ap_adt_path),
         ]
-        buttons = device.adt_config.get("buttons")
-        if buttons:
-            adt_cmd += ["--pixel5-buttons", str(buttons)]
-        if enable_touchid:
-            adt_cmd.append("--mesa")
-        elif (dev_toml.get("features") or {}).get("touchid"):
-            # Descriptive pack with Touch ID defaults mesa on; keep non-Touch-ID builds unchanged.
-            adt_cmd.append("--no-mesa")
+        if legacy_adt:
+            legacy_buttons = device.adt_config.get("buttons") or DEFAULT_ADT_CONFIG["buttons"]
+            adt_cmd += [
+                "--highmem",
+                "--flash",
+                "--backlight",
+                "--adt",
+                str(d421ap_adt_path),
+                "--pixel5-buttons",
+                str(legacy_buttons),
+            ]
+            if enable_touchid:
+                adt_cmd.append("--mesa")
+        else:
+            adt_cmd += [
+                "--device",
+                device.codename,
+                "--highmem",
+                "--flash",
+                "--backlight",
+                "--adt",
+                str(d421ap_adt_path),
+            ]
+            buttons = device.adt_config.get("buttons")
+            if buttons:
+                adt_cmd += ["--pixel5-buttons", str(buttons)]
+            if enable_touchid:
+                adt_cmd.append("--mesa")
+            elif (dev_toml.get("features") or {}).get("touchid"):
+                # Descriptive pack with Touch ID defaults mesa on; keep non-Touch-ID builds unchanged.
+                adt_cmd.append("--no-mesa")
         log(f"  building {device.model} Apple DeviceTree (mkadt.py)...")
         _run(adt_cmd, log)
 
@@ -805,9 +836,9 @@ def build_boot_image(
             cmdline,
             "--gpufw",
             str(gpufw_dir),
-            "--device",
-            device.codename,
         ]
+        if not legacy_adt:
+            mp_cmd += ["--device", device.codename]
         if kext_paths:
             validated_kexts = validate_kexts_for_kernel(
                 kernel_path=kernel_path,
@@ -1130,6 +1161,14 @@ def run_build(
 
     # ---- Stage 1: Validate inputs & resolve OSS pack ----
     stage("validate", 2, "Scanning supplied inputs and host tools...")
+    if cfg.dtb_path is not None:
+        _load_fdt_bytes(cfg.dtb_path)
+    if str(ACTIVE_DEVICE.boot_header_version) != "3":
+        if cfg.dtb_path is None:
+            raise InstallerError(
+                f"header v{ACTIVE_DEVICE.boot_header_version} boot image requires --dtb <live device DTB>"
+            )
+        _require_lz4()
     report = scan_inputs(
         input_dir=cfg.input_dir,
         extra_paths=cfg.extra_input_paths,

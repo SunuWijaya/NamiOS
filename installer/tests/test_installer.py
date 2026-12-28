@@ -1438,7 +1438,7 @@ def test_munch_touchid_flag_and_kext_selection(tmp_path):
     assert [p.name for p in sel] == [f"{n}.kext" for n in names]
     assert all("WCN399x" not in p.name for p in sel)
     # missing manifest kext fails loudly
-    with pytest.raises(Exception, match="QcomDisplayMDSS"):
+    with pytest.raises(InstallerError, match="QcomDisplayMDSS"):
         select_device_kexts([p for p in paths if p.name != "QcomDisplayMDSS.kext"], "munch", repo_root=REPO_ROOT)
 
 
@@ -1472,6 +1472,30 @@ def test_kext_select_synthetic_manifest_order_and_legacy_none(tmp_path):
     # Missing kext named by the manifest fails loudly.
     with pytest.raises(InstallerError, match="A"):
         select_device_kexts([p for p in paths if p.name != "A.kext"], "probe", repo_root=repo)
+
+
+def test_kext_select_malformed_manifest_fails_clearly(tmp_path):
+    from installer.kext_select import load_device_kext_names
+
+    repo = tmp_path / "repo"
+    manifest = repo / "devices" / "probe" / "kexts.toml"
+    manifest.parent.mkdir(parents=True)
+
+    manifest.write_text("[pack\nkexts = [\n", encoding="utf-8")
+    with pytest.raises(InstallerError, match="Invalid device kext manifest"):
+        load_device_kext_names("probe", repo_root=repo)
+
+    manifest.write_text('kexts = ["A"]\n', encoding="utf-8")
+    with pytest.raises(InstallerError, match=r"missing a \[pack\] table"):
+        load_device_kext_names("probe", repo_root=repo)
+
+    manifest.write_text('[pack]\nkexts = "A"\n', encoding="utf-8")
+    with pytest.raises(InstallerError, match="list of non-empty strings"):
+        load_device_kext_names("probe", repo_root=repo)
+
+    manifest.write_text('[pack]\nkexts = [""]\n', encoding="utf-8")
+    with pytest.raises(InstallerError, match="list of non-empty strings"):
+        load_device_kext_names("probe", repo_root=repo)
 
 
 def test_build_cmdline_missing_rd_token_fails_clearly():

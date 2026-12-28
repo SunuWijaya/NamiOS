@@ -64,12 +64,14 @@ NAMI_DEVICE=munch ./installer/ios27-installer build --inputs ~/munch-inputs \
 ```
 
 Supply your own inputs locally (never committed):
-- `inputs/fw-munch/gpufw/` — `a650_gmu.bin`, `a650_sqe.fw`, `a650_zap.mdt`, `a650_zap.b02`
-- `inputs/fw-munch/fw/modem/bd_l11rgl.elf` (optional `fw/adsp*`, `hexagon/`, `fpc/` trees)
+- `~/munch-inputs/fw-munch/gpufw/` — `a650_gmu.bin`, `a650_sqe.fw`, `a650_zap.mdt`, `a650_zap.b02`
+- `~/munch-inputs/fw-munch/fw/modem/bd_l11rgl.elf` (optional `fw/adsp*`, `hexagon/`, `fpc/` trees)
 - the NamiOS OSS pack and the iOS 27.3 `iPhone12,3` (`24C69`) IPSW
 
 The live munch DTB (`--dtb`) lives outside this repository and is never committed. This path outputs the raw
-APFS rootfs and a header v1 (gzip + appended DTB, no AVB) boot image; there is no DSU writer yet.
+APFS rootfs and a header v1 (gzip + appended DTB, no AVB) boot image; there is no DSU writer yet. The munch path
+is host-only so far: unit tests and `check` were run on WSL, but no rootfs or boot image has been built yet
+(`apfs-fuse`/`mtools` and the required inputs were not present on the build host).
 
 ---
 

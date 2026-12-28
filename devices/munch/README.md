@@ -201,15 +201,15 @@ python3 tools/mkpayload.py KERNEL /tmp/munch.adt OUT.img --device munch --gpufw 
 
 ## Installer/rootfs build (MUNCH-05, 2026-12-28)
 
-**Verification level:** host-only (check + unit tests); **no rootfs or boot image was built**.
+**Verification level:** host-only (`check` + unit tests); **no rootfs or boot image has been built yet**.
 
 The host installer selects this pack with `NAMI_DEVICE=munch` (`installer/catalog.py` `ACTIVE_DEVICE`). It reads
 the munch cmdline (`rd=namiroot0`), keeps Touch ID disabled (`[features].touchid = false`), selects the 9 drop-in
-kexts from [`kexts.toml`](kexts.toml), and builds a munch boot image as header v1, gzip kernel, appended raw DTB
-and no AVB footer (`[boot]` in [`device.toml`](device.toml)). Input layout (all user-supplied, outside git):
+kexts from [`kexts.toml`](kexts.toml), and is configured to build a munch boot image as header v1, gzip kernel,
+appended raw DTB and no AVB footer (`[boot]` in [`device.toml`](device.toml)). Input layout (all user-supplied, outside git):
 
-- `inputs/fw-munch/gpufw/` — `a650_gmu.bin`, `a650_sqe.fw`, `a650_zap.mdt`, `a650_zap.b02`
-- `inputs/fw-munch/fw/modem/bd_l11rgl.elf` (optional `fw/adsp*`, `hexagon/`, `fpc/` trees)
+- `~/munch-inputs/fw-munch/gpufw/` — `a650_gmu.bin`, `a650_sqe.fw`, `a650_zap.mdt`, `a650_zap.b02`
+- `~/munch-inputs/fw-munch/fw/modem/bd_l11rgl.elf` (optional `fw/adsp*`, `hexagon/`, `fpc/` trees)
 - the `iPhone12,3` iOS 27.3 (`24C69`) IPSW and the NamiOS OSS build pack
 - the live munch DTB on the host, passed with `--dtb` (never committed)
 
@@ -220,7 +220,7 @@ NAMI_DEVICE=munch ./installer/ios27-installer build --inputs ~/munch-inputs \
   --no-touchid --no-twrp-zip --keep-apfs --dtb /path/to/live-munch.dtb
 ```
 
-Host check result (WSL, temp inputs dir with a synthetic `fw-munch` tree): `check` reported
+Host check result (WSL, temp `~/munch-inputs` dir with a synthetic `fw-munch` tree): `check` reported
 `Complete POCO F4 / Redmi K40S vendor + modem firmware source ready` for `fw-munch`, listed the missing required
 inputs (`ipsw_main`, `oss_bundle`), and exited 1. The build itself is **blocked on this host**:
 `apfs-fuse` and `mtools` (`mcopy`) are not installed (`[MISS] apfs-fuse`, `[MISS] mcopy — sudo apt install mtools`),

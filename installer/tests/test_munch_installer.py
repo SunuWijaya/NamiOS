@@ -113,6 +113,7 @@ def _write_shim_lz4(monkeypatch, tmp_path: Path, raw: bytes) -> Path:
     else:
         # Windows hosts may not have lz4; keep the builder pipeline testable.
         lz4_path.write_bytes(b"placeholder-lz4")
+        monkeypatch.setattr(builder_mod, "_require_lz4", lambda: "lz4")
         monkeypatch.setattr(builder_mod, "_decompress_lz4_bytes", lambda _path: raw)
     return lz4_path
 
@@ -246,6 +247,7 @@ def test_munch_boot_image_argv(tmp_path: Path, monkeypatch):
     assert _flag_value(adt_cmd, "--device") == "munch"
     assert "--pixel5-buttons" not in adt_cmd
     assert "--mesa" not in adt_cmd
+    assert "--no-mesa" not in adt_cmd
     for flag in ("--highmem", "--flash", "--backlight"):
         assert flag in adt_cmd
     assert _flag_value(adt_cmd, "--adt") == str(d421_adt)
@@ -330,6 +332,38 @@ def test_header_v1_boot_image_requires_dtb(tmp_path: Path):
         )
 
 
+def test_run_build_validates_dtb_and_lz4_before_input_scan(tmp_path: Path, monkeypatch):
+    munch = load_device_profile("munch")
+    monkeypatch.setattr(builder_mod, "ACTIVE_DEVICE", munch)
+
+    def _no_scan(*_args, **_kwargs):
+        raise AssertionError("scan_inputs must not run before --dtb/lz4 validation")
+
+    monkeypatch.setattr(builder_mod, "scan_inputs", _no_scan)
+
+    def _cfg(dtb_path: Path | None) -> BuildConfig:
+        return BuildConfig(
+            input_dir=tmp_path / "inputs",
+            output_dir=tmp_path / "out",
+            work_dir=tmp_path / "work",
+            dtb_path=dtb_path,
+        )
+
+    with pytest.raises(InstallerError, match=r"header v1 boot image requires --dtb"):
+        builder_mod.run_build(_cfg(None), log=lambda _line: None)
+
+    bad_dtb = tmp_path / "bad.dtb"
+    bad_dtb.write_bytes(b"\x00" * 64)
+    with pytest.raises(InstallerError, match=r"not an FDT"):
+        builder_mod.run_build(_cfg(bad_dtb), log=lambda _line: None)
+
+    good_dtb = tmp_path / "live.dtb"
+    good_dtb.write_bytes(_minimal_fdt_bytes())
+    monkeypatch.setattr(builder_mod, "find_executable", lambda _names: None)
+    with pytest.raises(InstallerError, match=r"lz4"):
+        builder_mod.run_build(_cfg(good_dtb), log=lambda _line: None)
+
+
 def test_v3_redfin_argv_unchanged(tmp_path: Path, monkeypatch):
     redfin = load_device_profile("redfin")
     assert str(redfin.boot_header_version) == "3"
@@ -375,9 +409,20 @@ def test_v3_redfin_argv_unchanged(tmp_path: Path, monkeypatch):
     )
 
     adt_cmd = _find_cmd(calls, "mkadt.py")
-    assert _flag_value(adt_cmd, "--device") == "redfin"
+    # Redfin's v3 path keeps the legacy (non-declarative) mkadt invocation and flags.
+    assert "--device" not in adt_cmd
+    assert "--no-mesa" not in adt_cmd
+    assert "--mesa" not in adt_cmd
     assert _flag_value(adt_cmd, "--pixel5-buttons") == str(redfin.adt_config["buttons"])
+    assert _flag_value(adt_cmd, "--adt") == str(d421_adt)
+    for flag in ("--highmem", "--flash", "--backlight"):
+        assert flag in adt_cmd
     assert "munch" not in adt_cmd
+
+    mp_cmd = _find_cmd(calls, "mkpayload.py")
+    assert "--device" not in mp_cmd
+    assert _flag_value(mp_cmd, "--cmdline") == cmdline
+    assert _flag_value(mp_cmd, "--gpufw") == str(gpufw)
 
     mkb_cmd = _find_cmd(calls, "mkbootimg.py")
     assert _flag_value(mkb_cmd, "--header_version") == "3"
@@ -399,6 +444,39 @@ def test_v3_redfin_argv_unchanged(tmp_path: Path, monkeypatch):
     assert _flag_value(avb_cmd, "--hash_algorithm") == "sha256"
     assert "munch" not in avb_cmd
     assert boot_out.read_bytes()[:8] == b"ANDROID!"
+
+    # Prove the legacy redfin ADT/payload output: no declarative camera/mesa nodes,
+    # backlight present, and Adreno 620 GPU firmware packed.
+    unpack_dir = tmp_path / "redfin-unpack"
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "agent" / "vendor" / "mkbootimg" / "unpack_bootimg.py"),
+            "--boot_img",
+            str(boot_out),
+            "--out",
+            str(unpack_dir),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    pay = (unpack_dir / "ramdisk").read_bytes()
+    assert pay[:8] == b"SWEETXNU"
+    tools_dir = REPO_ROOT / "tools"
+    if str(tools_dir) not in sys.path:
+        sys.path.insert(0, str(tools_dir))
+    import adt as adt_mod  # noqa: E402
+
+    adt_off, adt_size = struct.unpack_from("<2Q", pay, 0x20)
+    root, _ = adt_mod.parse(pay[adt_off : adt_off + adt_size])
+    arm_io = next(c for c in root.children if c.name == "arm-io")
+    assert "isp" not in {c.name for c in arm_io.children}
+    assert "mesa" not in {c.name for c in arm_io.children}
+    assert any(c.name == "backlight" for c in root.children)
+    chosen = next(c for c in root.children if c.name == "chosen")
+    chosen_props = {k for k, _f, _v in chosen.props}
+    assert "gpufw,a620_zap.mdt" in chosen_props
+    assert "gpufw,a620_zap.b02" in chosen_props
 
 
 def test_munch_board_node_validation_fdt_only(tmp_path: Path):
@@ -538,6 +616,8 @@ def test_munch_structured_inputs_scan_and_stage(tmp_path: Path, monkeypatch):
     assert (stage / "fw" / "adsp.mdt").is_file()
     assert (stage / "hexagon" / "vendor" / "etc" / "sensors" / "sns_reg_config").is_file()
     assert (stage / "fpc" / "ta" / "fpctzappfingerprint.mdt").is_file()
+    assert sorted(p.name for p in (stage / "fw").iterdir()) == ["adsp.mdt", "modem"]
+    assert not any("a620" in p.name or "redfin" in p.name for p in (stage / "fw").rglob("*"))
     assert not any("Pixel 5" in line for line in logs)
     assert not any("A620" in line for line in logs)
 
@@ -581,13 +661,67 @@ def test_munch_flat_firmware_dir_uses_profile_gpu_and_wlan(tmp_path: Path, monke
         "a650_zap.mdt",
     ]
     assert (stage / "fw" / "modem" / "bd_l11rgl.elf").is_file()
+    assert sorted(p.name for p in (stage / "fw").iterdir()) == [
+        "a650_gmu.bin",
+        "a650_sqe.fw",
+        "a650_zap.b02",
+        "a650_zap.b03",
+        "a650_zap.mdt",
+        "modem",
+    ]
+    assert not any("a620" in p.name for p in (stage / "gpufw").iterdir())
+    assert not any("a620" in p.name or "redfin" in p.name for p in (stage / "fw").rglob("*"))
 
     # The structured wlan board-data marker alone identifies a munch fw dir.
     wlan_only = tmp_path / "fw-munch-wlan"
     (wlan_only / "fw" / "modem").mkdir(parents=True)
     (wlan_only / "fw" / "modem" / "bd_l11rgl.elf").write_bytes(b"WLAN")
     detected = scanner_mod.inspect_directory(wlan_only)
-    assert any(a.slot == "pixel_factory" and a.kind == "fw_dir" for a in detected)
+    wlan_art = next(a for a in detected if a.slot == "pixel_factory" and a.kind == "fw_dir")
+    assert wlan_art.details["has_wlan_board_data"] is True
+    assert wlan_art.details["has_gpu"] is False
+
+    # Required GPU firmware is all-or-nothing for readiness: a partial dir is not ready.
+    partial = tmp_path / "partial-munch"
+    partial.mkdir()
+    (partial / "a650_gmu.bin").write_bytes(b"FW")
+    report = scanner_mod.scan_inputs(
+        input_dir=partial,
+        repo_root=tmp_path,
+        pf27_dir=tmp_path / "no-pf27",
+        work_dir=tmp_path,
+    )
+    pf_slot = next(s for s in report["slots"] if s["id"] == "pixel_factory")
+    assert pf_slot["status"] == "partial"
+    assert "a650_zap.mdt" in pf_slot["note"]
+    partial_art = next(a for a in pf_slot["artifacts"] if a["kind"] == "fw_dir")
+    assert partial_art["details"]["has_gpu"] is False
+    assert "a650_zap.mdt" in partial_art["details"]["missing_gpu"]
+
+    # Flat modem/<board> and top-level <board> wlan board data are detected too.
+    for layout_name, rel_parts in (
+        ("flat-modem-munch", ("modem", "bd_l11rgl.elf")),
+        ("flat-top-munch", ("bd_l11rgl.elf",)),
+    ):
+        flat_dir = tmp_path / layout_name
+        flat_dir.mkdir()
+        for name in munch.gpu_boot_fw_files:
+            (flat_dir / name).write_bytes(b"FW" + name.encode())
+        wlan_path = flat_dir.joinpath(*rel_parts)
+        wlan_path.parent.mkdir(parents=True, exist_ok=True)
+        wlan_path.write_bytes(b"WLAN")
+        arts = [a for a in scanner_mod.inspect_directory(flat_dir) if a.kind == "fw_dir"]
+        assert len(arts) == 1
+        assert arts[0].details["has_gpu"] is True
+        assert arts[0].details["has_wlan_board_data"] is True
+        flat_report = scanner_mod.scan_inputs(
+            input_dir=flat_dir,
+            repo_root=tmp_path,
+            pf27_dir=tmp_path / "no-pf27",
+            work_dir=tmp_path,
+        )
+        flat_slot = next(s for s in flat_report["slots"] if s["id"] == "pixel_factory")
+        assert flat_slot["status"] == "ready"
 
 
 def test_redfin_firmware_staging_and_groups_unchanged(tmp_path: Path, monkeypatch):
@@ -610,6 +744,14 @@ def test_redfin_firmware_staging_and_groups_unchanged(tmp_path: Path, monkeypatc
     ]
     assert (stage / "fw" / "modem" / "bdwlan-redfin.bin").is_file()
     assert (stage / "fw" / "adsp.mdt").is_file()
+    assert sorted(p.name for p in (stage / "fw").iterdir()) == [
+        "a620_zap.b02",
+        "a620_zap.mdt",
+        "a650_gmu.bin",
+        "a650_sqe.fw",
+        "adsp.mdt",
+        "modem",
+    ]
 
     red_groups = {g.id: g for g in catalog_mod.firmware_groups_for(redfin)}
     assert red_groups["gpu"].expected_files == (

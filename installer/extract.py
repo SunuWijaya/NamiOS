@@ -443,8 +443,6 @@ def _merge_fw_directory(src: Path, stage_root: Path, log: LogFn) -> None:
         fw_dst,
         (
             *gpu_patterns,
-            "a650_*",
-            "a620_*",
             "adsp.*",
             "adsp*.jsn",
             "crbtfw*",

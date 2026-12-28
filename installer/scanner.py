@@ -281,19 +281,27 @@ def inspect_tar_file(path: Path) -> DetectedArtifact | None:
             details={"has_rmtfs": has_rmtfs, "has_persist": has_persist, "entries": len(members)},
         )
 
-    fw_markers = {name for name in ACTIVE_DEVICE.gpu_boot_fw_files if name}
+    dev = ACTIVE_DEVICE
+    gpu_markers = tuple(name for name in dev.gpu_boot_fw_files if name) or ("a650_gmu.bin",)
+    fw_markers = set(gpu_markers)
     fw_markers.update(("a650_gmu.bin", "adsp.mdt", "modem.mdt"))
-    if ACTIVE_DEVICE.wlan_board_data.strip():
-        fw_markers.add(ACTIVE_DEVICE.wlan_board_data.strip())
+    if dev.wlan_board_data.strip():
+        fw_markers.add(dev.wlan_board_data.strip())
     fw_markers = {name.lower() for name in fw_markers}
     has_fw = any(any(marker in m for marker in fw_markers) for m in lower_members)
     if has_fw:
+        basenames = {m.rsplit("/", 1)[-1] for m in lower_members}
+        missing_gpu = [name for name in gpu_markers if name.lower() not in basenames]
         return DetectedArtifact(
             slot="pixel_factory",
             kind="fw_tar",
             path=str(path),
             size_bytes=path.stat().st_size,
-            details={"entries": len(members)},
+            details={
+                "entries": len(members),
+                "has_gpu": not missing_gpu,
+                "missing_gpu": missing_gpu,
+            },
         )
     return None
 
@@ -520,7 +528,7 @@ def inspect_directory(dir_path: Path) -> list[DetectedArtifact]:
         )
 
     # Check if directory is a pre-extracted device firmware folder
-    gpu_names = tuple(dev.gpu_boot_fw_files)
+    gpu_names = tuple(dev.gpu_boot_fw_files) or ("a650_gmu.bin",)
     wlan_board_data = dev.wlan_board_data.strip()
     fw_markers = [
         dir_path / "a650_gmu.bin",
@@ -530,13 +538,23 @@ def inspect_directory(dir_path: Path) -> list[DetectedArtifact]:
     ]
     for name in gpu_names:
         fw_markers.extend((dir_path / "gpufw" / name, dir_path / name))
-    if wlan_board_data:
-        fw_markers.append(dir_path / "fw" / "modem" / wlan_board_data)
-    if any(m.is_file() for m in fw_markers):
-        has_gpu = any(
-            (dir_path / "gpufw" / name).is_file() or (dir_path / name).is_file()
-            for name in (gpu_names or ("a650_gmu.bin",))
+    wlan_board_paths = (
+        (
+            dir_path / "fw" / "modem" / wlan_board_data,
+            dir_path / "modem" / wlan_board_data,
+            dir_path / wlan_board_data,
         )
+        if wlan_board_data
+        else ()
+    )
+    fw_markers.extend(wlan_board_paths)
+    if any(m.is_file() for m in fw_markers):
+        missing_gpu = [
+            name
+            for name in gpu_names
+            if not ((dir_path / "gpufw" / name).is_file() or (dir_path / name).is_file())
+        ]
+        has_gpu = not missing_gpu
         found.append(
             DetectedArtifact(
                 slot="pixel_factory",
@@ -544,13 +562,12 @@ def inspect_directory(dir_path: Path) -> list[DetectedArtifact]:
                 path=str(dir_path),
                 details={
                     "has_gpu": has_gpu,
+                    "missing_gpu": missing_gpu,
                     "has_adsp": (dir_path / "adsp.mdt").is_file() or (dir_path / "fw" / "adsp.mdt").is_file(),
                     "has_modem": (dir_path / "modem" / "modem.mdt").is_file()
                     or (dir_path / "fw" / "modem" / "modem.mdt").is_file(),
                     "has_hexagon": (dir_path / "hexagon").is_dir() or (dir_path / "vendor" / "etc" / "sensors").is_dir(),
-                    "has_wlan_board_data": bool(wlan_board_data)
-                    and ((dir_path / "fw" / "modem" / wlan_board_data).is_file()
-                         or (dir_path / "modem" / wlan_board_data).is_file()),
+                    "has_wlan_board_data": any(p.is_file() for p in wlan_board_paths),
                 },
             )
         )
@@ -741,7 +758,9 @@ def scan_inputs(
                     note = "Found DeviceTree only; still need the iPhone12,3 24C69 IPSW or 3 DMGs"
             elif spec.id == "pixel_factory":
                 kinds = {x.kind for x in items}
-                if "factory_zip" in kinds or "fw_dir" in kinds or "fw_tar" in kinds:
+                fw_items = [x for x in items if x.kind in ("fw_dir", "fw_tar")]
+                complete_fw = any(x.details.get("has_gpu") for x in fw_items)
+                if "factory_zip" in kinds or complete_fw:
                     status = "ready"
                     note = f"Complete {dev_label} vendor + modem firmware source ready"
                 elif ("vendor_img" in kinds or "image_zip" in kinds) and "radio_img" in kinds:
@@ -761,6 +780,17 @@ def scan_inputs(
                     note = (
                         f"Found radio.img only; still need {dev_label} factory zip or "
                         "vendor.img for GPU/ADSP/Wi-Fi"
+                    )
+                elif fw_items:
+                    missing_gpu = sorted(
+                        {name for x in fw_items for name in (x.details.get("missing_gpu") or ())}
+                    )
+                    status = "partial"
+                    note = f"Found {dev_label} firmware folder but incomplete {dev.gpu} GPU boot firmware"
+                    if missing_gpu:
+                        note += f" (missing: {', '.join(missing_gpu)})"
+                    warnings.append(
+                        f"{dev_label} firmware folder is missing required {dev.gpu} boot files: {', '.join(missing_gpu)}"
                     )
             elif spec.id == "ipsw_touchid":
                 kinds = {x.kind for x in items}
