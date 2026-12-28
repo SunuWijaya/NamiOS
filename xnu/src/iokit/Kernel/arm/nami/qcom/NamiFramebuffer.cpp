@@ -4976,6 +4976,7 @@ static struct {
 	bool                dma_used;       /* DSP-02: at least one DMA pipe was staged since take */
 	bool                hw_corners_staged; /* DSP-09 A: DMA2 currently programmed for SmartDMA TIME_MX corners */
 	bool                panel_dma;      /* DSP-07 A.1: restored panel fallback runs on DMA0, never reclaiming VIG1 */
+	bool                single_vig;     /* ABL set up VIG0 only (single-link panel): VIG1 left unset */
 	vm_offset_t         smmu_va[6];
 	uint64_t            smmu_pa[6];
 } sweet_mdp;
@@ -5651,10 +5652,17 @@ sweet_mdp_take(AppleCLCD *fb, const char *what)
 		sweet_mdp.cur_ctl_ext2[0] = sweet_mdp_rd(MDP_CTL(0) + MDP_CTL_LAYER_EXT2(0));
 		sweet_mdp.cur_ctl_ext2[1] = sweet_mdp_rd(MDP_CTL(0) + MDP_CTL_LAYER_EXT2(1));
 	} else {
+		sweet_mdp.single_vig = false;
 		for (uint32_t p = 0; p < 2; p++) {
 			uint32_t a = sweet_mdp_rd(MDP_VIG(p) + SSPP_SRC0), out = sweet_mdp_rd(MDP_VIG(p) + SSPP_OUT_SIZE);
+			uint32_t srcsz = sweet_mdp_rd(MDP_VIG(p) + SSPP_SRC_SIZE);
 			if (((a < splash_pa || a >= splash_pa + SWEET_SPLASH_LEN) && !sweet_gpu_is_fb_pa(a)) || (out & 0xffff) == 0 || (out >> 16) == 0 ||
-			    sweet_mdp_rd(MDP_VIG(p) + SSPP_SRC_SIZE) == 0) {
+			    srcsz == 0) {
+				/* Single-pipe ABL set-up (one VIG0 for a single-link panel): an unset VIG1 is fine. */
+				if (p == 1 && a == 0 && out == 0 && srcsz == 0) {
+					sweet_mdp.single_vig = true;
+					continue;
+				}
 				IOLog("SWEET MDP: %s: vig%u (addr %x out %x) is not ABL's set-up: left alone\n", what, p, a, out);
 				return false;
 			}
@@ -5912,7 +5920,7 @@ sweet_mdp_test(void)
 		return false;
 	}
 	uint32_t base = sweet_mdp.old[0][MR_SRC0];
-	for (uint32_t p = 0; p < 2; p++) {
+	for (uint32_t p = 0; p < (sweet_mdp.single_vig ? 1u : 2u); p++) {
 		uint64_t test_pa = sweet_fb_board_pa(NAMI_PA_MDSS_CARVE);
 		if (test_pa == 0) {
 			return false;
@@ -5933,18 +5941,19 @@ sweet_mdp_test(void)
 static bool
 sweet_mdp_scale_regs(uint32_t pa, uint32_t stride, bool quiet, uint32_t sw = SWEET_FB_LOGICAL_W, uint32_t sh = SWEET_FB_LOGICAL_H)
 {
-	uint32_t ver = sweet_mdp_rd(MDP_VIG(0) + QS_VERSION), ver1 = sweet_mdp_rd(MDP_VIG(1) + QS_VERSION);
-	uint32_t dw0 = sweet_mdp.old[0][MR_OUT_SIZE] & 0xffff, dw1 = sweet_mdp.old[1][MR_OUT_SIZE] & 0xffff;
+	bool single = sweet_mdp.single_vig;
+	uint32_t ver = sweet_mdp_rd(MDP_VIG(0) + QS_VERSION), ver1 = single ? ver : sweet_mdp_rd(MDP_VIG(1) + QS_VERSION);
+	uint32_t dw0 = sweet_mdp.old[0][MR_OUT_SIZE] & 0xffff, dw1 = single ? 0u : (sweet_mdp.old[1][MR_OUT_SIZE] & 0xffff);
 	uint32_t dh = sweet_mdp.old[0][MR_OUT_SIZE] >> 16, W = dw0 + dw1;
-	if (ver < 0x2000 || ver != ver1 || dh == 0 || W == 0 || dh != sweet_mdp.old[1][MR_OUT_SIZE] >> 16 ||
-	    stride < sw * 4 || stride > 0xffff) {
+	if (ver < 0x2000 || (!single && ver != ver1) || dh == 0 || W == 0 ||
+	    (!single && dh != sweet_mdp.old[1][MR_OUT_SIZE] >> 16) || stride < sw * 4 || stride > 0xffff) {
 		IOLog("SWEET MDP: scale: scaler version %x/%x, outputs %x/%x or stride %u not handled\n", ver, ver1,
 		    sweet_mdp.old[0][MR_OUT_SIZE], sweet_mdp.old[1][MR_OUT_SIZE], stride);
 		return false;
 	}
 	bool one_to_one = (sw == W && sh == dh);
 	uint64_t step_x = ((1ULL << 21) * sw + W / 2) / W, step_y = ((1ULL << 21) * sh + dh / 2) / dh;
-	for (uint32_t p = 0; p < 2; p++) {
+	for (uint32_t p = 0; p < (single ? 1u : 2u); p++) {
 		uint32_t b = MDP_VIG(p), dw = p ? dw1 : dw0;
 		uint32_t sx, phase = 0, cw;
 		if (one_to_one) {
@@ -8661,7 +8670,7 @@ sweet_scan_swap(AppleCLCD *fb, const uint8_t *rec, uint64_t now, uint32_t fence)
 				ok = true;
 			}
 		}
-	} else if ((nbits == 2 && (sweet_mdp_layers & 1u)) || (nbits == 3 && (sweet_mdp_layers & 16u))) {
+	} else if (!sweet_mdp.single_vig && ((nbits == 2 && (sweet_mdp_layers & 1u)) || (nbits == 3 && (sweet_mdp_layers & 16u)))) {
 		uint32_t lid[SWEET_SCAN_MAX_LAYERS] = { 0, 0, 0 };
 		uint32_t sid[SWEET_SCAN_MAX_LAYERS] = { 0, 0, 0 };
 		NamiSurface *sv[SWEET_SCAN_MAX_LAYERS] = { NULL, NULL, NULL };
