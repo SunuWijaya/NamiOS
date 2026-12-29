@@ -123,6 +123,9 @@ sweetgpu = "1"
 sweetmtl = "1"
 sweetgpufreq = "4"
 sweetfbflip = "1"
+# Adreno 650 zap shader memory: munch's pil_gpu_region (0x8681a000); the generic
+# fallback (kregistry + 1 MB) points into the first RAM bank on SM8250.
+sweetzappa = "0x8681a000"
 
 [adt]
 soc_generation = "H12"

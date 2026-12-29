@@ -7,13 +7,18 @@ and boot header v1 / gzip / appended-FDT packaging. The DSU RAM-boot path is now
 DSU (`root_part=dsu`) provides the iOS 27.3 root filesystem, the L11R panel binds to
 `NamiPanelL11R`, direct scanout hands off from the boot splash to `backboardd`, and
 SpringBoard loads the iOS 27.3 bring-up shims (`sweet_backlight_shim`, `sweet_cb_barrier`,
-`sweet_mad_shim`, `sweet_poster_shim`). The SM8250 data profile (`QcomSM8250Profile`)
-publishes the Adreno 650 `IOAcceleratorES` service, and with the missing `kregistry` /
-`rpmh_dict` board addresses supplied, the GPU driver boots the GMU and leaves the ring
-idle. `sweetbl_dcs=0` keeps the warm bootloader panel state while the AppleARMBacklight
-publishing crash is worked around (`sweetfb_hz=60`). Touchscreen (FT3658U) and full
-lock-screen/UI verification are still pending; the old MUNCH-03 probe note below predates
-this DSU bring-up. QEMU smoke remains blocked on this host (no `qemu-system-aarch64`).
+`sweet_mad_shim`, `sweet_poster_shim`). The SM8250 data profile (`QcomSM8250Profile`),
+with the missing `kregistry` / `rpmh_dict` board addresses supplied and the ZAP shader
+placed at the real `pil_gpu_region` (`sweetzappa=0x8681a000`), takes Adreno 650 through
+ZAP auth/reset, GMU boot, ring/preemption init, DCVS and slumber/wake. NamiMetal does not
+have an A650 table yet, so `NamiAccelerator` reports the A620 chip ID (0x06020000) to the
+existing A620 a6xx tables; Metal devices come up in `backboardd` and `SpringBoard`, the
+display turns on and the lock-screen frame is presented to scanout slot 0 (kept lit
+through the test with no SpringBoard/backboardd exits). `sweetbl_dcs=0` keeps the warm
+bootloader panel state while the AppleARMBacklight publishing crash is worked around
+(`sweetfb_hz=60`). Touchscreen (FT3658U), an in-tree A650 NamiMetal table, and on-screen
+visual confirmation are still pending; the old MUNCH-03 probe note below predates this
+DSU bring-up. QEMU smoke remains blocked on this host (no `qemu-system-aarch64`).
 
 Facts below are redacted from the live `/sys/firmware/fdt` and `/proc`/`/dev/block` inspection of the
 connected munch. The raw FDT, full cmdline, generated TOML and logs were kept outside git; the raw FDT and

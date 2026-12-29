@@ -157,7 +157,10 @@ sweet_accel_publish_caps(const struct nami_gpu_caps *caps)
 	if (d == NULL) {
 		return;
 	}
-	sweet_accel_set_num(d, "chip-id", caps->chip_id, 32);
+	/* Adreno 650 (munch, 0x06050002) has no row in NamiMetal's a6xx tables yet: report
+	 * the closest supported gen-6 family (Adreno 620, 0x06020000) until A650 lands there. */
+	sweet_accel_set_num(d, "chip-id",
+	    caps->chip_id == 0x06050002u ? 0x06020000u : caps->chip_id, 32);
 	if (caps->gpu_name[0] != '\0') {
 		OSString *s = OSString::withCString(caps->gpu_name);
 		if (s != NULL) {
@@ -1194,6 +1197,8 @@ NamiAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t in
 		struct nami_gpu_caps caps;
 		bool has_caps = nami_gpu_caps_get(&caps);
 		rp->chip_id = (has_caps && caps.chip_id != 0) ? caps.chip_id : 0x06020000u;
+		if (rp->chip_id == 0x06050002u)	/* munch Adreno 650: closest NamiMetal a6xx row */
+			rp->chip_id = 0x06020000u;
 		rp->gmem_bytes = (has_caps && caps.gmem_bytes != 0) ? caps.gmem_bytes : 0x80000u;
 		rp->gmem_base = 0x100000;
 		rp->uche_trap_base = 0x1fffffffff000ULL;
